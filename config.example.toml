@@ -1,0 +1,12 @@
+# HappyCode 配置模板
+# 复制本文件为 config.toml 并填入你的真实 API Key（config.toml 已加入 .gitignore，不会提交到 Git）
+
+# 方式一：DeepSeek 官方 OpenAI 兼容接口
+base_url = "https://api.deepseek.com/v1"
+api_key = ""
+model = "deepseek-chat"
+
+# 方式二：OpenCode Go 订阅接口（按需取消注释并替换上面三行）
+# base_url = "https://opencode.ai/inference/go/openai/v1"
+# api_key = ""
+# model = "deepseek-v4.1-flash"
