@@ -615,7 +615,8 @@ fn build_windows_hook_script(command: &str) -> String {
 }
 
 /// 构造 Windows 保活包装脚本：统一无 BOM UTF-8 流编码、避免 Out-Default 80 列折行，
-/// 并通过 AST 定点标记 `ExitStatementAst` + 末尾哨兵区分显式 `exit`、提前 `return` 与残留 `$LASTEXITCODE`。
+/// 并结合末尾哨兵与 PowerShell 引擎调用 `& hook.ps1` 后的原生 `$?` / `$LASTEXITCODE`
+/// 准确区分正常结束、提前 `return`、无参/`exit 0` 与任意静态/动态路径触发的非零 `exit`。
 fn build_windows_wrapper_script(hook_ps1: &str, exit_tmp: &str, exit_file: &str) -> String {
     let hook_esc = escape_ps_single_quoted(hook_ps1);
     let tmp_esc = escape_ps_single_quoted(exit_tmp);
@@ -627,68 +628,30 @@ fn build_windows_wrapper_script(hook_ps1: &str, exit_tmp: &str, exit_file: &str)
          $OutputEncoding = $__hc_utf8\n\
          $global:LASTEXITCODE = 0\n\
          $global:__hc_reached_end = $false\n\
-         $global:__hc_explicit_exit = $false\n\
          $global:__hc_last_ok = $true\n\
-         $global:__hc_exit_code = 0\n\
          $__hc_code = 0\n\
          try {{\n\
-             $__hc_run = '{hook_esc}'\n\
-             $__hc_tokens = $null\n\
-             $__hc_errors = $null\n\
-             $__hc_ast = [System.Management.Automation.Language.Parser]::ParseFile($__hc_run, [ref]$__hc_tokens, [ref]$__hc_errors)\n\
-             if ($__hc_errors.Count -gt 0) {{\n\
-                 foreach ($__hc_err in $__hc_errors) {{\n\
-                     [Console]::Error.WriteLine($__hc_err.ToString())\n\
+             & '{hook_esc}' | ForEach-Object {{\n\
+                 if ($_ -is [string]) {{\n\
+                     [Console]::Out.WriteLine($_)\n\
+                 }} elseif ($null -ne $_) {{\n\
+                     [Console]::Out.Write(($_ | Out-String -Width 4096))\n\
                  }}\n\
-                 $__hc_code = 1\n\
+             }}\n\
+             $__hc_call_ok = $?\n\
+             if ($global:__hc_reached_end) {{\n\
+                 $__hc_ok = $global:__hc_last_ok\n\
              }} else {{\n\
-                 $__hc_exits = $__hc_ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.ExitStatementAst] }}, $true)\n\
-                 if ($__hc_exits.Count -gt 0) {{\n\
-                     $__hc_src = $__hc_ast.Extent.Text\n\
-                     $__hc_last_start = [int]::MaxValue\n\
-                     foreach ($__hc_e in ($__hc_exits | Sort-Object {{ $_.Extent.StartOffset }} -Descending)) {{\n\
-                         if ($__hc_e.Extent.EndOffset -le $__hc_last_start) {{\n\
-                             $__hc_start = $__hc_e.Extent.StartOffset\n\
-                             $__hc_len = $__hc_e.Extent.EndOffset - $__hc_start\n\
-                             if ($null -ne $__hc_e.Pipeline) {{\n\
-                                 $__hc_rep = '$global:__hc_exit_code = ' + $__hc_e.Pipeline.Extent.Text + '; $global:__hc_explicit_exit = $true; exit $global:__hc_exit_code'\n\
-                             }} else {{\n\
-                                 $__hc_rep = '$global:__hc_last_ok = $?; $global:__hc_reached_end = $true; exit'\n\
-                             }}\n\
-                             $__hc_src = $__hc_src.Remove($__hc_start, $__hc_len).Insert($__hc_start, $__hc_rep)\n\
-                             $__hc_last_start = $__hc_start\n\
-                         }}\n\
-                     }}\n\
-                     $__hc_run = [System.IO.Path]::ChangeExtension($__hc_run, '.run.ps1')\n\
-                     $__hc_utf8_bom = New-Object System.Text.UTF8Encoding($true)\n\
-                     [System.IO.File]::WriteAllText($__hc_run, $__hc_src, $__hc_utf8_bom)\n\
-                 }}\n\
-                 & $__hc_run | ForEach-Object {{\n\
-                     if ($_ -is [string]) {{\n\
-                         [Console]::Out.WriteLine($_)\n\
-                     }} elseif ($null -ne $_) {{\n\
-                         [Console]::Out.Write(($_ | Out-String -Width 4096))\n\
-                     }}\n\
-                 }}\n\
-                 if ($global:__hc_explicit_exit) {{\n\
-                     if ($global:LASTEXITCODE -is [int]) {{\n\
-                         $__hc_code = [int]$global:LASTEXITCODE\n\
-                     }} else {{\n\
-                         $__hc_code = 0\n\
-                     }}\n\
-                 }} elseif ($global:__hc_reached_end) {{\n\
-                     if (-not $global:__hc_last_ok) {{\n\
-                         if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) {{\n\
-                             $__hc_code = [int]$global:LASTEXITCODE\n\
-                         }} else {{\n\
-                             $__hc_code = 1\n\
-                         }}\n\
-                     }} else {{\n\
-                         $__hc_code = 0\n\
-                     }}\n\
+                 $__hc_ok = $__hc_call_ok\n\
+             }}\n\
+             if (-not $__hc_ok) {{\n\
+                 if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) {{\n\
+                     $__hc_code = [int]$global:LASTEXITCODE\n\
                  }} else {{\n\
-                     $__hc_code = 0\n\
+                     $__hc_code = 1\n\
                  }}\n\
+             }} else {{\n\
+                 $__hc_code = 0\n\
              }}\n\
          }} catch {{\n\
              [Console]::Error.WriteLine($_.ToString())\n\
@@ -1704,16 +1667,15 @@ mod tests {
         assert!(!wrapper.contains("| Out-Default"));
         assert!(!wrapper.contains("$input |"));
         assert!(!wrapper.contains("powershell.exe"));
-        assert!(wrapper.contains("$__hc_run = 'C:\\Users\\O''Brien\\hook.ps1'"));
-        assert!(wrapper.contains("[System.Management.Automation.Language.Parser]::ParseFile"));
-        assert!(wrapper.contains("[System.Management.Automation.Language.ExitStatementAst]"));
-        assert!(wrapper.contains("$__hc_ast.Extent.Text"));
-        assert!(wrapper.contains("'$global:__hc_exit_code = '"));
-        assert!(wrapper.contains("'$global:__hc_last_ok = $?; $global:__hc_reached_end = $true; exit'"));
-        assert!(wrapper.contains("& $__hc_run | ForEach-Object"));
+        assert!(!wrapper.contains("Parser"));
+        assert!(!wrapper.contains("ExitStatementAst"));
+        assert!(!wrapper.contains(".run.ps1"));
+        assert!(wrapper.contains("& 'C:\\Users\\O''Brien\\hook.ps1' | ForEach-Object"));
         assert!(wrapper.contains("[Console]::Out.WriteLine($_)"));
         assert!(wrapper.contains("Out-String -Width 4096"));
-        assert!(wrapper.contains("$global:__hc_explicit_exit"));
+        assert!(wrapper.contains("$__hc_call_ok = $?"));
+        assert!(wrapper.contains("$__hc_ok = $global:__hc_last_ok"));
+        assert!(wrapper.contains("$__hc_ok = $__hc_call_ok"));
         assert!(wrapper.contains("$global:__hc_reached_end"));
         assert!(wrapper.contains("$global:__hc_last_ok"));
         assert!(wrapper.contains("$global:LASTEXITCODE"));
@@ -2123,6 +2085,46 @@ mod tests {
             HookOutcome::Block(msg) => assert!(msg.contains("exit_code: 1")),
             other => panic!("期望严格 Block，实际 {other:?}"),
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_dynamic_scriptblock_exit_2_and_bare_exit_preserve_semantics() {
+        let dir = TempDir::new("win_dynamic_exit2");
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("bash"));
+
+        let cfg_dynamic = FileHooksConfig {
+            pre_tool_use: vec![rule(
+                "*",
+                "& ([scriptblock]::Create('exit 2'))",
+                Some(5),
+                false,
+            )],
+            ..Default::default()
+        };
+        match HookRunner::new(&cfg_dynamic, dir.path())
+            .run(&input, &CancellationToken::new())
+            .await
+        {
+            HookOutcome::Block(msg) => assert!(msg.contains("退出码 2")),
+            other => panic!("期望动态脚本块 exit 2 返回 Block，实际 {other:?}"),
+        }
+
+        let cfg_bare_exit = FileHooksConfig {
+            pre_tool_use: vec![rule(
+                "*",
+                "cmd /c \"exit 1\"\nWrite-Output '{\"decision\":\"block\",\"reason\":\"无参exit阻断\"}'\nexit",
+                Some(5),
+                false,
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            HookRunner::new(&cfg_bare_exit, dir.path())
+                .run(&input, &CancellationToken::new())
+                .await,
+            HookOutcome::Block("无参exit阻断".to_string())
+        );
     }
 
     #[cfg(unix)]
