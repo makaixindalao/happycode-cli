@@ -585,6 +585,7 @@ impl WorktreeManager {
                     removed_paths.insert(removed_path);
                 }
             }
+            cleanup_unowned_lock_files(&base_dir_canon);
         }
 
         let _ = self.run_prune();
@@ -898,20 +899,31 @@ fn file_matches_path(file: &File, path: &Path) -> bool {
 }
 
 fn try_acquire_unit_lock(base_dir: &Path, unit_id: &str) -> Result<Option<UnitLockGuard>> {
+    try_open_unit_lock(base_dir, unit_id, true)
+}
+
+fn try_open_unit_lock(
+    base_dir: &Path,
+    unit_id: &str,
+    create: bool,
+) -> Result<Option<UnitLockGuard>> {
     let dir = owners_dir(base_dir);
     let path = unit_lock_path(base_dir, unit_id);
     for _ in 0..16 {
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("创建 worktree 锁目录失败: {}", dir.display()))?;
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-        {
+        if create {
+            fs::create_dir_all(&dir)
+                .with_context(|| format!("创建 worktree 锁目录失败: {}", dir.display()))?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(create).truncate(false);
+        let file = match opts.open(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if create {
+                    continue;
+                }
+                return Ok(None);
+            }
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("打开 worktree 单元锁失败: {}", path.display()));
@@ -933,6 +945,41 @@ fn try_acquire_unit_lock(base_dir: &Path, unit_id: &str) -> Result<Option<UnitLo
         }
     }
     Ok(None)
+}
+
+/// 清理没有对应 `.json` 归属记录且当前未被任何存活进程持锁的残留 `.lock` 文件。
+fn cleanup_unowned_lock_files(base_dir: &Path) {
+    let dir = owners_dir(base_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(OsStr::to_str) != Some("lock") {
+            continue;
+        }
+        let Some(unit_id) = path.file_stem().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if validate_unit_id(unit_id).is_err() {
+            continue;
+        }
+        if owner_record_path(base_dir, unit_id).exists() {
+            continue;
+        }
+        // 以非创建模式尝试获取 OS 锁：若仍被持锁则跳过；若空闲则在 drop 中校验 inode 后删除。
+        match try_open_unit_lock(base_dir, unit_id, false) {
+            Ok(Some(_guard)) => {}
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "探测无归属残留锁文件失败，保留现场"
+                );
+            }
+        }
+    }
 }
 
 fn acquire_unit_lock(base_dir: &Path, unit_id: &str) -> Result<UnitLockGuard> {
@@ -2542,6 +2589,22 @@ mod tests {
         mgr.cleanup_all();
         assert!(!base_dir.exists());
         assert_eq!(worktree_count(&repo), 1);
+
+        // 无归属记录的残留 .lock 文件（未持锁）应被 cleanup_all 自动清除，活跃持锁则保留
+        fs::create_dir_all(owners_dir(&base_dir)).unwrap();
+        let unowned_stale_lock = unit_lock_path(&base_dir, "stale-no-owner");
+        fs::write(&unowned_stale_lock, b"").unwrap();
+        let held_unowned =
+            acquire_unit_lock(&base_dir, "active-no-owner").expect("hold unowned lock");
+        let held_lock_path = unit_lock_path(&base_dir, "active-no-owner");
+
+        mgr.cleanup_all();
+        assert!(!unowned_stale_lock.exists(), "unowned stale lock must be removed");
+        assert!(held_lock_path.is_file(), "actively held unowned lock must be kept");
+
+        drop(held_unowned);
+        mgr.cleanup_all();
+        assert!(!base_dir.exists());
     }
 
     #[test]
