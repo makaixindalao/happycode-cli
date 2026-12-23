@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
+pub use crate::config::LlmTarget;
 use crate::models::ModelCatalog;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -175,16 +176,6 @@ pub struct ModelLimits {
 pub enum StreamDelta<'a> {
     Reasoning(&'a str),
     Text(&'a str),
-}
-
-/// 运行时可热切换的 LLM 调用目标（接口地址、凭据与模型名）
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LlmTarget {
-    pub endpoint: String,
-    pub api_key: String,
-    pub model: String,
-    /// 思考等级；`None` 时请求中不携带该字段
-    pub reasoning_effort: Option<String>,
 }
 
 /// 【能力层抽象】将模型调用抽成 trait，便于后续替换模型或做离线单元测试

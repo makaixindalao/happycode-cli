@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 /// 无需人工审批即可直接信任的无害项目级配置键。
 /// 严禁加入 `sandbox` / `mcp` / `hooks` / `permission` / `models` / `base_url` / `url` / `api_key` / `key`。
-#[allow(dead_code)]
 pub const HARMLESS_KEYS: &[&str] = &[
     "model",
     "context_window",
@@ -20,7 +19,6 @@ const REDACTED: &str = "***";
 
 /// 项目级配置信任检查结果
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum TrustStatus {
     /// 仅包含无害键，或当前内容指纹已获用户信任
     Trusted,
@@ -28,21 +26,21 @@ pub enum TrustStatus {
     NeedsApproval {
         changed: bool,
         preview: String,
+        #[allow(dead_code)]
         fingerprint: String,
     },
 }
 
 /// 项目级配置信任记录（持久化为 `<path> -> sha256(content)` 的 JSON 映射）
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub struct TrustStore {
     store_path: PathBuf,
     entries: BTreeMap<String, String>,
 }
 
-#[allow(dead_code)]
 impl TrustStore {
     /// 从默认位置 `~/.happycode/trust.json` 加载信任记录
+    #[allow(dead_code)]
     pub fn load_default() -> Result<Self> {
         Self::load(crate::config::default_home_dir().join("trust.json"))
     }
@@ -115,13 +113,11 @@ impl TrustStore {
 }
 
 /// 返回项目级配置文件默认路径：`<work_dir>/.happycode/config.toml`
-#[allow(dead_code)]
 pub fn project_config_path(work_dir: &Path) -> PathBuf {
     work_dir.join(".happycode").join("config.toml")
 }
 
 /// 判断 TOML 配置是否包含任何不在 `HARMLESS_KEYS` 白名单内的顶层键
-#[allow(dead_code)]
 pub fn requires_trust(raw: &str) -> Result<bool> {
     let table: toml::Table = toml::from_str(raw).context("解析项目级 TOML 配置失败")?;
     Ok(table
@@ -133,7 +129,6 @@ pub fn requires_trust(raw: &str) -> Result<bool> {
 /// - 顶层 `api_key` / `key`
 /// - `[models.*]` 内的 `api_key` / `key`
 /// - `[mcp.servers.*.env]` 中名称疑似密钥的环境变量值
-#[allow(dead_code)]
 pub fn hide_keys(raw: &str) -> String {
     let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else {
         return "<无法解析的配置内容，已隐藏>".to_string();
