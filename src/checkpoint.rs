@@ -121,11 +121,26 @@ struct ProtectedPaths {
     /// 受保护的相对目录前缀（其下整棵子树均不受管，绝不读取写入 Blob，回滚到此快照时不删除）
     #[serde(default)]
     dirs: BTreeSet<String>,
+    /// 首次回滚在受保护目录内实际创建的原缺失文件；撤销回滚时单独纳入校验与删除，不影响同目录既有忽略内容
+    #[serde(default)]
+    recreated_files: BTreeSet<String>,
 }
 
 impl ProtectedPaths {
     fn is_empty(&self) -> bool {
-        !self.work_dir_excluded && self.files.is_empty() && self.dirs.is_empty()
+        !self.work_dir_excluded
+            && self.files.is_empty()
+            && self.dirs.is_empty()
+            && self.recreated_files.is_empty()
+    }
+
+    fn inherited_scope(&self) -> Self {
+        Self {
+            work_dir_excluded: self.work_dir_excluded,
+            files: self.files.clone(),
+            dirs: self.dirs.clone(),
+            recreated_files: BTreeSet::new(),
+        }
     }
 
     fn contains_rel(&self, rel_key: &str) -> bool {
@@ -135,6 +150,16 @@ impl ProtectedPaths {
         self.dirs
             .iter()
             .any(|dir| matches_dir_prefix(rel_key, dir))
+    }
+
+    fn is_deletion_protected(&self, rel_key: &str) -> bool {
+        if self.work_dir_excluded {
+            return true;
+        }
+        if self.recreated_files.contains(rel_key) {
+            return false;
+        }
+        self.contains_rel(rel_key)
     }
 
     fn contains_dir_prefix(&self, dir_rel: &str) -> bool {
@@ -450,6 +475,27 @@ impl CheckpointStore {
         // 4. 自底向上清理空目录（含原先占据待恢复文件路径且已被清空的目录）
         cleanup_empty_dirs(&self.work_dir, cleanup_dirs);
 
+        // 若本次将在受保护忽略目录内恢复原先缺失的文件，先持久化其精确路径供撤销回滚单独删除（防中途崩溃残留）
+        let recreated_in_protected: BTreeSet<String> = to_restore
+            .iter()
+            .filter(|(rel_key, _, spec)| {
+                matches!(spec, RestoreSpec::CreateMissing { .. })
+                    && !scan.protected_paths.work_dir_excluded
+                    && scan.protected_paths.contains_rel(rel_key)
+            })
+            .map(|(rel_key, _, _)| rel_key.clone())
+            .collect();
+        if !recreated_in_protected.is_empty() {
+            let mut updated_protected = scan.protected_paths.clone();
+            updated_protected
+                .recreated_files
+                .extend(recreated_in_protected);
+            with_index_lock(&self.lock_path, || {
+                save_protected_paths(&self.store_dir, &safety_summary.id, &updated_protected)?;
+                Ok(())
+            })?;
+        }
+
         // 5. 恢复目标快照中被修改、被删除或权限变化的文件（执行前再次核对版本/缺失状态）
         let mut restored_files = Vec::new();
         for (rel_key, abs_path, spec) in &to_restore {
@@ -590,7 +636,8 @@ impl CheckpointStore {
             if !matches!(cur_state, FileEntryState::Present { .. }) {
                 continue;
             }
-            if target.files.contains_key(rel_key) || target_protected.contains_rel(rel_key) {
+            if target.files.contains_key(rel_key) || target_protected.is_deletion_protected(rel_key)
+            {
                 continue;
             }
             let abs_path = join_safe_rel_path(&self.work_dir, rel_key)?;
@@ -763,7 +810,7 @@ fn scan_workspace(
     let mut files = BTreeMap::new();
     let mut versions = HashMap::new();
     let mut protected_paths = rewind_ctx
-        .map(|ctx| ctx.target_protected.clone())
+        .map(|ctx| ctx.target_protected.inherited_scope())
         .unwrap_or_default();
     if ignore_rules.work_dir_ignored {
         protected_paths.work_dir_excluded = true;
@@ -930,6 +977,62 @@ fn scan_workspace(
                     });
                 }
             }
+        }
+
+        // 针对上次回滚在受保护忽略目录内恢复的缺失文件，仅精确纳管这些路径以便撤销时校验删除，绝不扫描目录内其他忽略文件
+        for rel_key in &ctx.target_protected.recreated_files {
+            if files.contains_key(rel_key) {
+                continue;
+            }
+            let Ok(abs_path) = join_safe_rel_path(work_dir, rel_key) else {
+                continue;
+            };
+            if let Some(skip) = &skip_store_dir
+                && abs_path.starts_with(skip)
+            {
+                continue;
+            }
+            if !matches!(
+                inspect_target_parent_state(work_dir, rel_key, None),
+                Ok(ParentState::Ready)
+            ) {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(&abs_path) {
+                Ok(meta) => meta,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("读取待撤销恢复文件元数据失败，已中止 PreRewind: {rel_key}")
+                    });
+                }
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            let len = metadata.len();
+            if len > MAX_SNAPSHOT_FILE_BYTES {
+                files.insert(rel_key.clone(), FileEntryState::SkippedLarge { len });
+                continue;
+            }
+            let (state, version, hit) =
+                snapshot_single_file(&abs_path, &metadata, blobs_dir, stat_cache)?;
+            if hit {
+                cache_hits += 1;
+            } else {
+                hashed_files += 1;
+            }
+            if let Some(ver) = version {
+                versions.insert(rel_key.clone(), ver);
+            }
+            files.insert(rel_key.clone(), state);
         }
 
         // 若 .gitignore 相对目标快照发生变化，轻量遍历元数据以保护回滚前新建且被当前规则忽略的文件/目录
@@ -2799,6 +2902,72 @@ mod tests {
         ] {
             assert!(!dumped_after_undo.windows(secret.len()).any(|w| w == secret));
         }
+    }
+
+    #[test]
+    fn undo_deletes_recreated_missing_file_inside_protected_ignored_dir() {
+        let root = TestDir::new("recreated_in_protected_dir");
+        let work = root.path().join("ws");
+        let store_dir = root.path().join("store");
+        fs::create_dir_all(work.join("dist")).unwrap();
+        fs::write(work.join(".gitignore"), "").unwrap();
+        fs::write(work.join("dist/a.js"), "tracked-a\n").unwrap();
+
+        let mut store = CheckpointStore::open(work.clone(), store_dir.clone()).unwrap();
+        let cp1 = store
+            .capture(CheckpointTrigger::Manual, "cp1", 0)
+            .unwrap();
+
+        // 删除受管 dist/a.js，新增忽略文件 dist/local.js 并加入 dist/ 忽略规则
+        fs::remove_file(work.join("dist/a.js")).unwrap();
+        fs::write(work.join("dist/local.js"), "DIST_LOCAL_ONLY_SECRET_7788").unwrap();
+        fs::write(work.join(".gitignore"), "dist/\n").unwrap();
+
+        // 首次回滚：恢复旧 .gitignore 与缺失的 dist/a.js，同时保护 dist/local.js 不被读取或删除
+        let report = store.rewind_files(&cp1.id).unwrap();
+        let safety_id = report.safety_checkpoint_id.unwrap();
+        assert_eq!(fs::read_to_string(work.join(".gitignore")).unwrap(), "");
+        assert_eq!(fs::read_to_string(work.join("dist/a.js")).unwrap(), "tracked-a\n");
+        assert_eq!(
+            fs::read_to_string(work.join("dist/local.js")).unwrap(),
+            "DIST_LOCAL_ONLY_SECRET_7788"
+        );
+        let dumped_after_rewind = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_rewind
+                .windows(b"DIST_LOCAL_ONLY_SECRET_7788".len())
+                .any(|w| w == b"DIST_LOCAL_ONLY_SECRET_7788")
+        );
+
+        // 撤销回滚：必须删除首次回滚创建的 dist/a.js，并保留且不读取 dist/local.js
+        let undo_report = store.rewind_files(&safety_id).unwrap();
+        assert!(undo_report.deleted_files.contains(&"dist/a.js".to_string()));
+        assert!(!work.join("dist/a.js").exists(), "回滚前不存在的 dist/a.js 应在撤销后删除");
+        assert_eq!(fs::read_to_string(work.join(".gitignore")).unwrap(), "dist/\n");
+        assert_eq!(
+            fs::read_to_string(work.join("dist/local.js")).unwrap(),
+            "DIST_LOCAL_ONLY_SECRET_7788"
+        );
+        let dumped_after_undo = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_undo
+                .windows(b"DIST_LOCAL_ONLY_SECRET_7788".len())
+                .any(|w| w == b"DIST_LOCAL_ONLY_SECRET_7788")
+        );
+
+        // 若再次重做回滚到 cp1，应重新恢复 dist/a.js 且依然不读取 dist/local.js
+        store.rewind_files(&cp1.id).unwrap();
+        assert_eq!(fs::read_to_string(work.join("dist/a.js")).unwrap(), "tracked-a\n");
+        assert_eq!(
+            fs::read_to_string(work.join("dist/local.js")).unwrap(),
+            "DIST_LOCAL_ONLY_SECRET_7788"
+        );
+        let dumped_after_redo = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_redo
+                .windows(b"DIST_LOCAL_ONLY_SECRET_7788".len())
+                .any(|w| w == b"DIST_LOCAL_ONLY_SECRET_7788")
+        );
     }
 
     #[test]
