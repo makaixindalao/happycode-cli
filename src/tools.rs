@@ -1,12 +1,17 @@
 use anyhow::{Context, Result, bail};
+use globset::{GlobBuilder, GlobMatcher};
+use ignore::WalkBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::json;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::llm::ToolDefinition;
 
@@ -15,15 +20,20 @@ const MAX_READ_LINES: usize = 200;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_DIR_ENTRIES: usize = 200;
 const MAX_DIFF_PREVIEW_LINES: usize = 24;
+const MAX_FIND_RESULTS: usize = 200;
+const MAX_GREP_MATCHES: usize = 100;
+const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GREP_LINE_BYTES: usize = 240;
 
 /// 命令执行超时与内存采集上限
 const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
 const MAX_BASH_TIMEOUT_SECS: u64 = 120;
 const MAX_STREAM_CAPTURE_BYTES: usize = 64 * 1024;
 
-/// 【能力层】本地工具箱（M2 完整 5 工具：list_dir / read_file / write_file / edit_file / bash）
+/// 【能力层】本地工具箱（7 工具：list_dir / read_file / find_files / grep / write_file / edit_file / bash）
 pub struct ToolBox {
     root: PathBuf,
+    extra_read_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +49,24 @@ struct ReadFileArgs {
     start_line: Option<usize>,
     #[serde(default)]
     end_line: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct FindFilesArgs {
+    pattern: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GrepArgs {
+    pattern: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    case_insensitive: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -61,12 +89,42 @@ struct BashArgs {
     timeout_secs: Option<u64>,
 }
 
+struct GrepState {
+    out: String,
+    match_count: usize,
+    truncated_by_matches: bool,
+    truncated_by_bytes: bool,
+}
+
+impl GrepState {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            match_count: 0,
+            truncated_by_matches: false,
+            truncated_by_bytes: false,
+        }
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated_by_matches || self.truncated_by_bytes
+    }
+}
+
 impl ToolBox {
     pub fn new(root: PathBuf) -> Result<Self> {
         let canonical = root
             .canonicalize()
             .with_context(|| format!("无法解析工作目录: {}", root.display()))?;
-        Ok(Self { root: canonical })
+        Ok(Self {
+            root: canonical,
+            extra_read_dir: None,
+        })
+    }
+
+    /// 设置额外的只读目录（例如归档长粘贴内容的目录）；若目录尚未创建则按原路径保存并在访问时规范化
+    pub fn set_extra_read_dir(&mut self, dir: Option<PathBuf>) {
+        self.extra_read_dir = dir.map(|d| d.canonicalize().unwrap_or(d));
     }
 
     pub fn root(&self) -> &Path {
@@ -111,6 +169,50 @@ impl ToolBox {
                         }
                     },
                     "required": ["path"]
+                }),
+            ),
+            ToolDefinition::function(
+                "find_files",
+                "按 glob 模式在工作目录内搜索文件（自动忽略 `.gitignore` 与 `.git` 目录），快速定位项目文件。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "description": "glob 匹配模式，例如 \"*.rs\"、\"**/*.toml\"、\"*agent*\""
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "相对工作目录的搜索子目录，默认为 \".\""
+                        }
+                    },
+                    "required": ["pattern"]
+                }),
+            ),
+            ToolDefinition::function(
+                "grep",
+                "在工作目录内按正则表达式或关键词搜索文本内容（自动忽略 `.gitignore`、二进制文件与密钥配置文件），返回 `路径:行号: 内容`。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "description": "要搜索的正则表达式或关键词"
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "相对工作目录的文件或子目录路径，默认为 \".\""
+                        },
+                        "glob": {
+                            "type": "string",
+                            "description": "可选的文件名或路径过滤 glob，例如 \"*.rs\""
+                        },
+                        "case_insensitive": {
+                            "type": "boolean",
+                            "description": "是否忽略大小写，默认 false"
+                        }
+                    },
+                    "required": ["pattern"]
                 }),
             ),
             ToolDefinition::function(
@@ -177,13 +279,20 @@ impl ToolBox {
     }
 
     /// 执行工具。失败时返回可读的 "Error: ..." 字符串给模型，让模型自我纠错，而不直接崩溃。
-    pub async fn execute(&self, name: &str, arguments_json: &str) -> String {
+    pub async fn execute(
+        &self,
+        name: &str,
+        arguments_json: &str,
+        cancel: &CancellationToken,
+    ) -> String {
         let result = match name {
             "list_dir" => self.exec_list_dir(arguments_json),
             "read_file" => self.exec_read_file(arguments_json),
+            "find_files" => self.exec_find_files(arguments_json, cancel),
+            "grep" => self.exec_grep(arguments_json, cancel),
             "write_file" => self.exec_write_file(arguments_json),
             "edit_file" => self.exec_edit_file(arguments_json),
-            "bash" => self.exec_bash(arguments_json).await,
+            "bash" => self.exec_bash(arguments_json, cancel).await,
             _ => Err(anyhow::anyhow!("未知工具: {name}")),
         };
 
@@ -193,8 +302,7 @@ impl ToolBox {
         }
     }
 
-    /// 已存在路径的安全校验：确保目标路径存在且严格位于工作目录之内（防 ../ 与符号链接越界）
-    fn resolve_safe_path(&self, raw_path: &str) -> Result<PathBuf> {
+    fn resolve_canonical_candidate(&self, raw_path: &str) -> Result<PathBuf> {
         let trimmed = raw_path.trim();
         let candidate = if trimmed.is_empty() || trimmed == "." {
             self.root.clone()
@@ -207,12 +315,42 @@ impl ToolBox {
             }
         };
 
-        let canonical = candidate
+        candidate
             .canonicalize()
-            .with_context(|| format!("路径不存在或无法访问: {raw_path}"))?;
+            .with_context(|| format!("路径不存在或无法访问: {raw_path}"))
+    }
+
+    fn is_in_extra_read_dir(&self, canonical: &Path) -> bool {
+        let Some(extra) = self.extra_read_dir.as_deref() else {
+            return false;
+        };
+        let Ok(canonical_extra) = extra.canonicalize() else {
+            return false;
+        };
+        canonical.starts_with(&canonical_extra)
+    }
+
+    /// 工作目录内已存在路径的安全校验：严格位于 self.root 内（防 ../ 与符号链接越界）
+    fn resolve_safe_path(&self, raw_path: &str) -> Result<PathBuf> {
+        let canonical = self.resolve_canonical_candidate(raw_path)?;
 
         if !canonical.starts_with(&self.root) {
             bail!("安全限制：禁止访问工作目录之外的路径: {raw_path}");
+        }
+
+        Ok(canonical)
+    }
+
+    /// 只读路径的安全校验：允许访问 self.root 或只读的 extra_read_dir，仍禁止敏感密钥文件
+    fn resolve_safe_read_path(&self, raw_path: &str) -> Result<PathBuf> {
+        let canonical = self.resolve_canonical_candidate(raw_path)?;
+
+        if !canonical.starts_with(&self.root) && !self.is_in_extra_read_dir(&canonical) {
+            bail!("安全限制：禁止访问工作目录之外的路径: {raw_path}");
+        }
+
+        if canonical.is_file() && is_sensitive_secret_file(&canonical) {
+            bail!("安全限制：禁止读取可能包含密钥的本地配置文件: {raw_path}");
         }
 
         Ok(canonical)
@@ -321,15 +459,9 @@ impl ToolBox {
         let args: ReadFileArgs =
             serde_json::from_str(arguments_json).context("read_file 参数 JSON 格式无效")?;
 
-        let file_path = self.resolve_safe_path(&args.path)?;
+        let file_path = self.resolve_safe_read_path(&args.path)?;
         if !file_path.is_file() {
             bail!("目标路径不是文件: {}", args.path);
-        }
-        if is_sensitive_secret_file(&file_path) {
-            bail!(
-                "安全限制：禁止读取可能包含密钥的本地配置文件: {}",
-                args.path
-            );
         }
 
         let bytes = fs::read(&file_path).with_context(|| format!("读取文件失败: {}", args.path))?;
@@ -388,6 +520,260 @@ impl ToolBox {
         }
 
         Ok(out)
+    }
+
+    fn exec_find_files(&self, arguments_json: &str, cancel: &CancellationToken) -> Result<String> {
+        let args: FindFilesArgs =
+            serde_json::from_str(arguments_json).context("find_files 参数 JSON 格式无效")?;
+
+        let pattern = args.pattern.trim();
+        if pattern.is_empty() {
+            bail!("pattern 不能为空");
+        }
+
+        let matcher = GlobBuilder::new(pattern)
+            .literal_separator(false)
+            .build()
+            .with_context(|| format!("无效的 glob 模式: {pattern}"))?
+            .compile_matcher();
+
+        let raw_path = args.path.as_deref().unwrap_or(".");
+        let search_root = self.resolve_safe_path(raw_path)?;
+        if !search_root.is_dir() {
+            bail!("目标路径不是目录: {raw_path}");
+        }
+
+        let mut walker = WalkBuilder::new(&search_root);
+        walker
+            .hidden(true)
+            .git_ignore(true)
+            .require_git(false)
+            .follow_links(false)
+            .sort_by_file_path(Path::cmp);
+
+        let mut out = String::new();
+        let mut count = 0usize;
+        let mut truncated = false;
+
+        for entry in walker.build() {
+            if cancel.is_cancelled() {
+                bail!("搜索已被用户中断");
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Some(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+
+            let path = entry.path();
+            if is_inside_git_dir(path, &self.root) || is_sensitive_secret_file(path) {
+                continue;
+            }
+
+            let rel_to_search = path.strip_prefix(&search_root).unwrap_or(path);
+            let rel_to_root = path.strip_prefix(&self.root).unwrap_or(path);
+            if !matches_glob(&matcher, rel_to_search, rel_to_root, path.file_name()) {
+                continue;
+            }
+
+            let rel_display = self.display_relative(path);
+            let extra_len = rel_display.len() + usize::from(!out.is_empty());
+            if count >= MAX_FIND_RESULTS
+                || (!out.is_empty() && out.len() + extra_len > MAX_OUTPUT_BYTES)
+            {
+                truncated = true;
+                break;
+            }
+
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&rel_display);
+            count += 1;
+        }
+
+        if count == 0 {
+            return Ok(format!("未找到匹配 \"{pattern}\" 的文件"));
+        }
+
+        if truncated {
+            out.push_str(&format!(
+                "\n... (匹配结果已截断，仅显示前 {count} 个；请使用更具体的 pattern 或 path 缩小范围)"
+            ));
+        }
+
+        Ok(out)
+    }
+
+    fn exec_grep(&self, arguments_json: &str, cancel: &CancellationToken) -> Result<String> {
+        let args: GrepArgs =
+            serde_json::from_str(arguments_json).context("grep 参数 JSON 格式无效")?;
+
+        if args.pattern.is_empty() {
+            bail!("pattern 不能为空");
+        }
+
+        let ci = args.case_insensitive.unwrap_or(false);
+        let regex = RegexBuilder::new(&args.pattern)
+            .case_insensitive(ci)
+            .build()
+            .with_context(|| format!("无效的正则表达式: {}", args.pattern))?;
+
+        let glob_matcher = match args
+            .glob
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+        {
+            Some(g) => Some(
+                GlobBuilder::new(g)
+                    .literal_separator(false)
+                    .build()
+                    .with_context(|| format!("无效的 glob 模式: {g}"))?
+                    .compile_matcher(),
+            ),
+            None => None,
+        };
+
+        let raw_path = args.path.as_deref().unwrap_or(".");
+        let search_target = self.resolve_safe_read_path(raw_path)?;
+
+        let mut state = GrepState::new();
+
+        if search_target.is_file() {
+            let rel_to_root = search_target
+                .strip_prefix(&self.root)
+                .unwrap_or(&search_target);
+            let allowed_by_glob = glob_matcher.as_ref().is_none_or(|m| {
+                matches_glob(m, Path::new(""), rel_to_root, search_target.file_name())
+            });
+            if allowed_by_glob {
+                self.grep_file(&search_target, &regex, &mut state);
+            }
+        } else if search_target.is_dir() {
+            let mut walker = WalkBuilder::new(&search_target);
+            walker
+                .hidden(true)
+                .git_ignore(true)
+                .require_git(false)
+                .follow_links(false)
+                .sort_by_file_path(Path::cmp);
+
+            for entry in walker.build() {
+                if cancel.is_cancelled() {
+                    bail!("搜索已被用户中断");
+                }
+                if state.is_truncated() {
+                    break;
+                }
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let Some(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+
+                let path = entry.path();
+                if is_inside_git_dir(path, &self.root) || is_sensitive_secret_file(path) {
+                    continue;
+                }
+
+                if let Some(matcher) = &glob_matcher {
+                    let rel_to_search = path.strip_prefix(&search_target).unwrap_or(path);
+                    let rel_to_root = path.strip_prefix(&self.root).unwrap_or(path);
+                    if !matches_glob(matcher, rel_to_search, rel_to_root, path.file_name()) {
+                        continue;
+                    }
+                }
+
+                self.grep_file(path, &regex, &mut state);
+            }
+        } else {
+            bail!("目标路径既不是文件也不是目录: {raw_path}");
+        }
+
+        if state.match_count == 0 {
+            return Ok(format!("未找到匹配 \"{}\" 的内容", args.pattern));
+        }
+
+        if state.truncated_by_matches {
+            state.out.push_str(&format!(
+                "\n... (匹配数超过 {MAX_GREP_MATCHES} 条，已截断；请使用更精确的 pattern、path 或 glob)"
+            ));
+        } else if state.truncated_by_bytes {
+            state.out.push_str(&format!(
+                "\n... (输出已达到 {MAX_OUTPUT_BYTES} 字节上限，已显示 {} 条匹配；请缩小搜索范围)",
+                state.match_count
+            ));
+        }
+
+        Ok(state.out)
+    }
+
+    fn grep_file(&self, path: &Path, regex: &Regex, state: &mut GrepState) {
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            return;
+        }
+
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        // 跳过含 NUL 字节或非 UTF-8 编码的二进制文件
+        if bytes.contains(&0) {
+            return;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            return;
+        };
+
+        let rel_path = self.display_relative(path);
+
+        for (idx, line) in content.lines().enumerate() {
+            if !regex.is_match(line) {
+                continue;
+            }
+            if state.match_count >= MAX_GREP_MATCHES {
+                state.truncated_by_matches = true;
+                return;
+            }
+
+            let line_no = idx + 1;
+            let trimmed = line.trim();
+            let display_line = if trimmed.len() > MAX_GREP_LINE_BYTES {
+                let cut = trimmed.floor_char_boundary(MAX_GREP_LINE_BYTES);
+                format!("{}...", &trimmed[..cut])
+            } else {
+                trimmed.to_string()
+            };
+
+            let formatted = format!("{rel_path}:{line_no}: {display_line}");
+            let extra_len = formatted.len() + usize::from(!state.out.is_empty());
+            if state.out.len() + extra_len > MAX_OUTPUT_BYTES {
+                if state.out.is_empty() {
+                    let cut = formatted.floor_char_boundary(MAX_OUTPUT_BYTES);
+                    state.out.push_str(&formatted[..cut]);
+                    state.match_count += 1;
+                }
+                state.truncated_by_bytes = true;
+                return;
+            }
+
+            if !state.out.is_empty() {
+                state.out.push('\n');
+            }
+            state.out.push_str(&formatted);
+            state.match_count += 1;
+        }
     }
 
     fn exec_write_file(&self, arguments_json: &str) -> Result<String> {
@@ -484,13 +870,16 @@ impl ToolBox {
         ))
     }
 
-    async fn exec_bash(&self, arguments_json: &str) -> Result<String> {
+    async fn exec_bash(&self, arguments_json: &str, cancel: &CancellationToken) -> Result<String> {
         let args: BashArgs =
             serde_json::from_str(arguments_json).context("bash 参数 JSON 格式无效")?;
 
         let command = args.command.trim();
         if command.is_empty() {
             bail!("command 不能为空");
+        }
+        if cancel.is_cancelled() {
+            bail!("命令已被用户中断");
         }
 
         let timeout_secs = args
@@ -507,7 +896,7 @@ impl ToolBox {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        // Unix 下将子进程放进独立进程组，超时时可一并清理整个进程树（防孤儿进程残留）
+        // Unix 下将子进程放进独立进程组，超时或中断时可一并清理整个进程树（防孤儿进程残留）
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -522,20 +911,28 @@ impl ToolBox {
         let stdout_task = tokio::spawn(read_stream_capped(stdout_pipe, MAX_STREAM_CAPTURE_BYTES));
         let stderr_task = tokio::spawn(read_stream_capped(stderr_pipe, MAX_STREAM_CAPTURE_BYTES));
 
-        let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
-
-        let status = match wait_res {
-            Ok(Ok(status)) => status,
-            Ok(Err(err)) => {
-                stdout_task.abort();
-                stderr_task.abort();
-                return Err(err).context("等待命令结束失败");
+        let status = tokio::select! {
+            wait_res = child.wait() => {
+                match wait_res {
+                    Ok(status) => status,
+                    Err(err) => {
+                        stdout_task.abort();
+                        stderr_task.abort();
+                        return Err(err).context("等待命令结束失败");
+                    }
+                }
             }
-            Err(_) => {
+            _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
                 terminate_process_tree(pid, &mut child).await;
                 stdout_task.abort();
                 stderr_task.abort();
                 bail!("命令执行超过 {timeout_secs} 秒已强制终止：{command}");
+            }
+            _ = cancel.cancelled() => {
+                terminate_process_tree(pid, &mut child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                bail!("命令已被用户中断");
             }
         };
 
@@ -720,6 +1117,24 @@ fn ensure_writable_target(path: &Path, display_path: &str) -> Result<()> {
     Ok(())
 }
 
+fn matches_glob(
+    matcher: &GlobMatcher,
+    rel_to_search: &Path,
+    rel_to_root: &Path,
+    file_name: Option<&OsStr>,
+) -> bool {
+    (!rel_to_search.as_os_str().is_empty() && matcher.is_match(rel_to_search))
+        || matcher.is_match(rel_to_root)
+        || file_name.is_some_and(|name| matcher.is_match(Path::new(name)))
+}
+
+fn is_inside_git_dir(path: &Path, base: &Path) -> bool {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .components()
+        .any(|c| c.as_os_str() == ".git")
+}
+
 /// 防止模型把包含真实 API Key 的本地配置文件读进对话或误覆盖
 fn is_sensitive_secret_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -733,7 +1148,7 @@ fn is_sensitive_secret_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -752,14 +1167,18 @@ mod tests {
         fs::write(dir.join("src/hello.txt"), "line1\nline2\nline3\n").unwrap();
 
         let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
 
-        let listing = tools.execute("list_dir", r#"{"path":"."}"#).await;
+        assert_eq!(tools.definitions().len(), 7);
+
+        let listing = tools.execute("list_dir", r#"{"path":"."}"#, &cancel).await;
         assert!(listing.contains("[dir]  src/"));
 
         let file = tools
             .execute(
                 "read_file",
                 r#"{"path":"src/hello.txt","start_line":2,"end_line":3}"#,
+                &cancel,
             )
             .await;
         assert!(file.contains("   2 | line2"));
@@ -773,14 +1192,18 @@ mod tests {
     async fn blocks_path_traversal_outside_workspace() {
         let dir = make_temp_dir("sandbox");
         let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
 
-        let read_out = tools.execute("read_file", r#"{"path":"../etc/passwd"}"#).await;
+        let read_out = tools
+            .execute("read_file", r#"{"path":"../etc/passwd"}"#, &cancel)
+            .await;
         assert!(read_out.starts_with("Error:"));
 
         let write_out = tools
             .execute(
                 "write_file",
                 r#"{"path":"../escape_happycode.txt","content":"bad"}"#,
+                &cancel,
             )
             .await;
         assert!(write_out.starts_with("Error:"));
@@ -795,17 +1218,24 @@ mod tests {
         fs::write(dir.join("config.example.toml"), "api_key = \"\"\n").unwrap();
 
         let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
 
-        let blocked_read = tools.execute("read_file", r#"{"path":"config.toml"}"#).await;
+        let blocked_read = tools
+            .execute("read_file", r#"{"path":"config.toml"}"#, &cancel)
+            .await;
         assert!(blocked_read.starts_with("Error:"));
 
         let blocked_write = tools
-            .execute("write_file", r#"{"path":"config.toml","content":"hacked"}"#)
+            .execute(
+                "write_file",
+                r#"{"path":"config.toml","content":"hacked"}"#,
+                &cancel,
+            )
             .await;
         assert!(blocked_write.starts_with("Error:"));
 
         let allowed = tools
-            .execute("read_file", r#"{"path":"config.example.toml"}"#)
+            .execute("read_file", r#"{"path":"config.example.toml"}"#, &cancel)
             .await;
         assert!(allowed.contains("api_key"));
 
@@ -816,11 +1246,13 @@ mod tests {
     async fn write_file_creates_parents_and_edit_file_enforces_unique_match() {
         let dir = make_temp_dir("write_edit");
         let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
 
         let write_res = tools
             .execute(
                 "write_file",
                 r#"{"path":"nested/demo.rs","content":"fn main() {\n    let x = 1;\n    let y = 1;\n}\n"}"#,
+                &cancel,
             )
             .await;
         assert!(write_res.contains("已新建 nested/demo.rs"));
@@ -830,6 +1262,7 @@ mod tests {
             .execute(
                 "edit_file",
                 r#"{"path":"nested/demo.rs","old_string":"= 1;","new_string":"= 2;"}"#,
+                &cancel,
             )
             .await;
         assert!(dup_res.starts_with("Error:"));
@@ -840,6 +1273,7 @@ mod tests {
             .execute(
                 "edit_file",
                 r#"{"path":"nested/demo.rs","old_string":"let x = 1;","new_string":"let x = 42;"}"#,
+                &cancel,
             )
             .await;
         assert!(ok_res.contains("已修改 nested/demo.rs"));
@@ -859,10 +1293,12 @@ mod tests {
         fs::write(dir.join("win.txt"), "a\r\nb\r\nc\r\n").unwrap();
 
         let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
         let res = tools
             .execute(
                 "edit_file",
                 r#"{"path":"win.txt","old_string":"a\nb","new_string":"a\nB"}"#,
+                &cancel,
             )
             .await;
         assert!(res.contains("已修改 win.txt"));
@@ -878,18 +1314,51 @@ mod tests {
     async fn bash_executes_command_and_enforces_timeout() {
         let dir = make_temp_dir("bash");
         let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
 
         let ok = tools
-            .execute("bash", r#"{"command":"echo hello_happycode"}"#)
+            .execute("bash", r#"{"command":"echo hello_happycode"}"#, &cancel)
             .await;
         assert!(ok.contains("exit_code: 0"));
         assert!(ok.contains("hello_happycode"));
 
         let timed_out = tools
-            .execute("bash", r#"{"command":"sleep 5","timeout_secs":1}"#)
+            .execute("bash", r#"{"command":"sleep 5","timeout_secs":1}"#, &cancel)
             .await;
         assert!(timed_out.starts_with("Error:"));
         assert!(timed_out.contains("超过 1 秒"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bash_cancellation_terminates_command_promptly() {
+        let dir = make_temp_dir("bash_cancel");
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let res = tools
+            .execute(
+                "bash",
+                r#"{"command":"sleep 10","timeout_secs":30}"#,
+                &cancel,
+            )
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(res.starts_with("Error:"));
+        assert!(res.contains("命令已被用户中断"));
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "命令中断耗时过长: {elapsed:?}"
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -904,7 +1373,10 @@ mod tests {
         fs::write(dir.join("big.txt"), big).unwrap();
 
         let tools = ToolBox::new(dir.clone()).unwrap();
-        let out = tools.execute("read_file", r#"{"path":"big.txt"}"#).await;
+        let cancel = CancellationToken::new();
+        let out = tools
+            .execute("read_file", r#"{"path":"big.txt"}"#, &cancel)
+            .await;
 
         assert!(out.contains("   1 | row 1"));
         assert!(out.contains(" 200 | row 200"));
@@ -912,5 +1384,206 @@ mod tests {
         assert!(out.contains("start_line=201"));
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn find_files_matches_recursively_respects_gitignore_and_excludes_secrets() {
+        let dir = make_temp_dir("find_files");
+        fs::write(dir.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+        fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(dir.join("src/nested")).unwrap();
+        fs::write(dir.join("src/agent.rs"), "pub fn run() {}\n").unwrap();
+        fs::write(dir.join("src/nested/helper.rs"), "pub fn help() {}\n").unwrap();
+        fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+        fs::write(dir.join("ignored_dir/skip.rs"), "fn skip() {}\n").unwrap();
+        fs::write(dir.join("debug.log"), "log\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(dir.join("config.toml"), "api_key = \"sk-secret\"\n").unwrap();
+
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        let rs_files = tools
+            .execute("find_files", r#"{"pattern":"*.rs"}"#, &cancel)
+            .await;
+        assert!(rs_files.contains("main.rs"));
+        assert!(rs_files.contains("src/agent.rs"));
+        assert!(rs_files.contains("src/nested/helper.rs"));
+        assert!(!rs_files.contains("ignored_dir/skip.rs"));
+        assert!(!rs_files.contains("Cargo.toml"));
+
+        let toml_files = tools
+            .execute("find_files", r#"{"pattern":"*.toml"}"#, &cancel)
+            .await;
+        assert!(toml_files.contains("Cargo.toml"));
+        assert!(!toml_files.contains("config.toml"));
+
+        let log_files = tools
+            .execute("find_files", r#"{"pattern":"*.log"}"#, &cancel)
+            .await;
+        assert!(!log_files.contains("debug.log"));
+
+        let sub_files = tools
+            .execute(
+                "find_files",
+                r#"{"pattern":"*agent*","path":"src"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(sub_files.contains("src/agent.rs"));
+        assert!(!sub_files.contains("main.rs"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grep_supports_regex_case_insensitive_glob_and_skips_ignored_secret_and_binary() {
+        let dir = make_temp_dir("grep");
+        fs::write(dir.join(".gitignore"), "ignored.rs\n").unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn HelloWorld() {\n    let token = 42;\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/notes.md"), "hello world docs\n").unwrap();
+        fs::write(dir.join("ignored.rs"), "fn HelloWorld() {}\n").unwrap();
+        fs::write(
+            dir.join("config.toml"),
+            "api_key = \"HelloWorld_secret\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("blob.bin"), b"HelloWorld\x00\xff\xfe").unwrap();
+
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        // 正则匹配
+        let regex_res = tools
+            .execute("grep", r#"{"pattern":"token\\s*=\\s*\\d+"}"#, &cancel)
+            .await;
+        assert!(regex_res.contains("src/lib.rs:2: let token = 42;"));
+
+        // 区分大小写 vs 忽略大小写，同时确保忽略 .gitignore / config.toml / 二进制文件
+        let sensitive = tools
+            .execute("grep", r#"{"pattern":"helloworld"}"#, &cancel)
+            .await;
+        assert!(!sensitive.contains("src/lib.rs"));
+
+        let insensitive = tools
+            .execute(
+                "grep",
+                r#"{"pattern":"helloworld","case_insensitive":true}"#,
+                &cancel,
+            )
+            .await;
+        assert!(insensitive.contains("src/lib.rs:1: pub fn HelloWorld() {"));
+        assert!(!insensitive.contains("ignored.rs"));
+        assert!(!insensitive.contains("config.toml"));
+        assert!(!insensitive.contains("blob.bin"));
+
+        // glob 过滤
+        let glob_filtered = tools
+            .execute(
+                "grep",
+                r#"{"pattern":"hello","case_insensitive":true,"glob":"*.md"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(glob_filtered.contains("src/notes.md:1: hello world docs"));
+        assert!(!glob_filtered.contains("src/lib.rs"));
+
+        // 单文件搜索
+        let single_file = tools
+            .execute(
+                "grep",
+                r#"{"pattern":"HelloWorld","path":"src/lib.rs"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(single_file.contains("src/lib.rs:1: pub fn HelloWorld() {"));
+
+        // 禁止直接搜索敏感配置文件
+        let secret_grep = tools
+            .execute(
+                "grep",
+                r#"{"pattern":"HelloWorld","path":"config.toml"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(secret_grep.starts_with("Error:"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn extra_read_dir_allows_read_only_access_and_blocks_writes() {
+        let workspace = make_temp_dir("extra_ws");
+        let extra_parent = make_temp_dir("extra_pastes_parent");
+        let paste_dir = extra_parent.join("lazy_pastes");
+
+        let mut tools = ToolBox::new(workspace.clone()).unwrap();
+        // 先设置尚未创建的目录，验证懒创建后再访问也能正确规范化放行
+        tools.set_extra_read_dir(Some(paste_dir.clone()));
+
+        fs::create_dir_all(&paste_dir).unwrap();
+        let paste_file = paste_dir.join("paste_001.txt");
+        fs::write(&paste_file, "first line\nsecond line\n").unwrap();
+        let paste_secret = paste_dir.join("config.toml");
+        fs::write(&paste_secret, "api_key = \"sk-secret\"\n").unwrap();
+
+        let cancel = CancellationToken::new();
+
+        let read_args = json!({ "path": paste_file.to_string_lossy() }).to_string();
+        let read_res = tools.execute("read_file", &read_args, &cancel).await;
+        assert!(read_res.contains("   1 | first line"));
+        assert!(read_res.contains("   2 | second line"));
+
+        let grep_args = json!({
+            "pattern": "second",
+            "path": paste_file.to_string_lossy()
+        })
+        .to_string();
+        let grep_res = tools.execute("grep", &grep_args, &cancel).await;
+        assert!(grep_res.contains(":2: second line"));
+
+        // 即使在 extra_read_dir 中也禁止读取密钥配置文件
+        let secret_args = json!({ "path": paste_secret.to_string_lossy() }).to_string();
+        let secret_res = tools.execute("read_file", &secret_args, &cancel).await;
+        assert!(secret_res.starts_with("Error:"));
+
+        // 禁止向 extra_read_dir 写入或编辑（无论是已有文件还是新建文件）
+        let overwrite_args = json!({
+            "path": paste_file.to_string_lossy(),
+            "content": "tampered"
+        })
+        .to_string();
+        let overwrite_res = tools.execute("write_file", &overwrite_args, &cancel).await;
+        assert!(overwrite_res.starts_with("Error:"));
+
+        let new_file_args = json!({
+            "path": paste_dir.join("new.txt").to_string_lossy(),
+            "content": "tampered"
+        })
+        .to_string();
+        let new_file_res = tools.execute("write_file", &new_file_args, &cancel).await;
+        assert!(new_file_res.starts_with("Error:"));
+
+        let edit_args = json!({
+            "path": paste_file.to_string_lossy(),
+            "old_string": "first line",
+            "new_string": "hacked"
+        })
+        .to_string();
+        let edit_res = tools.execute("edit_file", &edit_args, &cancel).await;
+        assert!(edit_res.starts_with("Error:"));
+
+        assert_eq!(
+            fs::read_to_string(&paste_file).unwrap(),
+            "first line\nsecond line\n"
+        );
+
+        fs::remove_dir_all(workspace).unwrap();
+        fs::remove_dir_all(extra_parent).unwrap();
     }
 }

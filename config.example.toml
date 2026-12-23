@@ -5,6 +5,9 @@
 base_url = "https://api.deepseek.com/v1"
 api_key = ""
 model = "deepseek-chat"
+# 可选：手动指定上下文窗口。不填则启动时从接口 /models 自动获取，获取不到时按 128000 处理。
+# 想更早压缩以节省 token，可在这里填一个更小的值（60% 折叠 / 80% 自动压缩）
+# context_window = 200000
 
 # 方式二：OpenCode Go 订阅接口（按需取消注释并替换上面三行）
 # base_url = "https://opencode.ai/inference/go/openai/v1"
