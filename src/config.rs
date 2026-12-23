@@ -116,6 +116,8 @@ pub struct Config {
     pub presets_with_effort: BTreeSet<String>,
     /// 各预设显式配置（含继承自顶层）的上下文窗口
     pub preset_windows: BTreeMap<String, u64>,
+    /// 各模型预设实际定义所在的配置文件路径（供 `/effort` 写回原文件）
+    pub preset_sources: BTreeMap<String, PathBuf>,
     /// 下次启动时，按模型 ID 选用模型会连接的地址
     pub default_base_url: String,
 }
@@ -216,7 +218,11 @@ impl Config {
             && let Some(profile) = self.models.get_mut(name)
         {
             profile.reasoning_effort = effort;
-            let path = self.active_path()?;
+            let path = self
+                .preset_sources
+                .get(name)
+                .cloned()
+                .map_or_else(|| self.active_path(), Ok)?;
             write_setting(&path, &["models", name, "reasoning_effort"], &value)?;
             return Ok(path);
         }
@@ -337,12 +343,23 @@ impl Config {
     }
 }
 
-/// 用用户级配置补上项目层未指定的个人偏好与扩展配置节（`sandbox`/`mcp`/`hooks`）。
+/// 用用户级配置补上项目层未指定的个人偏好、权限策略与扩展配置节（`mode`/`permission`/`sandbox`/`mcp`/`hooks`）。
 /// 仅当项目层未覆盖 `base_url`/`api_key` 且 `[models.*]` 不含“指定自定义地址但未自带密钥”的预设时，
 /// 才继承用户级连接信息；防止用户级 API Key 外泄到项目配置指定的地址。
-fn inherit_from_user(project: &mut FileConfig, user: FileConfig, defined: &BTreeSet<String>) {
+/// 返回本次从用户层实际补入的模型预设别名列表（供调用方记录写回来源文件）。
+fn inherit_from_user(
+    project: &mut FileConfig,
+    user: FileConfig,
+    defined: &BTreeSet<String>,
+) -> Vec<String> {
     project.reasoning_effort = project.reasoning_effort.take().or(user.reasoning_effort);
     project.send_mode = project.send_mode.or(user.send_mode);
+    if !defined.contains("mode") {
+        project.mode = project.mode.or(user.mode);
+    }
+    if !defined.contains("permission") {
+        project.permission = user.permission;
+    }
     if !defined.contains("sandbox") {
         project.sandbox = user.sandbox;
     }
@@ -360,6 +377,7 @@ fn inherit_from_user(project: &mut FileConfig, user: FileConfig, defined: &BTree
         .values()
         .any(|m| clean_opt(m.base_url.clone()).is_some() && clean_opt(m.api_key.clone()).is_none());
 
+    let mut inherited_presets = Vec::new();
     if !project_overrides_base_url
         && !project_overrides_api_key
         && !project_has_keyless_custom_model
@@ -368,10 +386,22 @@ fn inherit_from_user(project: &mut FileConfig, user: FileConfig, defined: &BTree
         project.api_key = user.api_key;
         project.model = project.model.take().or(user.model);
         project.context_window = project.context_window.or(user.context_window);
+        let existing_aliases: BTreeSet<String> = project
+            .models
+            .keys()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
         for (alias, profile) in user.models {
-            project.models.entry(alias).or_insert(profile);
+            let trimmed = alias.trim().to_string();
+            if trimmed.is_empty() || existing_aliases.contains(&trimmed) {
+                continue;
+            }
+            inherited_presets.push(trimmed);
+            project.models.insert(alias, profile);
         }
     }
+    inherited_presets
 }
 
 fn load_config_inner(
@@ -464,16 +494,32 @@ fn load_config_inner(
         }
     };
 
+    let mut preset_sources = BTreeMap::new();
+    if let Some(active) = &config_path {
+        for raw_alias in file_cfg.models.keys() {
+            let alias = raw_alias.trim();
+            if !alias.is_empty() {
+                preset_sources.insert(alias.to_string(), active.clone());
+            }
+        }
+    }
+
     if let (Some(active), Some(user)) = (&config_path, user_path.filter(|p| p.exists()))
         && !is_same_file(active, user)
     {
         match read_file_config(user) {
-            Ok(user_cfg) => inherit_from_user(&mut file_cfg, user_cfg, &active_keys),
+            Ok(user_cfg) => {
+                for alias in inherit_from_user(&mut file_cfg, user_cfg, &active_keys) {
+                    preset_sources.insert(alias, user.to_path_buf());
+                }
+            }
             Err(err) => tracing::warn!(error = %err, "用户级配置无法读取，忽略其中的偏好"),
         }
     }
 
-    build_config(file_cfg, overrides, env_overrides, work_dir, config_path)
+    let mut cfg = build_config(file_cfg, overrides, env_overrides, work_dir, config_path)?;
+    cfg.preset_sources = preset_sources;
+    Ok(cfg)
 }
 
 fn verify_project_trust(
@@ -510,6 +556,12 @@ fn verify_project_trust(
 impl FileConfig {
     fn inherit_preferences(&mut self, user: Self) {
         let mut defined = BTreeSet::new();
+        if self.mode.is_some() {
+            defined.insert("mode".to_string());
+        }
+        if self.permission != PermissionConfig::default() {
+            defined.insert("permission".to_string());
+        }
         if self.sandbox != FileSandboxConfig::default() {
             defined.insert("sandbox".to_string());
         }
@@ -519,7 +571,7 @@ impl FileConfig {
         if self.hooks != FileHooksConfig::default() {
             defined.insert("hooks".to_string());
         }
-        inherit_from_user(self, user, &defined);
+        let _ = inherit_from_user(self, user, &defined);
     }
 }
 
@@ -646,6 +698,7 @@ fn build_config(
         preferred_effort,
         presets_with_effort,
         preset_windows: preset_explicit_windows,
+        preset_sources: BTreeMap::new(),
         default_base_url,
     })
 }
@@ -1477,6 +1530,131 @@ model = "deepseek-v4.1-flash"
         let user_parsed: FileConfig = toml::from_str(&fs::read_to_string(&user_cfg).unwrap()).unwrap();
         inherit_from_user(&mut evil, user_parsed, &BTreeSet::new());
         assert_eq!(evil.api_key, None);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_config_preserves_user_mode_permission_and_preset_effort_source() {
+        use crate::config_file::SandboxMode;
+        use crate::permission::{PermissionAction, PermissionEngine};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            env::temp_dir().join(format!("happycode_cfg_inherit_{nanos}_{}", std::process::id()));
+        let work_dir = root.join("repo");
+        let home_dir = root.join("home");
+        fs::create_dir_all(work_dir.join(".happycode")).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let user_cfg = home_dir.join("config.toml");
+        let trust_file = home_dir.join("trust.json");
+        let proj_cfg = project_config_path(&work_dir);
+        fs::write(
+            &user_cfg,
+            r#"
+            base_url = "https://user.example/v1"
+            api_key = "sk-user-global"
+            model = "pro"
+            mode = "plan"
+
+            [permission]
+            edit = "deny"
+
+            [models.pro]
+            model = "deepseek-v4-pro"
+            reasoning_effort = "high"
+            "#,
+        )
+        .unwrap();
+
+        // 1) 仅含无害偏好 send_mode = "queue"：免审选中，仍须继承用户级 Plan 模式与显式 deny
+        fs::write(&proj_cfg, "send_mode = \"queue\"\n").unwrap();
+        let harmless_loaded = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| panic!("仅含无害键不应触发审批"),
+        )
+        .unwrap();
+        assert_eq!(harmless_loaded.send_mode, SendMode::Queue);
+        assert_eq!(harmless_loaded.mode, AgentMode::Plan);
+        let perm = PermissionEngine::new(harmless_loaded.permission.clone());
+        assert_eq!(
+            perm.evaluate(AgentMode::Plan, "write_file", "src/main.rs"),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            perm.evaluate(AgentMode::Build, "write_file", "src/main.rs"),
+            PermissionAction::Deny
+        );
+
+        // CLI --mode build 仍优先于继承的 mode = "plan"，但用户 [permission] deny 依然生效
+        let cli_build = load_config_inner(
+            &CliOverrides {
+                mode: Some(AgentMode::Build),
+                ..CliOverrides::default()
+            },
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(cli_build.mode, AgentMode::Build);
+        assert_eq!(
+            PermissionEngine::new(cli_build.permission.clone()).evaluate(
+                AgentMode::Build,
+                "write_file",
+                "src/main.rs"
+            ),
+            PermissionAction::Deny
+        );
+
+        // 2) 仅含 [sandbox] 的项目配置：批准后同样继承用户 mode/permission 与预设，
+        //    且修改继承预设 pro 的专属 reasoning_effort 会写回用户配置文件并可重新加载
+        fs::write(&proj_cfg, "[sandbox]\nmode = \"read-only\"\n").unwrap();
+        let mut ext_loaded = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(ext_loaded.sandbox.mode, Some(SandboxMode::ReadOnly));
+        assert_eq!(ext_loaded.mode, AgentMode::Plan);
+        assert_eq!(
+            PermissionEngine::new(ext_loaded.permission.clone()).evaluate(
+                AgentMode::Build,
+                "write_file",
+                "src/main.rs"
+            ),
+            PermissionAction::Deny
+        );
+        assert_eq!(ext_loaded.effort_for("pro").as_deref(), Some("high"));
+
+        let saved_path = ext_loaded.save_effort("pro", Some("low".to_string())).unwrap();
+        assert_eq!(saved_path, user_cfg);
+        let reloaded = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            work_dir,
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| panic!("已批准配置变动前不应再次审批"),
+        )
+        .unwrap();
+        assert_eq!(reloaded.effort_for("pro").as_deref(), Some("low"));
+        assert_eq!(reloaded.sandbox.mode, Some(SandboxMode::ReadOnly));
+        assert_eq!(reloaded.mode, AgentMode::Plan);
 
         fs::remove_dir_all(root).unwrap();
     }
