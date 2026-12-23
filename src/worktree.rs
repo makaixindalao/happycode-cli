@@ -2,9 +2,10 @@
 #![allow(dead_code)]
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -16,8 +17,17 @@ const BASELINE_COMMIT_MESSAGE: &str = "hac-worktree-base";
 const BASELINE_AUTHOR_NAME: &str = "hac";
 const BASELINE_AUTHOR_EMAIL: &str = "hac@local";
 const MAX_UNIT_ID_LEN: usize = 128;
+const OWNERS_DIR_NAME: &str = ".hac-owners";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct WorktreeOwnerRecord {
+    pid: u32,
+    unit_id: String,
+    repo_root: PathBuf,
+    worktree_path: PathBuf,
+}
 
 /// 单个并行 worker 的 Git Worktree 句柄
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +138,9 @@ impl WorktreeManager {
                     tmp_index.display()
                 )
             })?;
+            // 清除临时 index 上的 assume-unchanged / skip-worktree（仅针对磁盘存在的文件），
+            // 避免 git add -A 跳过用户本地修改，同时保持主仓库真实 index 原样。
+            clear_index_hide_flags(&self.repo_root, &tmp_index)?;
         } else {
             let mut cmd = base_git_command(&self.repo_root);
             cmd.env("GIT_INDEX_FILE", &tmp_index)
@@ -191,14 +204,22 @@ impl WorktreeManager {
 
         self.touched.store(true, Ordering::SeqCst);
 
+        let owner_record = WorktreeOwnerRecord {
+            pid: std::process::id(),
+            unit_id: unit_id.to_string(),
+            repo_root: self.repo_root.clone(),
+            worktree_path: wt_path.clone(),
+        };
+        let owner_path = write_owner_record(&base_dir_canon, &owner_record)?;
+
         let mut cmd = base_git_command(&self.repo_root);
         cmd.args(["worktree", "add", "--detach"])
             .arg(&wt_path)
             .arg(&resolved_commit);
         if let Err(err) = run_git_checked(cmd, "git worktree add --detach") {
-            if wt_path.exists() {
-                let _ = fs::remove_dir_all(&wt_path);
-            }
+            let _ = self.remove_worktree_path(&wt_path);
+            let _ = fs::remove_file(&owner_path);
+            remove_empty_owners_dir(&base_dir_canon);
             let _ = self.run_prune();
             return Err(err);
         }
@@ -255,6 +276,7 @@ impl WorktreeManager {
             "--cached",
             "--binary",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
             "--no-renames",
             "--src-prefix=a/",
@@ -263,8 +285,11 @@ impl WorktreeManager {
             "--",
         ]);
         let patch_output = run_git_output(patch_cmd, "git diff --cached --binary")?;
-        let patch = String::from_utf8(patch_output.stdout)
-            .with_context(|| format!("单元 {} 的 diff 补丁包含非 UTF-8 字节", handle.unit_id))?;
+        let patch = match String::from_utf8(patch_output.stdout) {
+            Ok(text) => text,
+            Err(_) => build_utf8_safe_patch(&handle.path, base_commit, &modified_files)
+                .with_context(|| format!("为单元 {} 生成 ASCII 二进制补丁失败", handle.unit_id))?,
+        };
 
         Ok(WorktreeDiff {
             unit_id: handle.unit_id.clone(),
@@ -305,31 +330,44 @@ impl WorktreeManager {
             });
         }
 
-        let overlaps = detect_wave_overlaps(&active_diffs);
+        let ignore_case = self.is_case_insensitive();
+        let overlaps = detect_wave_overlaps(&active_diffs, ignore_case);
         let mut merged_units: Vec<String> = Vec::new();
         let mut merged_files: BTreeSet<String> = BTreeSet::new();
-        let mut conflicts: Vec<MergeConflict> = Vec::new();
+        let mut conflicts: BTreeMap<usize, MergeConflict> = BTreeMap::new();
 
+        // 阶段一：在修改主工作区之前，先完成已知冲突（跨 worker 重叠 / 空补丁）的归档。
+        // 若归档失败，此时主工作区尚未被改动，直接返回 Err 保证状态一致。
         for (idx, diff) in active_diffs.iter().enumerate() {
             if let Some(conflicting_files) = overlaps.get(&idx) {
                 let patch_path = archive_patch(patch_archive_dir, &diff.unit_id, &diff.patch)?;
-                conflicts.push(MergeConflict {
-                    unit_id: diff.unit_id.clone(),
-                    reason: format!("波次内跨 worker 修改重叠: {}", conflicting_files.join(", ")),
-                    conflicting_files: conflicting_files.clone(),
-                    patch_path: Some(patch_path),
-                });
-                continue;
-            }
-
-            if diff.patch.trim().is_empty() {
+                conflicts.insert(
+                    idx,
+                    MergeConflict {
+                        unit_id: diff.unit_id.clone(),
+                        reason: format!("波次内跨 worker 修改重叠: {}", conflicting_files.join(", ")),
+                        conflicting_files: conflicting_files.clone(),
+                        patch_path: Some(patch_path),
+                    },
+                );
+            } else if diff.patch.trim().is_empty() {
                 let patch_path = archive_patch(patch_archive_dir, &diff.unit_id, &diff.patch)?;
-                conflicts.push(MergeConflict {
-                    unit_id: diff.unit_id.clone(),
-                    reason: "单元声明了修改文件但补丁内容为空".to_string(),
-                    conflicting_files: diff.modified_files.clone(),
-                    patch_path: Some(patch_path),
-                });
+                conflicts.insert(
+                    idx,
+                    MergeConflict {
+                        unit_id: diff.unit_id.clone(),
+                        reason: "单元声明了修改文件但补丁内容为空".to_string(),
+                        conflicting_files: diff.modified_files.clone(),
+                        patch_path: Some(patch_path),
+                    },
+                );
+            }
+        }
+
+        // 阶段二：逐一校验并合入无重叠补丁；若后续归档失败，保留 merged_units 并以
+        // patch_path = None 记录归档错误信息，绝不丢弃已合入状态。
+        for (idx, diff) in active_diffs.iter().enumerate() {
+            if conflicts.contains_key(&idx) {
                 continue;
             }
 
@@ -340,18 +378,22 @@ impl WorktreeManager {
                     .to_string();
                 let conflicting_files =
                     extract_conflicting_files(&stderr, &diff.modified_files);
-                let patch_path = archive_patch(patch_archive_dir, &diff.unit_id, &diff.patch)?;
-                let reason = if stderr.is_empty() {
+                let base_reason = if stderr.is_empty() {
                     "git apply --check 失败".to_string()
                 } else {
                     format!("git apply --check 失败: {stderr}")
                 };
-                conflicts.push(MergeConflict {
-                    unit_id: diff.unit_id.clone(),
-                    reason,
-                    conflicting_files,
-                    patch_path: Some(patch_path),
-                });
+                let (patch_path, reason) =
+                    archive_conflict_with_reason(patch_archive_dir, &diff.unit_id, &diff.patch, base_reason);
+                conflicts.insert(
+                    idx,
+                    MergeConflict {
+                        unit_id: diff.unit_id.clone(),
+                        reason,
+                        conflicting_files,
+                        patch_path,
+                    },
+                );
                 continue;
             }
 
@@ -362,18 +404,22 @@ impl WorktreeManager {
                     .to_string();
                 let conflicting_files =
                     extract_conflicting_files(&stderr, &diff.modified_files);
-                let patch_path = archive_patch(patch_archive_dir, &diff.unit_id, &diff.patch)?;
-                let reason = if stderr.is_empty() {
+                let base_reason = if stderr.is_empty() {
                     "git apply 失败".to_string()
                 } else {
                     format!("git apply 失败: {stderr}")
                 };
-                conflicts.push(MergeConflict {
-                    unit_id: diff.unit_id.clone(),
-                    reason,
-                    conflicting_files,
-                    patch_path: Some(patch_path),
-                });
+                let (patch_path, reason) =
+                    archive_conflict_with_reason(patch_archive_dir, &diff.unit_id, &diff.patch, base_reason);
+                conflicts.insert(
+                    idx,
+                    MergeConflict {
+                        unit_id: diff.unit_id.clone(),
+                        reason,
+                        conflicting_files,
+                        patch_path,
+                    },
+                );
                 continue;
             }
 
@@ -391,24 +437,46 @@ impl WorktreeManager {
         } else {
             Ok(MergeOutcome::Conflict {
                 merged_units,
-                conflicts,
+                conflicts: conflicts.into_values().collect(),
             })
         }
     }
 
-    /// 强制移除指定 worktree 并清理对应 git 元数据与残留目录。
+    /// 强制移除本管理器持有的指定 worktree 并清理对应 git 元数据与归属记录。
     pub fn remove_worktree(&self, handle: &WorktreeHandle) {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        self.remove_worktree_path(&handle.path);
-        active.remove(&handle.unit_id);
+        let Some(tracked) = active.get(&handle.unit_id) else {
+            tracing::warn!(
+                unit_id = %handle.unit_id,
+                path = %handle.path.display(),
+                "忽略非当前管理器持有的 worktree 移除请求"
+            );
+            return;
+        };
+        if resolve_path(&tracked.path) != resolve_path(&handle.path) {
+            tracing::warn!(
+                unit_id = %handle.unit_id,
+                expected = %tracked.path.display(),
+                actual = %handle.path.display(),
+                "忽略路径不匹配的 worktree 移除请求"
+            );
+            return;
+        }
+        let tracked_path = tracked.path.clone();
+        if self.remove_worktree_path(&tracked_path) {
+            let base_dir_canon = resolve_path(&self.base_dir);
+            remove_owner_record(&base_dir_canon, &handle.unit_id);
+            remove_empty_owners_dir(&base_dir_canon);
+            active.remove(&handle.unit_id);
+        }
         let _ = self.run_prune();
     }
 
-    /// 清理本管理器跟踪的及 `base_dir` 下所有残留的临时 worktree，并在为空时移除 `base_dir`。
+    /// 清理本管理器持有的全部 worktree，以及 `base_dir` 下归属记录确认属于本仓库且
+    /// 所属进程已退出的孤儿 worktree；若 `base_dir` 为空则一并移除。
     pub fn cleanup_all(&self) {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let tracked: Vec<WorktreeHandle> = active.values().cloned().collect();
-        active.clear();
 
         let base_dir_canon = resolve_path(&self.base_dir);
         let repo_root_canon = resolve_path(&self.repo_root);
@@ -416,30 +484,54 @@ impl WorktreeManager {
 
         for handle in tracked {
             let key = resolve_path(&handle.path);
-            if removed_paths.insert(key) {
-                self.remove_worktree_path(&handle.path);
+            if self.remove_worktree_path(&handle.path) {
+                remove_owner_record(&base_dir_canon, &handle.unit_id);
+                active.remove(&handle.unit_id);
+                removed_paths.insert(key);
             }
         }
 
-        if self.base_dir.exists() || self.touched.load(Ordering::SeqCst) {
-            for listed in self.list_worktree_paths() {
-                let listed_canon = resolve_path(&listed);
-                if listed_canon != repo_root_canon
-                    && listed_canon != base_dir_canon
-                    && listed_canon.starts_with(&base_dir_canon)
-                    && removed_paths.insert(listed_canon)
+        if self.base_dir.exists() {
+            for (owner_path, owner) in load_owner_records(&base_dir_canon) {
+                if validate_unit_id(&owner.unit_id).is_err() {
+                    continue;
+                }
+                if owner_path.file_name().and_then(OsStr::to_str)
+                    != Some(format!("{}.json", owner.unit_id).as_str())
                 {
-                    self.remove_worktree_path(&listed);
+                    continue;
+                }
+                if resolve_path(&owner.repo_root) != repo_root_canon {
+                    continue;
+                }
+                let expected_path = base_dir_canon.join(&owner.unit_id);
+                let owner_wt_canon = resolve_path(&owner.worktree_path);
+                if owner_wt_canon != expected_path
+                    || owner_wt_canon == repo_root_canon
+                    || owner_wt_canon == base_dir_canon
+                    || !owner_wt_canon.starts_with(&base_dir_canon)
+                {
+                    continue;
+                }
+                if is_pid_alive(owner.pid) {
+                    continue;
+                }
+                if removed_paths.contains(&owner_wt_canon)
+                    || self.remove_worktree_path(&owner_wt_canon)
+                {
+                    let _ = fs::remove_file(&owner_path);
+                    removed_paths.insert(owner_wt_canon);
                 }
             }
         }
 
         let _ = self.run_prune();
+        remove_empty_owners_dir(&base_dir_canon);
 
         if self.base_dir.exists() {
             let _ = fs::remove_dir(&self.base_dir);
         }
-        self.touched.store(false, Ordering::SeqCst);
+        self.touched.store(!active.is_empty(), Ordering::SeqCst);
     }
 
     fn resolve_git_index_path(&self) -> Result<PathBuf> {
@@ -491,7 +583,20 @@ impl WorktreeManager {
         Ok(output)
     }
 
-    fn remove_worktree_path(&self, path: &Path) {
+    fn is_case_insensitive(&self) -> bool {
+        if is_fs_case_insensitive(&self.repo_root) {
+            return true;
+        }
+        let Ok(output) = base_git_command(&self.repo_root)
+            .args(["config", "--bool", "core.ignorecase"])
+            .output()
+        else {
+            return false;
+        };
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
+    }
+
+    fn remove_worktree_path(&self, path: &Path) -> bool {
         let target_canon = resolve_path(path);
         let base_canon = resolve_path(&self.base_dir);
         let repo_canon = resolve_path(&self.repo_root);
@@ -504,28 +609,54 @@ impl WorktreeManager {
                 base_dir = %self.base_dir.display(),
                 "拒绝删除 base_dir 之外或指向主仓库的 worktree 路径"
             );
-            return;
+            return false;
         }
 
         let mut cmd = base_git_command(&self.repo_root);
         cmd.args(["worktree", "remove", "--force"]).arg(path);
-        match cmd.output() {
-            Ok(output) if !output.status.success() => {
+        let git_removed = match cmd.output() {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 tracing::warn!(
                     path = %path.display(),
                     stderr = %stderr.trim(),
-                    "git worktree remove --force 返回非零状态，继续清理目录"
+                    "git worktree remove --force 拒绝或失败，核验注册状态后再决定是否清理目录"
                 );
+                false
             }
             Err(err) => {
                 tracing::warn!(
                     path = %path.display(),
                     error = %err,
-                    "调用 git worktree remove --force 失败，继续清理目录"
+                    "调用 git worktree remove --force 失败，核验注册状态后再决定是否清理目录"
                 );
+                false
             }
-            Ok(_) => {}
+        };
+
+        if git_removed {
+            return !path.exists();
+        }
+
+        // Git 拒绝删除时严禁无条件递归删除：仅当确认该路径已不在 git worktree list 中时
+        // 才清理残留未注册目录；若仍被 Git 跟踪或无法查询注册表，则保留现场并告警。
+        let Some(listed) = self.list_worktree_paths() else {
+            tracing::warn!(
+                path = %path.display(),
+                "无法查询 git worktree list，拒绝直接删除目录"
+            );
+            return false;
+        };
+        if listed
+            .iter()
+            .any(|registered| resolve_path(registered) == target_canon)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "worktree 仍被 Git 注册（可能已锁定或权限受限），拒绝直接递归删除目录"
+            );
+            return false;
         }
 
         if path.exists()
@@ -534,33 +665,35 @@ impl WorktreeManager {
             tracing::warn!(
                 path = %path.display(),
                 error = %err,
-                "清理残留 worktree 目录失败"
+                "清理未注册残留 worktree 目录失败"
             );
+            return false;
         }
+        true
     }
 
-    fn list_worktree_paths(&self) -> Vec<PathBuf> {
-        let Ok(output) = base_git_command(&self.repo_root)
+    fn list_worktree_paths(&self) -> Option<Vec<PathBuf>> {
+        let output = base_git_command(&self.repo_root)
             .args(["worktree", "list", "--porcelain"])
             .output()
-        else {
-            return Vec::new();
-        };
+            .ok()?;
         if !output.status.success() {
-            return Vec::new();
+            return None;
         }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let stripped = line.strip_prefix("worktree ")?;
-                let path = stripped.strip_suffix('\r').unwrap_or(stripped);
-                if path.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(path))
-                }
-            })
-            .collect()
+        Some(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let stripped = line.strip_prefix("worktree ")?;
+                    let path = stripped.strip_suffix('\r').unwrap_or(stripped);
+                    if path.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(path))
+                    }
+                })
+                .collect(),
+        )
     }
 
     fn run_prune(&self) -> Result<()> {
@@ -577,10 +710,401 @@ impl WorktreeManager {
 impl Drop for WorktreeManager {
     fn drop(&mut self) {
         let has_active = !self.active.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        if has_active || self.touched.load(Ordering::SeqCst) || self.base_dir.exists() {
+        if has_active || self.touched.load(Ordering::SeqCst) {
             self.cleanup_all();
         }
     }
+}
+
+fn owners_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join(OWNERS_DIR_NAME)
+}
+
+fn owner_record_path(base_dir: &Path, unit_id: &str) -> PathBuf {
+    owners_dir(base_dir).join(format!("{unit_id}.json"))
+}
+
+fn write_owner_record(base_dir: &Path, record: &WorktreeOwnerRecord) -> Result<PathBuf> {
+    let dir = owners_dir(base_dir);
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("创建 worktree 归属记录目录失败: {}", dir.display()))?;
+    let path = owner_record_path(base_dir, &record.unit_id);
+    let json = serde_json::to_vec(record).context("序列化 worktree 归属记录失败")?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("创建 worktree 归属记录失败（可能已被占用）: {}", path.display()))?;
+    if let Err(err) = file.write_all(&json) {
+        let _ = fs::remove_file(&path);
+        return Err(err).with_context(|| format!("写入 worktree 归属记录失败: {}", path.display()));
+    }
+    Ok(path)
+}
+
+fn remove_owner_record(base_dir: &Path, unit_id: &str) {
+    let path = owner_record_path(base_dir, unit_id);
+    if path.exists()
+        && let Err(err) = fs::remove_file(&path)
+    {
+        tracing::warn!(path = %path.display(), error = %err, "删除 worktree 归属记录失败");
+    }
+}
+
+fn remove_empty_owners_dir(base_dir: &Path) {
+    let dir = owners_dir(base_dir);
+    if dir.exists() {
+        let _ = fs::remove_dir(&dir);
+    }
+}
+
+fn load_owner_records(base_dir: &Path) -> Vec<(PathBuf, WorktreeOwnerRecord)> {
+    let dir = owners_dir(base_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read(&path) else {
+            continue;
+        };
+        match serde_json::from_slice::<WorktreeOwnerRecord>(&raw) {
+            Ok(record) => records.push((path, record)),
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "跳过无法解析的 worktree 归属记录"
+                );
+            }
+        }
+    }
+    records
+}
+
+/// 探测指定 PID 是否仍存活；无法确定时保守返回 `true`（宁可漏回收也不误删活跃 worktree）。
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(output) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return true;
+        };
+        output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// 探测 `repo_root` 所在文件系统是否大小写不敏感。
+fn is_fs_case_insensitive(repo_root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(lower) = fs::symlink_metadata(repo_root.join(".git")) else {
+            return false;
+        };
+        let Ok(upper) = fs::symlink_metadata(repo_root.join(".GIT")) else {
+            return false;
+        };
+        lower.dev() == upper.dev() && lower.ino() == upper.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = repo_root;
+        false
+    }
+}
+
+/// 清除临时 index 上妨碍 `git add -A` 检查本地工作区改动的标记。
+/// - `assume-unchanged`：无条件清除（仅作用于临时 index）；
+/// - `skip-worktree`：仅在工作区磁盘存在对应文件时清除，避免破坏 sparse-checkout。
+fn clear_index_hide_flags(repo_root: &Path, tmp_index: &Path) -> Result<()> {
+    let mut cmd = base_git_command(repo_root);
+    cmd.env("GIT_INDEX_FILE", tmp_index)
+        .args(["ls-files", "-v", "-z"]);
+    let output = run_git_output(cmd, "git ls-files -v (临时 index)")?;
+
+    let mut assume_unchanged: Vec<u8> = Vec::new();
+    let mut skip_worktree: Vec<u8> = Vec::new();
+
+    for entry in output.stdout.split(|&b| b == 0) {
+        if entry.len() < 3 || entry[1] != b' ' {
+            continue;
+        }
+        let tag = entry[0];
+        let path_bytes = &entry[2..];
+        if tag.is_ascii_lowercase() {
+            assume_unchanged.extend_from_slice(path_bytes);
+            assume_unchanged.push(0);
+        }
+        if (tag == b'S' || tag == b's') && worktree_path_exists(repo_root, path_bytes) {
+            skip_worktree.extend_from_slice(path_bytes);
+            skip_worktree.push(0);
+        }
+    }
+
+    if !assume_unchanged.is_empty() {
+        run_update_index_stdin(
+            repo_root,
+            tmp_index,
+            "--no-assume-unchanged",
+            &assume_unchanged,
+        )?;
+    }
+    if !skip_worktree.is_empty() {
+        run_update_index_stdin(repo_root, tmp_index, "--no-skip-worktree", &skip_worktree)?;
+    }
+    Ok(())
+}
+
+fn worktree_path_exists(repo_root: &Path, rel_bytes: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs::symlink_metadata(repo_root.join(OsStr::from_bytes(rel_bytes))).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(rel_bytes)
+            .is_ok_and(|rel| fs::symlink_metadata(repo_root.join(rel)).is_ok())
+    }
+}
+
+fn run_update_index_stdin(
+    repo_root: &Path,
+    tmp_index: &Path,
+    flag: &str,
+    nul_paths: &[u8],
+) -> Result<()> {
+    let mut cmd = base_git_command(repo_root);
+    cmd.env("GIT_INDEX_FILE", tmp_index)
+        .args(["update-index", flag, "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("启动 git update-index {flag} 失败"))?;
+    let stdin = child.stdin.take();
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Some(mut pipe) = stdin {
+                let _ = pipe.write_all(nul_paths);
+            }
+        });
+        child.wait_with_output()
+    })
+    .with_context(|| format!("等待 git update-index {flag} 结束失败"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "git update-index {flag} 失败 ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+/// 当整份 diff 包含 Git 判定为文本的非 UTF-8 字节（例如 GBK/Latin-1 且无 NUL）时，
+/// 逐文件回退：UTF-8 文件保留原样统一 diff，非 UTF-8 文件借助独立临时仓库与
+/// `.git/info/attributes`（`* binary`）生成纯 ASCII、可无损 `git apply` 的二进制补丁。
+fn build_utf8_safe_patch(
+    wt_path: &Path,
+    base_commit: &str,
+    modified_files: &[String],
+) -> Result<String> {
+    let mut combined = String::new();
+    for file in modified_files {
+        let pathspec = format!(":(literal){file}");
+        let mut file_cmd = base_git_command(wt_path);
+        file_cmd.args([
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base_commit,
+            "--",
+            &pathspec,
+        ]);
+        let output = run_git_output(file_cmd, "git diff --cached --binary (单文件)")?;
+        match String::from_utf8(output.stdout) {
+            Ok(text) => combined.push_str(&text),
+            Err(_) => {
+                let ascii_patch = build_ascii_binary_patch(wt_path, base_commit, file)?;
+                combined.push_str(&ascii_patch);
+            }
+        }
+    }
+    Ok(combined)
+}
+
+fn build_ascii_binary_patch(wt_path: &Path, base_commit: &str, rel_path: &str) -> Result<String> {
+    let temp = TempDirGuard::new("binpatch")?;
+    let repo = temp.path().join("r");
+    fs::create_dir_all(&repo)
+        .with_context(|| format!("创建临时补丁仓库失败: {}", repo.display()))?;
+    run_git_checked(
+        {
+            let mut cmd = base_git_command(&repo);
+            cmd.args(["init", "--quiet"]);
+            cmd
+        },
+        "git init (临时补丁仓库)",
+    )?;
+    let info_dir = repo.join(".git").join("info");
+    fs::create_dir_all(&info_dir)?;
+    fs::write(info_dir.join("attributes"), "* binary\n")?;
+
+    let blob_file = temp.path().join("blob");
+    let pathspec = format!(":(literal){rel_path}");
+
+    let old_entry = lookup_tree_entry(wt_path, base_commit, &pathspec)?;
+    if let Some((mode, oid)) = old_entry {
+        let tmp_oid = copy_blob_to_temp_repo(wt_path, &repo, &blob_file, &oid)?;
+        stage_cacheinfo(&repo, &mode, &tmp_oid, rel_path)?;
+    }
+    let old_tree = run_git_stdout(
+        {
+            let mut cmd = base_git_command(&repo);
+            cmd.args(["write-tree"]);
+            cmd
+        },
+        "git write-tree (临时补丁基线)",
+    )?;
+
+    run_git_checked(
+        {
+            let mut cmd = base_git_command(&repo);
+            cmd.args(["read-tree", "--empty"]);
+            cmd
+        },
+        "git read-tree --empty (临时补丁仓库)",
+    )?;
+
+    let new_entry = lookup_index_entry(wt_path, &pathspec)?;
+    if let Some((mode, oid)) = new_entry {
+        let tmp_oid = copy_blob_to_temp_repo(wt_path, &repo, &blob_file, &oid)?;
+        stage_cacheinfo(&repo, &mode, &tmp_oid, rel_path)?;
+    }
+
+    let mut diff_cmd = base_git_command(&repo);
+    diff_cmd.args([
+        "diff",
+        "--cached",
+        "--binary",
+        "--full-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        &old_tree,
+        "--",
+    ]);
+    let output = run_git_output(diff_cmd, "git diff --cached --binary (ASCII 回退)")?;
+    String::from_utf8(output.stdout).context("ASCII 二进制补丁输出包含非 UTF-8 字节")
+}
+
+fn lookup_tree_entry(
+    wt_path: &Path,
+    commit: &str,
+    pathspec: &str,
+) -> Result<Option<(String, String)>> {
+    let mut cmd = base_git_command(wt_path);
+    cmd.args(["ls-tree", "-z", commit, "--", pathspec]);
+    let output = run_git_output(cmd, "git ls-tree")?;
+    let Some(first) = output.stdout.split(|&b| b == 0).find(|c| !c.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(tab) = first.iter().position(|&b| b == b'\t') else {
+        return Ok(None);
+    };
+    let meta = &first[..tab];
+    let meta_str = std::str::from_utf8(meta).context("git ls-tree 元数据非 UTF-8")?;
+    let mut parts = meta_str.split_whitespace();
+    let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
+        bail!("无法解析 git ls-tree 输出: {meta_str:?}");
+    };
+    Ok(Some((mode.to_string(), oid.to_string())))
+}
+
+fn lookup_index_entry(wt_path: &Path, pathspec: &str) -> Result<Option<(String, String)>> {
+    let mut cmd = base_git_command(wt_path);
+    cmd.args(["ls-files", "-s", "-z", "--", pathspec]);
+    let output = run_git_output(cmd, "git ls-files -s")?;
+    let Some(first) = output.stdout.split(|&b| b == 0).find(|c| !c.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(tab) = first.iter().position(|&b| b == b'\t') else {
+        return Ok(None);
+    };
+    let meta = &first[..tab];
+    let meta_str = std::str::from_utf8(meta).context("git ls-files 元数据非 UTF-8")?;
+    let mut parts = meta_str.split_whitespace();
+    let (Some(mode), Some(oid)) = (parts.next(), parts.next()) else {
+        bail!("无法解析 git ls-files -s 输出: {meta_str:?}");
+    };
+    Ok(Some((mode.to_string(), oid.to_string())))
+}
+
+fn copy_blob_to_temp_repo(
+    src_repo: &Path,
+    dst_repo: &Path,
+    blob_file: &Path,
+    oid: &str,
+) -> Result<String> {
+    let out_file = File::create(blob_file)
+        .with_context(|| format!("创建临时 blob 文件失败: {}", blob_file.display()))?;
+    let mut cat_cmd = base_git_command(src_repo);
+    cat_cmd
+        .args(["cat-file", "blob", oid])
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::piped());
+    let output = cat_cmd.output().context("执行 git cat-file blob 失败")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "git cat-file blob {oid} 失败 ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+    }
+
+    let mut hash_cmd = base_git_command(dst_repo);
+    hash_cmd
+        .args(["hash-object", "-w", "--no-filters", "--"])
+        .arg(blob_file);
+    run_git_stdout(hash_cmd, "git hash-object -w")
+}
+
+fn stage_cacheinfo(repo: &Path, mode: &str, oid: &str, rel_path: &str) -> Result<()> {
+    let spec = format!("{mode},{oid},{rel_path}");
+    let mut cmd = base_git_command(repo);
+    cmd.args(["update-index", "--add", "--cacheinfo", &spec]);
+    run_git_checked(cmd, "git update-index --cacheinfo")
 }
 
 /// 校验 `unit_id`，防止路径穿越、选项注入与非法目录名。
@@ -605,41 +1129,53 @@ fn validate_unit_id(unit_id: &str) -> Result<()> {
 }
 
 /// 检查波次内所有非空 diff 之间的文件重叠（含 file vs directory 前缀冲突）。
+/// 当 `ignore_case` 为 `true` 时使用大小写折叠键做冲突检测，同时保留原始路径用于报告。
 /// 返回 `diff_idx -> sorted conflicting files`。
-fn detect_wave_overlaps(diffs: &[&WorktreeDiff]) -> BTreeMap<usize, Vec<String>> {
+fn detect_wave_overlaps(
+    diffs: &[&WorktreeDiff],
+    ignore_case: bool,
+) -> BTreeMap<usize, Vec<String>> {
     let mut file_owners: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut dir_owners: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut key_to_raw: BTreeMap<(usize, String), BTreeSet<String>> = BTreeMap::new();
 
     for (idx, diff) in diffs.iter().enumerate() {
         for raw_file in &diff.modified_files {
-            file_owners
-                .entry(raw_file.clone())
+            let file_key = normalize_path_key(raw_file, ignore_case);
+            file_owners.entry(file_key.clone()).or_default().insert(idx);
+            key_to_raw
+                .entry((idx, file_key))
                 .or_default()
-                .insert(idx);
+                .insert(raw_file.clone());
             for ancestor in path_ancestors(raw_file) {
-                dir_owners.entry(ancestor).or_default().insert(idx);
+                let dir_key = normalize_path_key(&ancestor, ignore_case);
+                dir_owners.entry(dir_key).or_default().insert(idx);
             }
         }
     }
 
     let mut conflicts: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
 
-    for (file, owners) in &file_owners {
+    for (file_key, owners) in &file_owners {
         if owners.len() > 1 {
             for &idx in owners {
-                conflicts.entry(idx).or_default().insert(file.clone());
+                if let Some(raws) = key_to_raw.get(&(idx, file_key.clone())) {
+                    conflicts.entry(idx).or_default().extend(raws.iter().cloned());
+                }
             }
         }
-        if let Some(sub_owners) = dir_owners.get(file)
-            && (owners.len() > 1
-                || sub_owners.iter().any(|owner| !owners.contains(owner)))
+        if let Some(sub_owners) = dir_owners.get(file_key)
+            && (owners.len() > 1 || sub_owners.iter().any(|owner| !owners.contains(owner)))
         {
             for &idx in owners {
-                conflicts.entry(idx).or_default().insert(file.clone());
+                if let Some(raws) = key_to_raw.get(&(idx, file_key.clone())) {
+                    conflicts.entry(idx).or_default().extend(raws.iter().cloned());
+                }
             }
             for &sub_idx in sub_owners {
                 for sub_file in &diffs[sub_idx].modified_files {
-                    if path_has_dir_prefix(sub_file, file) {
+                    let sub_key = normalize_path_key(sub_file, ignore_case);
+                    if path_has_dir_prefix(&sub_key, file_key) {
                         conflicts
                             .entry(sub_idx)
                             .or_default()
@@ -654,6 +1190,14 @@ fn detect_wave_overlaps(diffs: &[&WorktreeDiff]) -> BTreeMap<usize, Vec<String>>
         .into_iter()
         .map(|(idx, files)| (idx, files.into_iter().collect()))
         .collect()
+}
+
+fn normalize_path_key(path: &str, ignore_case: bool) -> String {
+    if ignore_case {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
 }
 
 fn path_ancestors(path: &str) -> Vec<String> {
@@ -681,6 +1225,18 @@ fn archive_patch(archive_dir: &Path, unit_id: &str, patch: &str) -> Result<PathB
     fs::write(&patch_path, patch.as_bytes())
         .with_context(|| format!("写入冲突补丁失败: {}", patch_path.display()))?;
     Ok(patch_path)
+}
+
+fn archive_conflict_with_reason(
+    archive_dir: &Path,
+    unit_id: &str,
+    patch: &str,
+    base_reason: String,
+) -> (Option<PathBuf>, String) {
+    match archive_patch(archive_dir, unit_id, patch) {
+        Ok(path) => (Some(path), base_reason),
+        Err(err) => (None, format!("{base_reason}; 归档补丁失败: {err:#}")),
+    }
 }
 
 fn extract_conflicting_files(stderr: &str, modified_files: &[String]) -> Vec<String> {
@@ -1301,14 +1857,37 @@ mod tests {
         assert!(!base_dir.exists());
         assert_eq!(worktree_count(&repo), 1);
 
-        // 模拟异常中断（跳过 Drop）后由新实例回收孤儿 worktree
-        let orphan_path = {
-            let mgr_crash = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect");
-            let wt_orphan = mgr_crash.create_worktree("orphan", &base).expect("orphan");
-            let path = wt_orphan.path.clone();
-            std::mem::forget(mgr_crash);
-            path
+        // 模拟所属进程已退出后留下的带归属记录的孤儿 worktree
+        let dead_pid = {
+            let mut child = Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .expect("spawn short-lived process");
+            let status = child.wait().expect("wait short-lived process");
+            assert!(status.success());
+            child.id()
         };
+        assert!(!is_pid_alive(dead_pid), "expected exited child pid to be dead");
+
+        let orphan_path = base_dir.join("orphan");
+        fs::create_dir_all(&base_dir).unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                orphan_path.to_str().unwrap(),
+                &base,
+            ],
+        );
+        let orphan_owner = WorktreeOwnerRecord {
+            pid: dead_pid,
+            unit_id: "orphan".to_string(),
+            repo_root: repo.clone(),
+            worktree_path: orphan_path.clone(),
+        };
+        write_owner_record(&base_dir, &orphan_owner).expect("write orphan owner record");
         assert!(orphan_path.exists());
         assert_eq!(worktree_count(&repo), 2);
 
@@ -1317,6 +1896,388 @@ mod tests {
         assert!(!orphan_path.exists());
         assert!(!base_dir.exists());
         assert_eq!(worktree_count(&repo), 1);
+        assert_eq!(snapshot_repo_state(&repo), before);
+    }
+
+    #[test]
+    fn shared_base_dir_drop_and_cleanup_do_not_delete_other_managers_worktree() {
+        let root = TestDir::new("shared_base_dir");
+        let repo = root.path().join("repo");
+        let base_dir = root.path().join("wts");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        // 预先存在的 base_dir 内含有调用方文件，未操作过 worktree 的实例析构不得触碰
+        fs::create_dir_all(&base_dir).unwrap();
+        let sentinel = base_dir.join("keep.txt");
+        fs::write(&sentinel, "do-not-delete\n").unwrap();
+        {
+            let _probe = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect");
+        }
+        assert!(sentinel.is_file());
+
+        let mgr1 = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect mgr1");
+        let base = mgr1.create_baseline_commit().expect("baseline");
+        let wt1 = mgr1.create_worktree("u1", &base).expect("wt1");
+        fs::write(wt1.path.join("wip.txt"), "important-work\n").unwrap();
+
+        // 第二个管理器共享 base_dir，未创建任何 worktree，提前析构不得删除 wt1
+        {
+            let _mgr2 = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect mgr2");
+        }
+        assert!(wt1.path.is_dir());
+        assert_eq!(
+            fs::read_to_string(wt1.path.join("wip.txt")).unwrap(),
+            "important-work\n"
+        );
+        assert_eq!(worktree_count(&repo), 2);
+
+        // 第三个管理器显式调用 cleanup_all 与跨管理器 remove_worktree 均不得删除 wt1
+        let mgr3 = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect mgr3");
+        mgr3.remove_worktree(&wt1);
+        mgr3.cleanup_all();
+        assert!(wt1.path.is_dir());
+        assert_eq!(
+            fs::read_to_string(wt1.path.join("wip.txt")).unwrap(),
+            "important-work\n"
+        );
+        assert_eq!(worktree_count(&repo), 2);
+
+        // 第四个管理器在同 base_dir 创建 u2 后析构，仅清理 u2，不影响 u1
+        let wt2_path = {
+            let mgr4 = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect mgr4");
+            let wt2 = mgr4.create_worktree("u2", &base).expect("wt2");
+            assert_eq!(worktree_count(&repo), 3);
+            wt2.path
+        };
+        assert!(!wt2_path.exists());
+        assert!(wt1.path.is_dir());
+        assert_eq!(worktree_count(&repo), 2);
+
+        // 无归属记录的外部 worktree 也不得被 cleanup_all 误删
+        let external = base_dir.join("external");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                external.to_str().unwrap(),
+                &base,
+            ],
+        );
+        mgr1.cleanup_all();
+        assert!(!wt1.path.exists());
+        assert!(external.is_dir());
+        assert!(sentinel.is_file());
+
+        git(
+            &repo,
+            &["worktree", "remove", "--force", external.to_str().unwrap()],
+        );
+    }
+
+    #[test]
+    fn locked_worktree_is_not_recursively_deleted_when_git_refuses() {
+        let root = TestDir::new("locked_wt");
+        let repo = root.path().join("repo");
+        let base_dir = root.path().join("wts");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        let mgr = WorktreeManager::detect(&repo, base_dir).expect("detect");
+        let base = mgr.create_baseline_commit().expect("baseline");
+        let wt = mgr.create_worktree("locked-u1", &base).expect("wt");
+        fs::write(wt.path.join("uncommitted.txt"), "must-survive\n").unwrap();
+
+        git(&repo, &["worktree", "lock", wt.path.to_str().unwrap()]);
+        mgr.remove_worktree(&wt);
+        assert!(wt.path.is_dir());
+        assert_eq!(
+            fs::read_to_string(wt.path.join("uncommitted.txt")).unwrap(),
+            "must-survive\n"
+        );
+        assert_eq!(worktree_count(&repo), 2);
+
+        git(&repo, &["worktree", "unlock", wt.path.to_str().unwrap()]);
+        mgr.cleanup_all();
+        assert!(!wt.path.exists());
+        assert_eq!(worktree_count(&repo), 1);
+    }
+
+    #[test]
+    fn capture_and_merge_disable_textconv() {
+        let root = TestDir::new("textconv");
+        let repo = root.path().join("repo");
+        let archive = root.path().join("archive");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        fs::write(repo.join(".gitattributes"), "*.secret diff=redact\n").unwrap();
+        fs::write(repo.join("existing.secret"), "old-raw\n").unwrap();
+        git(&repo, &["add", ".gitattributes", "existing.secret"]);
+        git(&repo, &["commit", "-m", "add secret attr"]);
+        git(&repo, &["config", "diff.redact.textconv", "printf REDACTED\\n"]);
+
+        let mgr = WorktreeManager::detect(&repo, root.path().join("wts")).expect("detect");
+        let base = mgr.create_baseline_commit().expect("baseline");
+        let wt = mgr.create_worktree("u1", &base).expect("wt");
+
+        fs::write(wt.path.join("existing.secret"), "updated-raw-secret\n").unwrap();
+        fs::write(wt.path.join("added.secret"), "new-raw-secret\n").unwrap();
+
+        let diff = mgr.capture_changes(&wt).expect("capture");
+        assert!(
+            !diff.patch.contains("REDACTED"),
+            "patch must not contain textconv output: {}",
+            diff.patch
+        );
+
+        let outcome = mgr.merge_wave(&[diff], &archive).expect("merge");
+        assert!(matches!(outcome, MergeOutcome::Clean { .. }));
+        assert_eq!(
+            fs::read_to_string(repo.join("existing.secret")).unwrap(),
+            "updated-raw-secret\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("added.secret")).unwrap(),
+            "new-raw-secret\n"
+        );
+
+        mgr.cleanup_all();
+    }
+
+    #[test]
+    fn merge_wave_archives_known_overlaps_before_modifying_main_workspace() {
+        let root = TestDir::new("archive_before_apply");
+        let repo = root.path().join("repo");
+        let unwritable_archive = root.path().join("archive_file");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(&unwritable_archive, "not-a-directory").unwrap();
+        init_repo_with_commit(&repo);
+
+        let mgr = WorktreeManager::detect(&repo, root.path().join("wts")).expect("detect");
+        let base = mgr.create_baseline_commit().expect("baseline");
+        let wt1 = mgr.create_worktree("u1", &base).expect("wt1");
+        let wt2 = mgr.create_worktree("u2", &base).expect("wt2");
+        let wt3 = mgr.create_worktree("u3", &base).expect("wt3");
+
+        fs::write(wt1.path.join("independent.txt"), "u1-should-not-apply\n").unwrap();
+        fs::write(wt2.path.join("shared.txt"), "u2-overlap\n").unwrap();
+        fs::write(wt3.path.join("shared.txt"), "u3-overlap\n").unwrap();
+
+        let d1 = mgr.capture_changes(&wt1).unwrap();
+        let d2 = mgr.capture_changes(&wt2).unwrap();
+        let d3 = mgr.capture_changes(&wt3).unwrap();
+
+        let err = mgr.merge_wave(&[d1, d2, d3], &unwritable_archive);
+        assert!(err.is_err(), "expected archive failure to error before apply");
+        assert_eq!(
+            fs::read_to_string(repo.join("independent.txt")).unwrap(),
+            "ind-base\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "base-line\n"
+        );
+
+        mgr.cleanup_all();
+    }
+
+    #[test]
+    fn merge_wave_preserves_merged_units_when_later_conflict_archive_fails() {
+        let root = TestDir::new("archive_fail_after_merge");
+        let repo = root.path().join("repo");
+        let unwritable_archive = root.path().join("archive_file");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(&unwritable_archive, "not-a-directory").unwrap();
+        init_repo_with_commit(&repo);
+
+        let mgr = WorktreeManager::detect(&repo, root.path().join("wts")).expect("detect");
+        let base = mgr.create_baseline_commit().expect("baseline");
+        let wt1 = mgr.create_worktree("u1", &base).expect("wt1");
+        let wt2 = mgr.create_worktree("u2", &base).expect("wt2");
+
+        fs::write(wt1.path.join("independent.txt"), "u1-merged\n").unwrap();
+        fs::write(wt2.path.join("tracked.txt"), "u2-worker-edit\n").unwrap();
+
+        let d1 = mgr.capture_changes(&wt1).unwrap();
+        let d2 = mgr.capture_changes(&wt2).unwrap();
+
+        // 主工作区并发修改 tracked.txt，使 u2 在阶段二 git apply --check 失败且无法归档
+        fs::write(repo.join("tracked.txt"), "user-concurrent-edit\n").unwrap();
+
+        let outcome = mgr
+            .merge_wave(&[d1, d2], &unwritable_archive)
+            .expect("must return Conflict rather than dropping merged_units");
+        match outcome {
+            MergeOutcome::Conflict {
+                merged_units,
+                conflicts,
+            } => {
+                assert_eq!(merged_units, vec!["u1".to_string()]);
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].unit_id, "u2");
+                assert_eq!(conflicts[0].patch_path, None);
+                assert!(conflicts[0].reason.contains("归档补丁失败"));
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        assert_eq!(
+            fs::read_to_string(repo.join("independent.txt")).unwrap(),
+            "u1-merged\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+            "user-concurrent-edit\n"
+        );
+
+        mgr.cleanup_all();
+    }
+
+    #[test]
+    fn detect_wave_overlaps_case_insensitive_preserves_raw_paths() {
+        let d1 = WorktreeDiff {
+            unit_id: "u1".to_string(),
+            modified_files: vec!["Foo.rs".to_string(), "Entry".to_string()],
+            patch: "p1".to_string(),
+            empty: false,
+        };
+        let d2 = WorktreeDiff {
+            unit_id: "u2".to_string(),
+            modified_files: vec!["foo.rs".to_string(), "entry/child.txt".to_string()],
+            patch: "p2".to_string(),
+            empty: false,
+        };
+
+        let ci = detect_wave_overlaps(&[&d1, &d2], true);
+        assert_eq!(
+            ci.get(&0).unwrap(),
+            &vec!["Entry".to_string(), "Foo.rs".to_string()]
+        );
+        assert_eq!(
+            ci.get(&1).unwrap(),
+            &vec!["entry/child.txt".to_string(), "foo.rs".to_string()]
+        );
+
+        let cs = detect_wave_overlaps(&[&d1, &d2], false);
+        assert!(cs.is_empty());
+    }
+
+    #[test]
+    fn parallel_worktrees_case_collision_blocked_on_case_insensitive_fs() {
+        let root = TestDir::new("case_collision");
+        let repo = root.path().join("repo");
+        let archive = root.path().join("archive");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+        if !is_fs_case_insensitive(&repo) {
+            return;
+        }
+
+        let mgr = WorktreeManager::detect(&repo, root.path().join("wts")).expect("detect");
+        let base = mgr.create_baseline_commit().expect("baseline");
+        let wt1 = mgr.create_worktree("u1", &base).expect("wt1");
+        let wt2 = mgr.create_worktree("u2", &base).expect("wt2");
+
+        fs::write(wt1.path.join("Foo.rs"), "pub fn upper() {}\n").unwrap();
+        fs::write(wt2.path.join("foo.rs"), "pub fn lower() {}\n").unwrap();
+
+        let d1 = mgr.capture_changes(&wt1).unwrap();
+        let d2 = mgr.capture_changes(&wt2).unwrap();
+
+        let outcome = mgr.merge_wave(&[d1, d2], &archive).expect("merge_wave");
+        match outcome {
+            MergeOutcome::Conflict {
+                merged_units,
+                conflicts,
+            } => {
+                assert!(merged_units.is_empty());
+                assert_eq!(conflicts.len(), 2);
+                assert_eq!(conflicts[0].conflicting_files, vec!["Foo.rs".to_string()]);
+                assert_eq!(conflicts[1].conflicting_files, vec!["foo.rs".to_string()]);
+                assert!(archive.join("u1.patch").is_file());
+                assert!(archive.join("u2.patch").is_file());
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert!(!repo.join("foo.rs").exists());
+        assert!(!repo.join("Foo.rs").exists());
+
+        mgr.cleanup_all();
+    }
+
+    #[test]
+    fn capture_and_merge_handle_non_utf8_text_without_nul() {
+        let root = TestDir::new("non_utf8_text");
+        let repo = root.path().join("repo");
+        let archive = root.path().join("archive");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        // 即使仓库显式声明 *.txt 为文本 diff，仍必须无损捕获并应用无 NUL 的非 UTF-8 字节
+        let initial_latin1 = b"caf\xe9\n".to_vec();
+        let updated_latin1 = b"na\xefve\n".to_vec();
+        let added_gbk = b"\xc4\xe3\xba\xc3\n".to_vec();
+        assert!(!initial_latin1.contains(&0));
+        assert!(!updated_latin1.contains(&0));
+        assert!(!added_gbk.contains(&0));
+
+        fs::write(repo.join(".gitattributes"), "*.txt text diff\n").unwrap();
+        fs::write(repo.join("latin1.txt"), &initial_latin1).unwrap();
+        git(&repo, &["add", ".gitattributes", "latin1.txt"]);
+        git(&repo, &["commit", "-m", "add latin1 text"]);
+
+        let mgr = WorktreeManager::detect(&repo, root.path().join("wts")).expect("detect");
+        let base = mgr.create_baseline_commit().expect("baseline");
+        let wt = mgr.create_worktree("u1", &base).expect("wt");
+
+        fs::write(wt.path.join("latin1.txt"), &updated_latin1).unwrap();
+        fs::write(wt.path.join("gbk.txt"), &added_gbk).unwrap();
+        fs::write(wt.path.join("ok.rs"), "pub fn ok() {}\n").unwrap();
+
+        let diff = mgr.capture_changes(&wt).expect("capture non-utf8 text");
+        assert!(diff.patch.contains("GIT binary patch"));
+        assert!(diff.patch.contains("pub fn ok() {}"));
+
+        let outcome = mgr.merge_wave(&[diff], &archive).expect("merge");
+        assert!(matches!(outcome, MergeOutcome::Clean { .. }));
+        assert_eq!(fs::read(repo.join("latin1.txt")).unwrap(), updated_latin1);
+        assert_eq!(fs::read(repo.join("gbk.txt")).unwrap(), added_gbk);
+        assert_eq!(
+            fs::read_to_string(repo.join("ok.rs")).unwrap(),
+            "pub fn ok() {}\n"
+        );
+
+        mgr.cleanup_all();
+    }
+
+    #[test]
+    fn baseline_commit_captures_assume_unchanged_local_edits_without_polluting_index() {
+        let root = TestDir::new("assume_unchanged");
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        git(&repo, &["update-index", "--assume-unchanged", "tracked.txt"]);
+        fs::write(repo.join("tracked.txt"), "hidden-local-edit\n").unwrap();
+        let ls_before = git(&repo, &["ls-files", "-v", "tracked.txt"]);
+        assert!(ls_before.starts_with("h "), "expected assume-unchanged tag: {ls_before}");
+        let before = snapshot_repo_state(&repo);
+
+        let mgr = WorktreeManager::detect(&repo, root.path().join("wts")).expect("detect");
+        let base = mgr.create_baseline_commit().expect("baseline");
+        let wt = mgr.create_worktree("u1", &base).expect("wt");
+
+        assert_eq!(
+            fs::read_to_string(wt.path.join("tracked.txt")).unwrap(),
+            "hidden-local-edit\n"
+        );
+        assert_eq!(git(&repo, &["ls-files", "-v", "tracked.txt"]), ls_before);
+        assert_eq!(snapshot_repo_state(&repo), before);
+
+        mgr.cleanup_all();
         assert_eq!(snapshot_repo_state(&repo), before);
     }
 
