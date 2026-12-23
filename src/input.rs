@@ -128,7 +128,12 @@ impl InputBox {
             return self.editor.readline_with_initial(PROMPT, draft.split());
         };
         let (cols, rows) = (usize::from(cols), usize::from(rows));
-        self.menu.lock().max_rows = rows.saturating_sub(RESERVED_ROWS).min(MENU_MAX_ROWS);
+        {
+            let mut menu = self.menu.lock();
+            menu.max_rows = rows.saturating_sub(RESERVED_ROWS).min(MENU_MAX_ROWS);
+            let (left, right) = draft.split();
+            menu.resubmit = draft.is_resubmit().then(|| format!("{left}{right}"));
+        }
         if let Some(helper) = self.editor.helper_mut() {
             helper.submitted.set(false);
             helper.footer = Some(Footer {
@@ -248,6 +253,8 @@ pub struct MenuItem {
 #[derive(Default)]
 struct Menu {
     items: Vec<MenuItem>,
+    /// 放回来等待确认的内容：没有改动时不弹菜单，以免回车执行的是补全出来的命令
+    resubmit: Option<String>,
     max_rows: usize,
     line: String,
     matches: Vec<usize>,
@@ -258,6 +265,7 @@ impl Menu {
     /// 输入变化时重新过滤；`recalled` 表示该行是用 ↑↓ 翻出的历史，此时不弹菜单以免抢占方向键
     fn update(&mut self, line: &str, recalled: bool) {
         let open = !recalled
+            && self.resubmit.as_deref() != Some(line)
             && self.max_rows > 0
             && line.starts_with('/');
         self.matches = if open {
@@ -715,6 +723,16 @@ mod tests {
                 assert!(row.width() < cols, "{cols}: {row}");
             }
         }
+    }
+
+    #[test]
+    fn returned_text_is_not_completed_until_edited() {
+        let mut menu = menu_with(8);
+        menu.resubmit = Some("/mod".to_string());
+        menu.update("/mod", false);
+        assert!(menu.current("/mod").is_none());
+        menu.update("/mode", false);
+        assert!(menu.current("/mode").is_some());
     }
 
     #[test]

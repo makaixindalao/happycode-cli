@@ -97,7 +97,7 @@ impl ModelCatalog {
             .iter()
             .filter_map(|entry| {
                 Some(ModelInfo {
-                    id: entry["id"].as_str()?.to_string(),
+                    id: entry["id"].as_str().filter(|id| !id.trim().is_empty())?.to_string(),
                     limits: parse_limits(entry),
                     efforts: parse_efforts(entry),
                 })

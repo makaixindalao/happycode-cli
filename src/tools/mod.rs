@@ -1,4 +1,4 @@
-mod bash;
+pub mod bash;
 mod bg;
 mod fs;
 mod search;
@@ -11,9 +11,12 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::ToolDefinition;
+use crate::memory::MemorySourceKind;
 use crate::permission::{
-    AgentMode, PLAN_GLOB_PATTERN, PermissionAction, PermissionEngine, normalize_rel_path,
+    AgentMode, MEMORY_EXT_TARGET_PREFIX, MEMORY_TARGET_PREFIX, PLAN_GLOB_PATTERN, PermissionAction,
+    PermissionEngine, is_memory_target, normalize_rel_path,
 };
+use crate::project::is_secret_file;
 
 /// 防止大文件或海量命令输出直接撑爆模型上下文
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
@@ -32,6 +35,8 @@ pub enum TargetResolution {
 pub struct ToolBox {
     root: PathBuf,
     extra_read_dir: Option<PathBuf>,
+    memory_write_dir: Option<PathBuf>,
+    memory_read_sources: Vec<(MemorySourceKind, PathBuf, bool)>,
     bg: Arc<BgManager>,
 }
 
@@ -43,6 +48,8 @@ impl ToolBox {
         Ok(Self {
             root: canonical,
             extra_read_dir: None,
+            memory_write_dir: None,
+            memory_read_sources: Vec::new(),
             bg: Arc::new(BgManager::new()),
         })
     }
@@ -50,6 +57,29 @@ impl ToolBox {
     /// 设置额外的只读目录（例如归档长粘贴内容的目录）；若目录尚未创建则按原路径保存并在访问时规范化
     pub fn set_extra_read_dir(&mut self, dir: Option<PathBuf>) {
         self.extra_read_dir = dir.map(|d| d.canonicalize().unwrap_or(d));
+    }
+
+    /// 配置记忆目录访问白名单：主项目记忆目录允许读写 `.md`，外部兼容来源严格只读
+    pub fn set_memory_access(
+        &mut self,
+        write_dir: PathBuf,
+        read_sources: Vec<(MemorySourceKind, PathBuf, bool)>,
+    ) {
+        self.memory_write_dir = Some(
+            canonicalize_with_missing_tail(&lexical_normalize(&write_dir)).unwrap_or(write_dir),
+        );
+        self.memory_read_sources = read_sources
+            .into_iter()
+            .filter_map(|(kind, path, is_dir)| {
+                let canon = path.canonicalize().ok()?;
+                Some((kind, canon, is_dir))
+            })
+            .collect();
+    }
+
+    /// 停止全部后台命令。正常退出时会自动停止，只有直接结束进程前才需要调用
+    pub fn stop_background(&self) {
+        self.bg.stop_all();
     }
 
     pub fn root(&self) -> &Path {
@@ -77,10 +107,10 @@ impl ToolBox {
     }
 
     /// 返回严格只读的工具清单（供 `research` 子代理使用，绝不暴露写入或命令工具）
-    pub fn read_only_definitions(&self, permissions: &PermissionEngine) -> Vec<ToolDefinition> {
+    pub fn read_only_definitions(&self, mode: AgentMode, permissions: &PermissionEngine) -> Vec<ToolDefinition> {
         self.read_only_tool_defs()
             .into_iter()
-            .filter(|def| !permissions.is_tool_totally_denied(AgentMode::Plan, &def.function.name))
+            .filter(|def| !permissions.is_tool_totally_denied(mode, &def.function.name))
             .collect()
     }
 
@@ -88,26 +118,26 @@ impl ToolBox {
         vec![
             ToolDefinition::function(
                 "list_dir",
-                "列出指定目录下的文件和子目录（仅列出一层，默认列出当前工作目录）。",
+                "列出指定目录下的文件和子目录（仅列出一层，默认列出当前工作目录；也支持传入记忆目录绝对路径查阅记忆文件）。",
                 json!({
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作目录的路径，默认为 \".\""
+                            "description": "相对工作目录的路径或记忆目录绝对路径，默认为 \".\""
                         }
                     }
                 }),
             ),
             ToolDefinition::function(
                 "read_file",
-                "按行号读取工作目录内的文本文件，返回带行号的内容。支持通过 start_line 和 end_line 分段读取大文件。",
+                "按行号读取工作目录或记忆目录内的文本文件，返回带行号的内容。支持通过 start_line 和 end_line 分段读取大文件。",
                 json!({
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作目录的文件路径，例如 \"src/main.rs\""
+                            "description": "相对工作目录的文件路径，或记忆文件的绝对路径，例如 \"src/main.rs\""
                         },
                         "start_line": {
                             "type": "integer",
@@ -194,14 +224,14 @@ impl ToolBox {
 
         let (write_desc, edit_desc, bash_desc) = match mode {
             AgentMode::Build => (
-                "在工作目录内新建文件或覆盖写入整个文件内容（若父目录不存在会自动创建）。修改已有文件局部代码时请优先用 edit_file。",
-                "精准修改已有文件的局部内容：要求 old_string 在文件中唯一匹配，然后替换为 new_string。使用前请先用 read_file 核对准确代码和缩进。",
-                "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。自带超时控制和输出截断。",
+                "在工作目录或项目记忆目录内新建/覆写文本文件（父目录不存在会自动创建）。修改已有文件局部代码优先用 edit_file；除非要求，不主动创建多余说明文档。",
+                "精准修改已有文件（或项目记忆 `.md`）的局部内容：要求 old_string 在文件中唯一匹配，再替换为 new_string。使用前请先用 read_file 核对准确代码和缩进。",
+                "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。禁止使用交互式参数（如 git rebase -i / git add -i）；未经用户明确要求不执行 git commit 或 git push，严禁提交 .env 或密钥文件；不要用 bash 执行 cat/head/tail/sed 读文件，优先使用内置文件与搜索工具。",
             ),
             AgentMode::Plan => (
-                "创建或更新规划文档（当前处于 Plan 规划模式，仅允许写入 .happycode/plans/*.md 计划文件，严禁修改任何项目源码或配置文件）。",
-                "局部编辑已有规划文档（当前处于 Plan 规划模式，仅允许编辑 .happycode/plans/*.md 计划文件，严禁修改任何项目源码或配置文件）。",
-                "在当前工作目录执行 Shell 命令（当前处于 Plan 规划模式，仅建议执行只读查询或诊断命令，执行前将触发用户审批，除非规则已显式放行）。",
+                "创建或更新规划文档（.happycode/plans/*.md）或项目记忆文件（记忆目录内的 *.md）；当前处于 Plan 规划模式，严禁修改任何项目源码或配置文件。",
+                "局部编辑已有规划文档（.happycode/plans/*.md）或项目记忆文件（记忆目录内的 *.md）；当前处于 Plan 规划模式，严禁修改任何项目源码或配置文件。",
+                "在当前工作目录执行 Shell 命令（当前处于 Plan 规划模式，仅建议执行只读查询或诊断命令，执行前将触发用户审批；禁止交互式参数，严禁修改代码或提交变更）。",
             ),
         };
 
@@ -331,7 +361,7 @@ impl ToolBox {
                 if let Err(err) = ensure_writable_target(&safe_path, raw_path) {
                     return TargetResolution::ImmediateError(format!("Error: {err}"));
                 }
-                TargetResolution::Target(normalize_rel_path(&self.display_relative(&safe_path)))
+                TargetResolution::Target(self.permission_target_for_path(&safe_path))
             }
             "read_file" => {
                 let val: serde_json::Value = match serde_json::from_str(arguments_json) {
@@ -349,11 +379,27 @@ impl ToolBox {
                 };
                 let target = self
                     .resolve_safe_read_path(raw_path)
-                    .map(|p| normalize_rel_path(&self.display_relative(&p)))
+                    .map(|p| self.permission_target_for_path(&p))
                     .unwrap_or_else(|_| normalize_rel_path(raw_path));
                 TargetResolution::Target(target)
             }
-            "list_dir" | "find_files" | "grep" => {
+            "list_dir" => {
+                let raw_path = serde_json::from_str::<serde_json::Value>(arguments_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| ".".to_string());
+                let target = match self.resolve_safe_list_dir(&raw_path) {
+                    Ok(Some(p)) => self.permission_target_for_path(&p),
+                    Ok(None) => "@memory".to_string(),
+                    Err(_) => normalize_rel_path(&raw_path),
+                };
+                TargetResolution::Target(target)
+            }
+            "find_files" | "grep" => {
                 let raw_path = serde_json::from_str::<serde_json::Value>(arguments_json)
                     .ok()
                     .and_then(|v| {
@@ -363,8 +409,8 @@ impl ToolBox {
                     })
                     .unwrap_or_else(|| ".".to_string());
                 let target = self
-                    .resolve_safe_path(&raw_path)
-                    .map(|p| normalize_rel_path(&self.display_relative(&p)))
+                    .resolve_safe_read_path(&raw_path)
+                    .map(|p| self.permission_target_for_path(&p))
                     .unwrap_or_else(|_| normalize_rel_path(&raw_path));
                 TargetResolution::Target(target)
             }
@@ -424,11 +470,17 @@ impl ToolBox {
 
     /// 构造统一的权限拒绝错误信息，向模型清晰解释当前模式边界与后续指引
     pub fn format_denied_message(mode: AgentMode, name: &str, target: &str) -> String {
+        if is_memory_target(target) {
+            return format!(
+                "Error: 权限规则拒绝在 {} 模式下对记忆目标 `{target}` 执行 `{name}`。",
+                mode.as_str()
+            );
+        }
         if mode == AgentMode::Plan {
             match name {
                 "write_file" | "edit_file" => {
                     return format!(
-                        "Error: 权限拒绝（plan 模式）— 禁止修改项目文件 `{target}`。当前仅允许写入/编辑 `{PLAN_GLOB_PATTERN}` 计划文件；请先完成方案，待用户按 Tab 或 `/mode build` 切换至 build 模式后再修改源码。"
+                        "Error: 权限拒绝（plan 模式）— 禁止修改项目文件 `{target}`。当前仅允许写入/编辑 `{PLAN_GLOB_PATTERN}` 计划文件或项目记忆 `.md` 文件；请先完成方案，待用户按 Tab 或 `/mode build` 切换至 build 模式后再修改源码。"
                     );
                 }
                 "bash_bg" => {
@@ -462,17 +514,25 @@ impl ToolBox {
     }
 
     /// 执行工具。失败时返回可读的 "Error: ..." 字符串给模型，让模型自我纠错，而不直接崩溃。
-    pub async fn execute(
+    /// 不加过滤地执行，供测试各工具自身的行为
+    #[cfg(test)]
+    pub async fn execute(&self, name: &str, arguments_json: &str, cancel: &CancellationToken) -> String {
+        self.execute_approved(name, arguments_json, &|_| true, cancel).await
+    }
+
+    /// 执行一次已经裁决过的工具调用。`may_include` 判断搜索能否把某个文件（相对路径）交给模型
+    pub async fn execute_approved(
         &self,
         name: &str,
         arguments_json: &str,
+        may_include: &(dyn Fn(&str) -> bool + Sync),
         cancel: &CancellationToken,
     ) -> String {
         let result = match name {
             "list_dir" => self.exec_list_dir(arguments_json),
             "read_file" => self.exec_read_file(arguments_json),
-            "find_files" => self.exec_find_files(arguments_json, cancel),
-            "grep" => self.exec_grep(arguments_json, cancel),
+            "find_files" => self.exec_find_files(arguments_json, may_include, cancel),
+            "grep" => self.exec_grep(arguments_json, may_include, cancel),
             "bg_status" => self.exec_bg_status(arguments_json),
             "write_file" => self.exec_write_file(arguments_json),
             "edit_file" => self.exec_edit_file(arguments_json),
@@ -502,7 +562,11 @@ impl ToolBox {
             TargetResolution::ImmediateError(err) => return err,
         };
         match permissions.evaluate(mode, name, &target) {
-            PermissionAction::Allow => self.execute(name, arguments_json, cancel).await,
+            PermissionAction::Allow => {
+                let may_include =
+                    |path: &str| permissions.may_include(mode, name, &target, path);
+                self.execute_approved(name, arguments_json, &may_include, cancel).await
+            }
             PermissionAction::Ask => format!(
                 "Error: 工具 `{name}`（目标：`{target}`）在 {} 模式下需要交互审批，当前上下文无法确认，请交由主代理发起确认。",
                 mode.as_str()
@@ -511,19 +575,28 @@ impl ToolBox {
         }
     }
 
-    fn resolve_canonical_candidate(&self, raw_path: &str) -> Result<PathBuf> {
+    fn expand_input_path(&self, raw_path: &str) -> PathBuf {
         let trimmed = raw_path.trim();
-        let candidate = if trimmed.is_empty() || trimmed == "." {
-            self.root.clone()
+        if trimmed.is_empty() || trimmed == "." {
+            return self.root.clone();
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+            && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        {
+            return PathBuf::from(home).join(rest);
+        }
+        let input = Path::new(trimmed);
+        if input.is_absolute() {
+            input.to_path_buf()
         } else {
-            let input = Path::new(trimmed);
-            if input.is_absolute() {
-                input.to_path_buf()
-            } else {
-                self.root.join(input)
-            }
-        };
+            self.root.join(input)
+        }
+    }
 
+    fn resolve_canonical_candidate(&self, raw_path: &str) -> Result<PathBuf> {
+        let candidate = self.expand_input_path(raw_path);
         candidate
             .canonicalize()
             .with_context(|| format!("路径不存在或无法访问: {raw_path}"))
@@ -539,79 +612,155 @@ impl ToolBox {
         canonical.starts_with(&canonical_extra)
     }
 
-    /// 工作目录内已存在路径的安全校验：严格位于 self.root 内（防 ../ 与符号链接越界）
-    fn resolve_safe_path(&self, raw_path: &str) -> Result<PathBuf> {
-        let canonical = self.resolve_canonical_candidate(raw_path)?;
-
-        if !canonical.starts_with(&self.root) {
-            bail!("安全限制：禁止访问工作目录之外的路径: {raw_path}");
-        }
-
-        Ok(canonical)
+    pub(super) fn is_in_memory_write_dir(&self, path: &Path) -> bool {
+        self.memory_write_dir
+            .as_deref()
+            .is_some_and(|dir| path.starts_with(dir))
     }
 
-    /// 只读路径的安全校验：允许访问 self.root 或只读的 extra_read_dir，仍禁止敏感密钥文件
-    fn resolve_safe_read_path(&self, raw_path: &str) -> Result<PathBuf> {
+    fn matches_memory_read_source(&self, canonical: &Path) -> Option<(MemorySourceKind, &Path, bool)> {
+        self.memory_read_sources
+            .iter()
+            .find(|(_, base, is_dir)| {
+                if *is_dir {
+                    canonical.starts_with(base)
+                } else {
+                    canonical == base
+                }
+            })
+            .map(|(kind, base, is_dir)| (*kind, base.as_path(), *is_dir))
+    }
+
+    /// 为记忆扫描条目构造权限裁决使用的规范目标（`@memory/...` 或 `@memory-ext/<source>/...`）
+    pub fn permission_target_for_memory_entry(
+        &self,
+        source: MemorySourceKind,
+        path: &Path,
+    ) -> String {
+        if let Ok(canon) = path.canonicalize() {
+            let mapped = self.permission_target_for_path(&canon);
+            if is_memory_target(&mapped) {
+                return mapped;
+            }
+        }
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("memory.md");
+        match source {
+            MemorySourceKind::HappyCode => format!("{MEMORY_TARGET_PREFIX}{file}"),
+            other => format!("{MEMORY_EXT_TARGET_PREFIX}{}/{file}", other.label()),
+        }
+    }
+
+    /// 把已校验的磁盘路径映射为权限引擎使用的规范目标（项目内为相对路径，记忆目录为 `@memory/...` / `@memory-ext/...`）
+    pub(super) fn permission_target_for_path(&self, resolved: &Path) -> String {
+        if let Some(mem_dir) = self.memory_write_dir.as_deref()
+            && resolved.starts_with(mem_dir)
+        {
+            let rel = resolved.strip_prefix(mem_dir).unwrap_or(resolved);
+            let rel_str = normalize_rel_path(&rel.display().to_string());
+            return if rel_str.is_empty() {
+                "@memory".to_string()
+            } else {
+                format!("{MEMORY_TARGET_PREFIX}{rel_str}")
+            };
+        }
+        if let Some((kind, base, is_dir)) = self.matches_memory_read_source(resolved) {
+            if is_dir {
+                let rel = resolved.strip_prefix(base).unwrap_or(resolved);
+                let rel_str = normalize_rel_path(&rel.display().to_string());
+                return if rel_str.is_empty() {
+                    format!("{MEMORY_EXT_TARGET_PREFIX}{}", kind.label())
+                } else {
+                    format!("{MEMORY_EXT_TARGET_PREFIX}{}/{rel_str}", kind.label())
+                };
+            }
+            let file_name = base
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("memory.md");
+            return format!("{MEMORY_EXT_TARGET_PREFIX}{}/{file_name}", kind.label());
+        }
+        normalize_rel_path(&self.display_relative(resolved))
+    }
+
+    /// 列目录专用安全解析：支持工作目录、主项目记忆目录（尚不存在时返回 `Ok(None)`）及兼容只读记忆目录
+    pub(super) fn resolve_safe_list_dir(&self, raw_path: &str) -> Result<Option<PathBuf>> {
+        let joined = self.expand_input_path(raw_path);
+        if !joined.exists()
+            && let Some(mem_dir) = self.memory_write_dir.as_deref()
+            && let Ok(norm) = canonicalize_with_missing_tail(&lexical_normalize(&joined))
+            && norm == mem_dir
+        {
+            return Ok(None);
+        }
+        self.resolve_safe_read_path(raw_path).map(Some)
+    }
+
+    /// 只读路径的安全校验：允许访问 self.root、extra_read_dir、主记忆目录及兼容只读记忆来源，仍禁止敏感密钥文件
+    pub(super) fn resolve_safe_read_path(&self, raw_path: &str) -> Result<PathBuf> {
         let canonical = self.resolve_canonical_candidate(raw_path)?;
 
-        if !canonical.starts_with(&self.root) && !self.is_in_extra_read_dir(&canonical) {
+        let in_root = canonical.starts_with(&self.root);
+        let in_allowed = in_root
+            || self.is_in_extra_read_dir(&canonical)
+            || self.is_in_memory_write_dir(&canonical)
+            || self.matches_memory_read_source(&canonical).is_some();
+        if !in_allowed {
             bail!("安全限制：禁止访问工作目录之外的路径: {raw_path}");
         }
 
-        if canonical.is_file() && is_sensitive_secret_file(&canonical) {
+        if !in_root && canonical.components().any(|c| c.as_os_str() == ".git") {
+            bail!("安全限制：禁止访问外部目录中的 .git 内部文件: {raw_path}");
+        }
+
+        if canonical.is_file() && is_secret_file(&canonical) {
             bail!("安全限制：禁止读取可能包含密钥的本地配置文件: {raw_path}");
         }
 
         Ok(canonical)
     }
 
-    /// 写入路径的安全校验：支持文件或父目录尚未存在的情况，同样防 ../ 与符号链接越界
-    fn resolve_safe_write_path(&self, raw_path: &str) -> Result<PathBuf> {
+    /// 写入路径的安全校验：支持工作目录或主项目记忆目录（仅允许 `.md`），防 ../ 与符号链接越界
+    pub(super) fn resolve_safe_write_path(&self, raw_path: &str) -> Result<PathBuf> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() || trimmed == "." {
             bail!("文件路径不能为空或指向目录本身");
         }
 
-        let input = Path::new(trimmed);
-        let joined = if input.is_absolute() {
-            input.to_path_buf()
+        let joined = self.expand_input_path(trimmed);
+
+        let safe_path = if joined.symlink_metadata().is_ok() {
+            joined
+                .canonicalize()
+                .with_context(|| format!("路径不存在或无法访问: {raw_path}"))?
         } else {
-            self.root.join(input)
+            canonicalize_with_missing_tail(&lexical_normalize(&joined))
+                .with_context(|| format!("无法解析目标路径: {raw_path}"))?
         };
 
-        // 如果目标本身已存在（含悬空符号链接），必须能规范化并落在工作目录内
-        if joined.symlink_metadata().is_ok() {
-            return self.resolve_safe_path(trimmed);
+        if safe_path.starts_with(&self.root) {
+            return Ok(safe_path);
         }
 
-        let normalized = lexical_normalize(&joined);
-
-        // 向上找到最近一个真实存在的祖先目录并 canonicalize，防止经由已有符号链接逃逸
-        let mut cursor = normalized.as_path();
-        let mut missing_segments = Vec::new();
-        while !cursor.exists() {
-            let segment = cursor
-                .file_name()
-                .with_context(|| format!("无效路径: {raw_path}"))?;
-            missing_segments.push(segment.to_os_string());
-            cursor = cursor
-                .parent()
-                .with_context(|| format!("无效路径: {raw_path}"))?;
+        if let Some(mem_dir) = self.memory_write_dir.as_deref()
+            && safe_path.starts_with(mem_dir)
+        {
+            if safe_path == mem_dir {
+                bail!("目标路径指向记忆目录本身，请指定具体的 `.md` 文件名: {raw_path}");
+            }
+            let is_md = safe_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+            if !is_md {
+                bail!("安全限制：项目记忆目录仅允许写入 `.md` 文件: {raw_path}");
+            }
+            return Ok(safe_path);
         }
 
-        let mut safe_path = cursor
-            .canonicalize()
-            .with_context(|| format!("无法解析父目录: {raw_path}"))?;
-
-        if !safe_path.starts_with(&self.root) {
-            bail!("安全限制：禁止写入工作目录之外的路径: {raw_path}");
-        }
-
-        for segment in missing_segments.into_iter().rev() {
-            safe_path.push(segment);
-        }
-
-        Ok(safe_path)
+        bail!("安全限制：禁止写入工作目录之外的路径: {raw_path}");
     }
 
     fn display_relative(&self, path: &Path) -> String {
@@ -712,6 +861,28 @@ fn preview_grep(arguments_json: &str) -> Option<String> {
     Some(format!("搜索内容：\"{pattern}\"（路径：{path}）"))
 }
 
+/// 向上找到最近一个真实存在的祖先目录并 `canonicalize`，再拼回尚未创建的尾部路径段（防止符号链接逃逸与 macOS `/var` 前缀不一致）
+fn canonicalize_with_missing_tail(normalized: &Path) -> Result<PathBuf> {
+    let mut cursor = normalized;
+    let mut missing_segments = Vec::new();
+    while !cursor.exists() {
+        let segment = cursor
+            .file_name()
+            .with_context(|| format!("无效路径: {}", normalized.display()))?;
+        missing_segments.push(segment.to_os_string());
+        cursor = cursor
+            .parent()
+            .with_context(|| format!("无效路径: {}", normalized.display()))?;
+    }
+    let mut safe_path = cursor
+        .canonicalize()
+        .with_context(|| format!("无法解析祖先目录: {}", cursor.display()))?;
+    for segment in missing_segments.into_iter().rev() {
+        safe_path.push(segment);
+    }
+    Ok(safe_path)
+}
+
 /// 词法归一化路径中的 `.` 与 `..`（仅用于尚未存在的目标路径预处理）
 fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -728,7 +899,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn ensure_writable_target(path: &Path, display_path: &str) -> Result<()> {
-    if is_sensitive_secret_file(path) {
+    if is_secret_file(path) {
         bail!("安全限制：禁止修改包含密钥的本地配置文件: {display_path}");
     }
     if path.components().any(|c| c.as_os_str() == ".git") {
@@ -742,16 +913,6 @@ fn is_inside_git_dir(path: &Path, base: &Path) -> bool {
         .unwrap_or(path)
         .components()
         .any(|c| c.as_os_str() == ".git")
-}
-
-/// 防止模型把包含真实 API Key 的本地配置文件读进对话或误覆盖
-fn is_sensitive_secret_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name == "config.toml"
-        || name == ".env"
-        || (name.starts_with(".env.") && !name.ends_with(".example"))
 }
 
 #[cfg(test)]
@@ -857,6 +1018,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn searches_leave_out_files_the_rules_forbid_reading() {
+        let dir = make_temp_dir("read_rules");
+        for name in ["secrets", "src"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("a.txt"), format!("needle in {name}\n")).unwrap();
+        }
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+        let rules = "[read]\n\"secrets/**\" = \"deny\"\n";
+        let perms = PermissionEngine::new(toml::from_str(rules).unwrap());
+        for (tool, args) in [("grep", r#"{"pattern":"needle"}"#), ("find_files", r#"{"pattern":"*.txt"}"#)] {
+            let out = tools.execute_with_policy(tool, args, AgentMode::Build, &perms, &cancel).await;
+            assert!(out.contains("src/a.txt") && !out.contains("secrets"), "{out}");
+            assert!(out.contains("有 1 个文件因权限规则未包含在内"), "{out}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn protects_secret_files_by_content_and_ignores_case() {
+        let dir = make_temp_dir("secret_names");
+        for name in [".cargo", ".happycode"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join(".cargo/config.toml"), "[build]\njobs = 4\n").unwrap();
+        std::fs::write(dir.join(".ENV"), "TOKEN=1\n").unwrap();
+        std::fs::write(dir.join("Config.toml"), "api_key = \"sk-secret\"\n").unwrap();
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+        let read = async |path: &str| {
+            let args = json!({ "path": path }).to_string();
+            tools.execute("read_file", &args, &cancel).await
+        };
+        // 其他工具的同名配置照常读取
+        assert!(read(".cargo/config.toml").await.contains("jobs = 4"));
+        for secret in [".ENV", "Config.toml"] {
+            assert!(read(secret).await.starts_with("Error:"), "{secret}");
+        }
+        // hac 自己的配置位置总是禁止写入
+        let args = r#"{"path":".happycode/config.toml","content":"mode = \"build\""}"#;
+        assert!(tools.execute("write_file", args, &cancel).await.starts_with("Error:"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn write_file_creates_parents_and_edit_file_enforces_unique_match() {
         let dir = make_temp_dir("write_edit");
         let tools = ToolBox::new(dir.clone()).unwrap();
@@ -936,15 +1142,44 @@ mod tests {
         let ok = tools
             .execute("bash", r#"{"command":"echo hello_happycode"}"#, &cancel)
             .await;
-        assert!(ok.contains("exit_code: 0"));
-        assert!(ok.contains("hello_happycode"));
+        assert_eq!(ok, "exit_code: 0\nhello_happycode");
+        // 首行缩进属于内容，之后的 edit_file 要靠它匹配
+        let indented = tools.execute("bash", r#"{"command":"echo '  a'"}"#, &cancel).await;
+        assert_eq!(indented, "exit_code: 0\n  a");
 
         let timed_out = tools
-            .execute("bash", r#"{"command":"sleep 5","timeout_secs":1}"#, &cancel)
+            .execute("bash", r#"{"command":"echo 进度; sleep 5","timeout_secs":1}"#, &cancel)
             .await;
         assert!(timed_out.starts_with("Error:"));
-        assert!(timed_out.contains("超过 1 秒"));
+        assert!(timed_out.contains("超过 1 秒") && timed_out.contains("此前的输出：\n进度"));
 
+        // 留下后台进程时照样交出已有输出，也不影响后台进程继续写
+        let left = r#"{"command":"(sleep 2; echo 之后; touch alive) & echo 之前"}"#;
+        let left = tools.execute("bash", left, &cancel).await;
+        assert!(left.contains("之前") && left.contains("后台进程仍在运行"), "{left}");
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(dir.join("alive").exists());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn edits_to_very_long_lines_show_only_the_changed_part() {
+        let dir = make_temp_dir("long_line");
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let line = format!("{}旧值{}", "a".repeat(400_000), "b".repeat(400_000));
+        std::fs::write(dir.join("min.json"), format!("{line}\n第二行")).unwrap();
+        let edit = async |arguments: &str| {
+            let shown = tools.execute("edit_file", arguments, &CancellationToken::new()).await;
+            assert!(shown.len() < 4_000, "回执有 {} 字节", shown.len());
+            shown
+        };
+        let shown = edit(r#"{"path":"min.json","old_string":"旧值","new_string":"新值"}"#).await;
+        assert!(shown.contains("-…aaa") && shown.contains("a旧值b"), "{shown}");
+        assert!(shown.contains("+…aaa") && shown.contains("a新值b"), "{shown}");
+        // 改的是别处时，附近的长行只作为上下文出现
+        let shown = edit(r#"{"path":"min.json","old_string":"第二行","new_string":"第 2 行"}"#).await;
+        assert!(shown.contains("-第二行") && shown.contains("+第 2 行"), "{shown}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -971,7 +1206,7 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(res.starts_with("Error:"));
-        assert!(res.contains("命令已被用户中断"));
+        assert!(res.contains("被用户中断"));
         assert!(
             elapsed < Duration::from_secs(3),
             "命令中断耗时过长: {elapsed:?}"
@@ -1237,7 +1472,7 @@ mod tests {
             tools.definitions_for_policy(AgentMode::Build, &perms).len(),
             10
         );
-        assert_eq!(tools.read_only_definitions(&perms).len(), 5);
+        assert_eq!(tools.read_only_definitions(AgentMode::Plan, &perms).len(), 5);
 
         // Plan 模式允许只读读取与后台状态查询
         let read_res = tools
@@ -1401,6 +1636,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let original = "fn main() {\n    let v = 1;\n}\n";
         std::fs::write(dir.join("src/demo.rs"), original).unwrap();
+        std::fs::write(dir.join("config.toml"), "api_key = \"sk\"\n").unwrap();
 
         let tools = ToolBox::new(dir.clone()).unwrap();
 
@@ -1639,5 +1875,147 @@ mod tests {
             build_def.function.parameters["properties"]["role"]["enum"],
             json!(["research", "worker"])
         );
+    }
+
+    #[tokio::test]
+    async fn memory_sandbox_allows_md_in_primary_dir_and_read_only_for_compat() {
+        let dir = make_temp_dir("memory_sandbox");
+        let work = dir.join("repo");
+        let primary_mem = dir.join("hac_home/projects/-repo/memory");
+        let claude_mem = dir.join("claude_home/memory");
+        let gemini_file = dir.join("gemini_home/GEMINI.md");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&claude_mem).unwrap();
+        std::fs::create_dir_all(gemini_file.parent().unwrap()).unwrap();
+        std::fs::write(claude_mem.join("rule.md"), "claude rule").unwrap();
+        std::fs::write(&gemini_file, "## Gemini Added Memories\n- use rust\n").unwrap();
+
+        let mut tools = ToolBox::new(work.clone()).unwrap();
+        tools.set_memory_access(
+            primary_mem.clone(),
+            vec![
+                (MemorySourceKind::Claude, claude_mem.clone(), true),
+                (MemorySourceKind::Gemini, gemini_file.clone(), false),
+            ],
+        );
+        let cancel = CancellationToken::new();
+        let perms = PermissionEngine::default();
+
+        // 尚未创建的主记忆目录可列目录并返回空提示
+        let empty_list = tools
+            .execute_with_policy(
+                "list_dir",
+                &json!({ "path": primary_mem.display().to_string() }).to_string(),
+                AgentMode::Plan,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(empty_list.contains("空目录"), "got: {empty_list}");
+
+        // Plan 模式下允许写/改主记忆目录 `.md`，但仍禁止改项目源码
+        let mem_file = primary_mem.join("feedback_test.md");
+        let write_mem = tools
+            .execute_with_policy(
+                "write_file",
+                &json!({ "path": mem_file.display().to_string(), "content": "rule v1\n" }).to_string(),
+                AgentMode::Plan,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(!write_mem.starts_with("Error:"), "got: {write_mem}");
+
+        let edit_mem = tools
+            .execute_with_policy(
+                "edit_file",
+                &json!({
+                    "path": mem_file.display().to_string(),
+                    "old_string": "rule v1",
+                    "new_string": "rule v2"
+                })
+                .to_string(),
+                AgentMode::Plan,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(!edit_mem.starts_with("Error:"), "got: {edit_mem}");
+        assert_eq!(std::fs::read_to_string(&mem_file).unwrap(), "rule v2\n");
+
+        let blocked_src = tools
+            .execute_with_policy(
+                "write_file",
+                r#"{"path":"src/app.rs","content":"fn main() {}"}"#,
+                AgentMode::Plan,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(blocked_src.contains("权限拒绝"), "got: {blocked_src}");
+
+        // 主记忆目录禁止写非 .md 文件
+        let non_md = primary_mem.join("evil.sh");
+        let blocked_non_md = tools
+            .execute_with_policy(
+                "write_file",
+                &json!({ "path": non_md.display().to_string(), "content": "echo hi" }).to_string(),
+                AgentMode::Build,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(blocked_non_md.starts_with("Error:"), "got: {blocked_non_md}");
+
+        // 外部兼容记忆可读不可写
+        let read_claude = tools
+            .execute_with_policy(
+                "read_file",
+                &json!({ "path": claude_mem.join("rule.md").display().to_string() }).to_string(),
+                AgentMode::Build,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(read_claude.contains("claude rule"), "got: {read_claude}");
+
+        let read_gemini = tools
+            .execute_with_policy(
+                "read_file",
+                &json!({ "path": gemini_file.display().to_string() }).to_string(),
+                AgentMode::Build,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(read_gemini.contains("use rust"), "got: {read_gemini}");
+
+        let write_claude = tools
+            .execute_with_policy(
+                "write_file",
+                &json!({ "path": claude_mem.join("hack.md").display().to_string(), "content": "x" }).to_string(),
+                AgentMode::Build,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(write_claude.starts_with("Error:"), "got: {write_claude}");
+
+        // 显式配置 memory = "deny" 拦截记忆读写
+        let deny_perms = PermissionEngine::new(
+            toml::from_str::<crate::permission::PermissionConfig>("memory = \"deny\"\n").unwrap(),
+        );
+        let denied_read = tools
+            .execute_with_policy(
+                "read_file",
+                &json!({ "path": mem_file.display().to_string() }).to_string(),
+                AgentMode::Build,
+                &deny_perms,
+                &cancel,
+            )
+            .await;
+        assert!(denied_read.contains("权限规则拒绝"), "got: {denied_read}");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

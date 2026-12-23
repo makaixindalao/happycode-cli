@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,12 +10,13 @@ use std::sync::{PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Config;
 use crate::models::ModelCatalog;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 接口多久没有发来任何数据算断线。服务商排队时会持续发送注释行保活，那也算有数据
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// 只有保活、迟迟没有内容时最多等多久；略长于 DeepSeek 排队的 10 分钟上限
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(12 * 60);
 /// 启动时查询模型列表的总超时；失败会回退默认窗口，因此宁短勿长
 const MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -154,11 +155,29 @@ pub struct Usage {
     pub cached_tokens: u64,
 }
 
-/// 单次 LLM 调用返回结果（消息体 + 可选 Token 用量）
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 模型的一次回复。没有收完或没有内容的回复不会走到这里，而是报错
+#[derive(Debug, Clone)]
 pub struct ChatOutcome {
     pub message: Message,
     pub usage: Option<Usage>,
+    /// 模型没有把话说完的原因；`None` 表示完整
+    pub cut: Option<Cut>,
+}
+
+/// 模型提前停下的原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    Length,
+    Filtered,
+}
+
+impl fmt::Display for Cut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Length => "达到输出长度上限",
+            Self::Filtered => "被接口的内容审查截断",
+        })
+    }
 }
 
 /// 模型的 token 容量
@@ -199,12 +218,28 @@ pub trait LlmClient {
         on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
     ) -> Result<ChatOutcome>;
 
+    /// 不带工具、不需要逐字显示的单次提问
     async fn chat_once(
         &self,
         session_id: &str,
         messages: &[Message],
         cancel: &CancellationToken,
-    ) -> Result<ChatOutcome>;
+    ) -> Result<ChatOutcome> {
+        self.chat_stream(session_id, messages, &[], cancel, &mut |_| {})
+            .await
+    }
+
+    /// 指定目标的一次性轻请求（用于记忆召回等辅助调用）；`target` 为 `None` 时复用当前模型且不带高思考等级
+    async fn chat_once_for(
+        &self,
+        session_id: &str,
+        target: Option<&LlmTarget>,
+        messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> Result<ChatOutcome> {
+        let _ = target;
+        self.chat_once(session_id, messages, cancel).await
+    }
 
     /// 运行时热切换底层模型、接口地址或 API Key（默认空实现，便于测试桩忽略）
     fn switch_target(&self, _target: LlmTarget) {}
@@ -220,19 +255,13 @@ pub struct OpenAiClient {
 }
 
 impl OpenAiClient {
-    pub fn new(config: &Config) -> Result<Self> {
+    pub fn new(target: LlmTarget) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("happycode/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(IDLE_TIMEOUT)
             .build()
             .context("初始化 HTTP 客户端失败")?;
-
-        let target = LlmTarget {
-            endpoint: config.chat_completions_url(),
-            api_key: config.api_key.clone(),
-            model: config.model.clone(),
-            reasoning_effort: config.reasoning_effort.clone(),
-        };
 
         Ok(Self {
             http,
@@ -337,8 +366,7 @@ struct ChatRequest<'a> {
     #[serde(skip_serializing_if = "slice_is_empty")]
     tools: &'a [ToolDefinition],
     stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stream_options: Option<StreamOptions>,
+    stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
 }
@@ -407,6 +435,8 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct Choice {
     message: Message,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -423,6 +453,8 @@ struct StreamChunk {
 struct StreamChoice {
     #[serde(default)]
     delta: Option<StreamDeltaPayload>,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -472,9 +504,17 @@ struct SseAccumulator {
     reasoning_content: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     usage: Option<Usage>,
+    /// 模型停下的原因；收到它就说明回复已经完整送达
+    finish_reason: Option<String>,
 }
 
 impl SseAccumulator {
+    /// 已收到多少内容
+    fn received(&self) -> usize {
+        let calls = self.tool_calls.values().map(|call| call.name.len() + call.arguments.len());
+        self.content.len() + self.reasoning_content.len() + calls.sum::<usize>()
+    }
+
     /// 处理单条 SSE `data` 载荷；收到 `[DONE]` 时返回 `Ok(true)` 表示流已正常结束
     fn push_data(
         &mut self,
@@ -496,7 +536,13 @@ impl SseAccumulator {
             bail!("LLM 流式接口返回错误: {err}");
         }
 
-        if let Some(delta) = chunk.choices.into_iter().next().and_then(|c| c.delta) {
+        let choice = chunk.choices.into_iter().next();
+        let (delta, reason) = choice.map_or((None, None), |c| (c.delta, c.finish_reason));
+        // 有的服务在每个分片里都带着空的结束原因
+        if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
+            self.finish_reason = Some(reason);
+        }
+        if let Some(delta) = delta {
             if let Some(reasoning) = delta
                 .reasoning_content
                 .as_deref()
@@ -542,7 +588,7 @@ impl SseAccumulator {
         Ok(false)
     }
 
-    fn finish(self) -> ChatOutcome {
+    fn finish(self) -> Result<ChatOutcome> {
         let tool_calls = if self.tool_calls.is_empty() {
             None
         } else {
@@ -565,17 +611,39 @@ impl SseAccumulator {
             )
         };
 
-        ChatOutcome {
-            message: Message {
-                role: "assistant".to_string(),
-                content: non_empty_string(self.content),
-                reasoning_content: non_empty_string(self.reasoning_content),
-                tool_calls,
-                tool_call_id: None,
-            },
-            usage: self.usage,
+        let message = Message {
+            role: "assistant".to_string(),
+            content: non_empty_string(self.content),
+            reasoning_content: non_empty_string(self.reasoning_content),
+            tool_calls,
+            tool_call_id: None,
+        };
+        conclude(message, self.usage, self.finish_reason.as_deref())
+    }
+}
+
+/// 判断收到的回复能否使用，两种响应格式共用
+fn conclude(
+    message: Message,
+    usage: Option<Usage>,
+    finish_reason: Option<&str>,
+) -> Result<ChatOutcome> {
+    let cut = match finish_reason.map(str::trim) {
+        Some("length" | "max_tokens") => Some(Cut::Length),
+        Some("content_filter") => Some(Cut::Filtered),
+        Some(reason @ ("error" | "insufficient_system_resource")) => {
+            bail!("接口中途停止了回复（{reason}），请重试")
+        }
+        _ => None,
+    };
+    let has_text = message.content.as_deref().is_some_and(|text| !text.trim().is_empty());
+    if !has_text && message.tool_calls.is_none() {
+        match cut {
+            Some(cut) => bail!("模型还没有给出回答，就{cut}"),
+            None => bail!("模型返回了空回复，请重试"),
         }
     }
+    Ok(ChatOutcome { message, usage, cut })
 }
 
 fn parse_chat_response(body: &str) -> Result<ChatOutcome> {
@@ -586,12 +654,9 @@ fn parse_chat_response(body: &str) -> Result<ChatOutcome> {
         bail!("LLM 接口返回错误: {err}");
     }
 
-    let mut message = parsed
-        .choices
-        .into_iter()
-        .next()
-        .map(|c| c.message)
-        .context("LLM 响应中没有 choices")?;
+    let choice = parsed.choices.into_iter().next();
+    let choice = choice.context("LLM 响应中没有 choices")?;
+    let mut message = choice.message;
 
     // 归一化：某些兼容接口在无正文或无工具调用时会返回空串/空数组，统一收口为 None
     if message.content.as_deref().is_some_and(str::is_empty) {
@@ -613,7 +678,7 @@ fn parse_chat_response(body: &str) -> Result<ChatOutcome> {
         .filter(RawUsage::has_any_field)
         .map(Usage::from);
 
-    Ok(ChatOutcome { message, usage })
+    conclude(message, usage, choice.finish_reason.as_deref())
 }
 
 async fn read_text_cancellable(
@@ -623,7 +688,7 @@ async fn read_text_cancellable(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(Cancelled.into()),
-        res = tokio::time::timeout(REQUEST_TIMEOUT, response.text()) => {
+        res = tokio::time::timeout(SILENCE_TIMEOUT, response.text()) => {
             res.map_err(|_| anyhow!("读取 LLM 响应体超时"))?
                 .context("读取 LLM 响应体失败")
         }
@@ -661,9 +726,10 @@ fn log_chat_outcome(
     );
 }
 
-impl LlmClient for OpenAiClient {
-    async fn chat_stream(
+impl OpenAiClient {
+    async fn chat_stream_target(
         &self,
+        target: &LlmTarget,
         session_id: &str,
         messages: &[Message],
         tools: &[ToolDefinition],
@@ -674,7 +740,6 @@ impl LlmClient for OpenAiClient {
             return Err(Cancelled.into());
         }
 
-        let target = self.active_target();
         let started_at = Instant::now();
         tracing::info!(
             session_id,
@@ -690,13 +755,13 @@ impl LlmClient for OpenAiClient {
             messages,
             tools,
             stream: true,
-            stream_options: Some(StreamOptions {
+            stream_options: StreamOptions {
                 include_usage: true,
-            }),
+            },
             reasoning_effort: target.reasoning_effort.as_deref(),
         };
 
-        let request = self.build_request(&target, session_id, &payload);
+        let request = self.build_request(target, session_id, &payload);
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -708,33 +773,20 @@ impl LlmClient for OpenAiClient {
                 );
                 return Err(Cancelled.into());
             }
-            res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, request.send()) => {
-                match res {
-                    Ok(Ok(resp)) => resp,
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            elapsed_ms = elapsed_millis(started_at),
-                            error = %err,
-                            "LLM 流式请求发送失败"
-                        );
-                        return Err(anyhow::Error::new(err).context(format!(
-                            "请求 LLM 接口失败: {}",
-                            target.endpoint
-                        )));
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            elapsed_ms = elapsed_millis(started_at),
-                            "LLM 流式请求超时"
-                        );
-                        bail!("请求 LLM 接口超时: {}", target.endpoint);
-                    }
+            res = request.send() => match res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::warn!(
+                        session_id,
+                        model = %target.model,
+                        endpoint = %target.endpoint,
+                        elapsed_ms = elapsed_millis(started_at),
+                        error = %err,
+                        "LLM 流式请求发送失败"
+                    );
+                    let what = if err.is_timeout() { "超时" } else { "失败" };
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("请求 LLM 接口{what}: {}", target.endpoint)));
                 }
             }
         };
@@ -794,7 +846,7 @@ impl LlmClient for OpenAiClient {
             log_chat_outcome(
                 "chat_stream",
                 session_id,
-                &target,
+                target,
                 status.as_u16(),
                 started_at,
                 &outcome,
@@ -804,9 +856,10 @@ impl LlmClient for OpenAiClient {
 
         let mut stream = pin!(response.bytes_stream().eventsource());
         let mut accumulator = SseAccumulator::default();
+        let mut deadline = tokio::time::Instant::now() + SILENCE_TIMEOUT;
 
         loop {
-            let next_item = tokio::select! {
+            let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     tracing::debug!(
@@ -817,173 +870,89 @@ impl LlmClient for OpenAiClient {
                     );
                     return Err(Cancelled.into());
                 }
-                res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => {
-                    match res {
-                        Ok(item) => item,
-                        Err(_) => {
-                            tracing::warn!(
-                                session_id,
-                                model = %target.model,
-                                endpoint = %target.endpoint,
-                                elapsed_ms = elapsed_millis(started_at),
-                                "等待 LLM 流式响应超时"
-                            );
-                            bail!("等待 LLM 流式响应超时");
-                        }
+                next = tokio::time::timeout_at(deadline, stream.next()) => next,
+            };
+            let failure = match next {
+                Ok(Some(Ok(event))) if event.event == "error" => {
+                    anyhow!("LLM 流式接口返回错误: {}", event.data)
+                }
+                Ok(Some(Ok(event))) => {
+                    let received = accumulator.received();
+                    if accumulator.push_data(&event.data, on_delta)? {
+                        break;
                     }
+                    // 空的分片只是保活
+                    if accumulator.received() > received {
+                        deadline = tokio::time::Instant::now() + SILENCE_TIMEOUT;
+                    }
+                    continue;
                 }
-            };
-
-            let Some(event_result) = next_item else {
-                break;
-            };
-
-            let event = match event_result {
-                Ok(ev) => ev,
-                Err(err) => {
-                    tracing::warn!(
-                        session_id,
-                        model = %target.model,
-                        endpoint = %target.endpoint,
-                        elapsed_ms = elapsed_millis(started_at),
-                        error = %err,
-                        "读取 LLM SSE 事件流失败"
-                    );
-                    return Err(anyhow::Error::new(err).context("读取 LLM SSE 事件流失败"));
+                Ok(Some(Err(EventStreamError::Transport(err)))) if err.is_timeout() => {
+                    anyhow!("等待 LLM 流式响应超时")
                 }
+                Ok(Some(Err(err))) => anyhow::Error::new(err).context("读取 LLM SSE 事件流失败"),
+                Ok(None) => anyhow!("回答还没有收完，连接就断开了，请重试"),
+                Err(_) => anyhow!("等待 LLM 流式响应超时"),
             };
-            if event.event == "error" {
-                tracing::warn!(
-                    session_id,
-                    model = %target.model,
-                    endpoint = %target.endpoint,
-                    elapsed_ms = elapsed_millis(started_at),
-                    "LLM SSE 事件流返回 error 事件"
-                );
-                bail!("LLM 流式接口返回错误: {}", event.data);
-            }
-            if accumulator.push_data(&event.data, on_delta)? {
+            // 模型已经说完，只差收尾的用量信息或结束标记，不影响回复
+            if accumulator.finish_reason.is_some() {
                 break;
             }
+            tracing::warn!(
+                session_id,
+                model = %target.model,
+                endpoint = %target.endpoint,
+                elapsed_ms = elapsed_millis(started_at),
+                error = %format!("{failure:#}"),
+                "LLM 流式回复没有收完"
+            );
+            return Err(failure);
         }
 
-        let outcome = accumulator.finish();
+        let outcome = accumulator.finish()?;
         log_chat_outcome(
             "chat_stream",
             session_id,
-            &target,
+            target,
             status.as_u16(),
             started_at,
             &outcome,
         );
         Ok(outcome)
     }
+}
 
-    async fn chat_once(
+impl LlmClient for OpenAiClient {
+    async fn chat_stream(
         &self,
         session_id: &str,
         messages: &[Message],
+        tools: &[ToolDefinition],
+        cancel: &CancellationToken,
+        on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+    ) -> Result<ChatOutcome> {
+        let target = self.active_target();
+        self.chat_stream_target(&target, session_id, messages, tools, cancel, on_delta)
+            .await
+    }
+
+    async fn chat_once_for(
+        &self,
+        session_id: &str,
+        target: Option<&LlmTarget>,
+        messages: &[Message],
         cancel: &CancellationToken,
     ) -> Result<ChatOutcome> {
-        if cancel.is_cancelled() {
-            return Err(Cancelled.into());
-        }
-
-        let target = self.active_target();
-        let started_at = Instant::now();
-        tracing::info!(
-            session_id,
-            model = %target.model,
-            endpoint = %target.endpoint,
-            messages = messages.len(),
-            "发起 LLM 单次请求"
-        );
-
-        let payload = ChatRequest {
-            model: &target.model,
-            messages,
-            tools: &[],
-            stream: false,
-            stream_options: None,
-            reasoning_effort: target.reasoning_effort.as_deref(),
-        };
-
-        let request = self.build_request(&target, session_id, &payload);
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id,
-                    model = %target.model,
-                    elapsed_ms = elapsed_millis(started_at),
-                    "LLM 单次请求被取消"
-                );
-                return Err(Cancelled.into());
-            }
-            res = tokio::time::timeout(REQUEST_TIMEOUT, request.send()) => {
-                match res {
-                    Ok(Ok(resp)) => resp,
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            elapsed_ms = elapsed_millis(started_at),
-                            error = %err,
-                            "LLM 单次请求发送失败"
-                        );
-                        return Err(anyhow::Error::new(err).context(format!(
-                            "请求 LLM 接口失败: {}",
-                            target.endpoint
-                        )));
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            elapsed_ms = elapsed_millis(started_at),
-                            "LLM 单次请求超时"
-                        );
-                        bail!("请求 LLM 接口超时: {}", target.endpoint);
-                    }
-                }
+        let resolved = match target {
+            Some(custom) => custom.clone(),
+            None => {
+                let mut current = self.active_target();
+                current.reasoning_effort = None;
+                current
             }
         };
-
-        let status = response.status();
-        tracing::debug!(
-            session_id,
-            model = %target.model,
-            status = status.as_u16(),
-            elapsed_ms = elapsed_millis(started_at),
-            "收到 LLM 单次响应头"
-        );
-
-        let body = read_text_cancellable(response, cancel).await?;
-
-        if !status.is_success() {
-            tracing::warn!(
-                session_id,
-                model = %target.model,
-                endpoint = %target.endpoint,
-                status = status.as_u16(),
-                elapsed_ms = elapsed_millis(started_at),
-                "LLM 单次接口返回非成功状态"
-            );
-            bail!("LLM 接口返回错误 ({status}): {body}");
-        }
-
-        let outcome = parse_chat_response(&body)?;
-        log_chat_outcome(
-            "chat_once",
-            session_id,
-            &target,
-            status.as_u16(),
-            started_at,
-            &outcome,
-        );
-        Ok(outcome)
+        self.chat_stream_target(&resolved, session_id, messages, &[], cancel, &mut |_| {})
+            .await
     }
 
     fn switch_target(&self, target: LlmTarget) {
@@ -1058,7 +1027,7 @@ mod tests {
             ]
         );
 
-        let outcome = acc.finish();
+        let outcome = acc.finish().unwrap();
         assert_eq!(outcome.message.role, "assistant");
         assert_eq!(
             outcome.message.reasoning_content.as_deref(),
@@ -1091,7 +1060,7 @@ mod tests {
         assert!(acc.push_data("  [DONE]  ", &mut on_delta).unwrap());
         assert_eq!(delta_count, 0);
 
-        let outcome = acc.finish();
+        let outcome = acc.finish().unwrap();
         assert_eq!(outcome.message.role, "assistant");
         assert!(outcome.message.content.is_none());
         assert!(outcome.message.reasoning_content.is_none());
@@ -1178,14 +1147,14 @@ mod tests {
         let mut noop = |_delta: StreamDelta<'_>| {};
         assert!(
             !acc.push_data(
-                r#"{"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20,"total_tokens":520,"prompt_cache_hit_tokens":384}}"#,
+                r#"{"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":500,"completion_tokens":20,"total_tokens":520,"prompt_cache_hit_tokens":384}}"#,
                 &mut noop,
             )
             .unwrap()
         );
         assert!(acc.push_data("[DONE]", &mut noop).unwrap());
         assert_eq!(
-            acc.finish().usage,
+            acc.finish().unwrap().usage,
             Some(Usage {
                 prompt_tokens: 500,
                 completion_tokens: 20,
@@ -1203,7 +1172,7 @@ mod tests {
                 messages: &[],
                 tools: &[],
                 stream: false,
-                stream_options: None,
+                stream_options: StreamOptions { include_usage: true },
                 reasoning_effort,
             })
             .unwrap()
@@ -1241,12 +1210,46 @@ mod tests {
         (base_url, handle)
     }
 
+    #[tokio::test]
+    async fn only_replies_that_arrived_whole_are_returned() {
+        let ask = |body: &'static str| async move {
+            let (base_url, server) = serve_once("200 OK", body);
+            let outcome = client_for(base_url)
+                .chat_once("s", &[Message::user("q")], &CancellationToken::new())
+                .await;
+            server.join().unwrap();
+            outcome.map(|outcome| outcome.cut).map_err(|err| err.to_string())
+        };
+        const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"半句\"},\"finish_reason\":\"\"}]}\n\n";
+        const DONE: &str = "data: [DONE]\n\n";
+        macro_rules! end {
+            ($reason:literal) => {
+                concat!("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"", $reason, "\"}]}\n\n")
+            };
+        }
+        let body = |parts: &[&str]| -> &'static str { parts.concat().leak() };
+
+        // 结束标记与结束原因有其一就算收完；保活的注释行不影响结果
+        assert_eq!(ask(body(&[": keep-alive\n\n", TEXT, DONE])).await, Ok(None));
+        assert_eq!(ask(body(&[TEXT, end!("stop")])).await, Ok(None));
+        assert_eq!(ask(body(&[TEXT, end!("length"), DONE])).await, Ok(Some(Cut::Length)));
+        for (parts, reason) in [
+            (vec![TEXT], "连接就断开了"),
+            (vec![end!("stop"), DONE], "空回复"),
+            (vec![end!("length"), DONE], "达到输出长度上限"),
+            (vec![TEXT, end!("insufficient_system_resource"), DONE], "中途停止"),
+        ] {
+            let err = ask(body(&parts)).await.unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+    }
+
     fn client_for(base_url: String) -> OpenAiClient {
-        OpenAiClient::new(&Config {
+        OpenAiClient::new(LlmTarget {
+            endpoint: format!("{}/chat/completions", base_url.trim_end_matches('/')),
             api_key: "sk-test".into(),
-            base_url,
             model: "m1".into(),
-            ..Config::default()
+            reasoning_effort: None,
         })
         .unwrap()
     }
