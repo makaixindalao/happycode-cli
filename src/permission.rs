@@ -791,7 +791,7 @@ fn owned_pattern_may_match_plan(raw_pat: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed == "." {
+    if trimmed == "." || trimmed == "*" || trimmed == "**" {
         return true;
     }
     if is_plan_file_path(trimmed) {

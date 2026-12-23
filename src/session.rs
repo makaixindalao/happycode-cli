@@ -453,22 +453,21 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
             Ok(SessionEntry::Message { message, ts }) => {
                 message_count += 1;
                 updated_at_secs = updated_at_secs.max(ts);
-                let preview_opt = (message.role == "user")
-                    .then_some(message.content.as_deref())
-                    .flatten()
-                    .map(make_preview)
-                    .filter(|s| !s.is_empty());
-                active_previews.push(preview_opt);
+                active_previews.push(message_preview(&message));
             }
             Ok(SessionEntry::Compaction(rec)) => {
                 updated_at_secs = updated_at_secs.max(rec.created_at_secs);
                 if fallback_preview.is_none() {
                     fallback_preview = active_previews.iter().flatten().next().cloned();
                 }
-                let len = 2 + rec.kept_messages.len();
+                // 仅为摘要和确认消息保留空槽位；kept_messages 按实际角色与内容保留预览
                 active_previews.clear();
-                active_previews.resize(len, None);
-                compaction_len = Some(len);
+                active_previews.push(None);
+                active_previews.push(None);
+                for kept in &rec.kept_messages {
+                    active_previews.push(message_preview(kept));
+                }
+                compaction_len = Some(active_previews.len());
             }
             Ok(SessionEntry::Rewind {
                 keep_messages, ts, ..
@@ -541,6 +540,14 @@ fn work_dir_matches(stored: &str, filter: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+fn message_preview(message: &Message) -> Option<String> {
+    (message.role == "user")
+        .then_some(message.content.as_deref())
+        .flatten()
+        .map(make_preview)
+        .filter(|s| !s.is_empty())
 }
 
 /// 将首条用户消息规整为单行，并在 60 字节内按 UTF-8 字符边界安全截断
@@ -1020,6 +1027,38 @@ mod tests {
         s2.append_rewind(1, None).unwrap();
         let sum2 = SessionStore::list_sessions(dir2.path(), None, 5).unwrap();
         assert_eq!(sum2[0].preview, "");
+
+        // 压缩保留两轮对话（compaction_len = 6）后回退到 4 条，仍须展示第一轮保留的用户消息预览
+        let dir3 = TestDir::new("rewind_compaction_kept_preview");
+        let s3 = SessionStore::create(
+            dir3.path().to_path_buf(),
+            "sess_rewind_kept".to_string(),
+            dir3.path(),
+            "deepseek-chat",
+        )
+        .unwrap();
+        s3.append_compaction(&CompactionRecord {
+            summary_message: Message::user("【压缩摘要】不应作为预览"),
+            ack_message: assistant_msg("明白"),
+            kept_messages: vec![
+                Message::user("第一轮保留问题"),
+                assistant_msg("第一轮保留回答"),
+                Message::user("第二轮保留问题"),
+                assistant_msg("第二轮保留回答"),
+            ],
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+            created_at_secs: now_unix_secs(),
+        })
+        .unwrap();
+        s3.append_rewind(4, None).unwrap();
+        let sum3 = SessionStore::list_sessions(dir3.path(), None, 5).unwrap();
+        assert_eq!(sum3[0].preview, "第一轮保留问题");
+
+        // 再回退到仅剩摘要与确认（keep_messages = 2）时，预览清空且不回落为摘要正文
+        s3.append_rewind(2, None).unwrap();
+        let sum3 = SessionStore::list_sessions(dir3.path(), None, 5).unwrap();
+        assert_eq!(sum3[0].preview, "");
     }
 
     #[test]
