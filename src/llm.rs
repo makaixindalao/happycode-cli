@@ -421,9 +421,10 @@ fn is_rate_limit_text(lower: &str) -> bool {
 }
 
 /// 统一判断错误响应是否属于上下文超限：
-/// 1. 优先判定明确的结构化错误码/类型（限流等非上下文错误码先排除，明确超限错误码跨所有非 2xx 生效）；
-/// 2. 在模糊文案匹配前先排除限流/TPM 描述，避免误触发压缩续跑；
-/// 3. 自由文本仅在常见上下文超限状态码（400/413/422）或无状态码的 SSE error 载荷下生效。
+/// 1. 优先判定明确的结构化错误码/类型（限流/鉴权等非上下文错误码先排除，明确超限错误码跨所有非 2xx 生效）；
+/// 2. 排除鉴权/未找到状态码（401/403/404/407）与限流/TPM 文案；
+/// 3. 对所有其余非 2xx 响应识别高置信度超限文案；
+/// 4. 对模糊短语仅在常见上下文超限状态码（400/413/422）或无状态码的 SSE error 载荷下生效。
 fn is_context_length_error(status: Option<reqwest::StatusCode>, body: &str) -> bool {
     let meta = extract_error_meta(body);
 
@@ -463,7 +464,7 @@ fn is_context_length_error(status: Option<reqwest::StatusCode>, body: &str) -> b
     }
 
     if let Some(status) = status
-        && !matches!(status.as_u16(), 400 | 413 | 422)
+        && matches!(status.as_u16(), 401 | 403 | 404 | 407)
     {
         return false;
     }
@@ -481,24 +482,39 @@ fn is_context_length_error(status: Option<reqwest::StatusCode>, body: &str) -> b
         return false;
     }
 
-    const CONTEXT_LENGTH_PATTERNS: &[&str] = &[
+    const HIGH_CONFIDENCE_PATTERNS: &[&str] = &[
         "context_length_exceeded",
         "context_window_exceeded",
+        "model_context_window_exceeded",
         "context length exceeded",
         "maximum context length",
         "maximum prompt length",
-        "context window",
         "prompt is too long",
         "prompt too long",
         "input is too long",
         "input too long",
-        "token limit exceeded",
         "exceeds the maximum number of tokens",
+        "exceeds the context window",
+        "exceeds model context window",
         "exceeds the context",
         "reduce the length of the messages",
+    ];
+    if HIGH_CONFIDENCE_PATTERNS.iter().any(|p| text.contains(p)) {
+        return true;
+    }
+
+    if let Some(status) = status
+        && !matches!(status.as_u16(), 400 | 413 | 422)
+    {
+        return false;
+    }
+
+    const AMBIGUOUS_PATTERNS: &[&str] = &[
+        "context window",
+        "token limit exceeded",
         "too many tokens",
     ];
-    CONTEXT_LENGTH_PATTERNS.iter().any(|p| text.contains(p))
+    AMBIGUOUS_PATTERNS.iter().any(|p| text.contains(p))
 }
 
 fn classify_http_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
@@ -2336,6 +2352,10 @@ mod tests {
                 r#"{"error":{"code":"context_length_exceeded","message":"prompt exceeded limit"}}"#,
             ),
             (
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, you requested 10000 tokens."}}"#,
+            ),
+            (
                 reqwest::StatusCode::BAD_GATEWAY,
                 r#"{"error":{"code":"context_window_exceeded","message":"upstream rejected"}}"#,
             ),
@@ -2386,7 +2406,15 @@ mod tests {
             ),
             (
                 reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                r#"{"error":{"message":"maximum context length"}}"#,
+                r#"{"error":{"message":"Rate limit: maximum context length per minute"}}"#,
+            ),
+            (
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":{"message":"context window cache unavailable"}}"#,
+            ),
+            (
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"message":"too many tokens"}}"#,
             ),
         ];
 
@@ -2956,6 +2984,32 @@ mod tests {
         let err = client
             .chat_stream_for(
                 "sess-ctx-500",
+                None,
+                &[Message::user("very long")],
+                &[],
+                &cancel,
+                &mut |_| {},
+                &mut |_| retries += 1,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_context_length_exceeded(&err));
+        assert_eq!(retries, 0);
+        assert_eq!(server.join().unwrap().len(), 1);
+
+        // HTTP 500 仅含明确超限文案（无 code/type）时也应直接返回哨兵错误，不得无效重试
+        let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
+            status: "500 Internal Server Error",
+            headers: vec![("Content-Type", "application/json")],
+            body: r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, you requested 10000 tokens."}}"#
+                .to_string(),
+        }]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(4));
+        let mut retries = 0usize;
+        let err = client
+            .chat_stream_for(
+                "sess-ctx-500-msg",
                 None,
                 &[Message::user("very long")],
                 &[],
