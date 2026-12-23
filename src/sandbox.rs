@@ -56,6 +56,11 @@ pub struct SandboxPolicy {
 }
 
 impl SandboxPolicy {
+    /// 判断当前策略是否需要禁用网络（`ReadOnly` 或 `allow_network = false`）
+    pub fn needs_unshare_net(&self) -> bool {
+        self.mode == SandboxMode::ReadOnly || !self.allow_network
+    }
+
     /// 从配置文件 `[sandbox]` 节与当前 Agent 模式生成沙箱策略。
     ///
     /// - 未显式指定 `mode` 时：`Build` 默认 `WorkspaceWrite`，`Plan` 默认 `ReadOnly`
@@ -307,7 +312,7 @@ impl LinuxSandbox {
         executable: Option<PathBuf>,
         policy: &SandboxPolicy,
     ) -> Self {
-        Self::with_executable_and_net(executable, needs_unshare_net(policy))
+        Self::with_executable_and_net(executable, policy.needs_unshare_net())
     }
 
     fn with_executable_and_net(executable: Option<PathBuf>, unshare_net: bool) -> Self {
@@ -387,12 +392,6 @@ impl ProcessSandbox for LinuxSandbox {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn detect_landlock_backend() -> Option<&'static str> {
     None
-}
-
-/// 判断给定策略是否需要禁用网络（`ReadOnly` 或 `allow_network = false`）
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-fn needs_unshare_net(policy: &SandboxPolicy) -> bool {
-    policy.mode == SandboxMode::ReadOnly || !policy.allow_network
 }
 
 /// 公共的运行时沙箱探针：以独立进程组（匹配 `tools/bash.rs` 与 `tools/bg.rs`）启动沙箱执行无副作用命令
@@ -545,7 +544,7 @@ fn build_sbpl_profile_with_env(
         }
     }
 
-    if needs_unshare_net(policy) {
+    if policy.needs_unshare_net() {
         lines.push("(deny network*)".to_string());
     }
 
@@ -589,7 +588,7 @@ fn build_bwrap_args(
     home: Option<&Path>,
     tmpdir: Option<&Path>,
 ) -> Result<Vec<OsString>> {
-    let mut args = bwrap_base_args(needs_unshare_net(policy));
+    let mut args = bwrap_base_args(policy.needs_unshare_net());
     let resolved = resolve_policy_paths(policy);
 
     if policy.mode == SandboxMode::WorkspaceWrite {
@@ -1017,6 +1016,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn sh_quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\"'\"'"))
     }
