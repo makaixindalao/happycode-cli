@@ -2,12 +2,16 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::output::format_large_output;
+use super::output::{
+    format_archive_notice, format_large_output_with_meta, spill_archive, truncate_head_tail,
+};
 use super::{MAX_OUTPUT_BYTES, ToolBox};
 
 /// 命令执行超时与单流内存采集上限（2MB，同时保留头部与尾部滑动缓冲）
@@ -15,6 +19,7 @@ const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
 const MAX_BASH_TIMEOUT_SECS: u64 = 120;
 const MAX_STREAM_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const STREAM_HEAD_PERCENT: usize = 35;
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 struct BashArgs {
@@ -39,6 +44,26 @@ pub(super) fn preview_bash(arguments_json: &str) -> Option<String> {
 }
 
 impl ToolBox {
+    /// 构造受当前 `ProcessSandbox` 与 `SandboxPolicy` 约束的 Shell 命令（前台 `bash` 与后台 `bash_bg` 共用）。
+    pub(super) fn build_sandboxed_shell_command(&self, command: &str) -> Result<Command> {
+        let mut cmd = self
+            .sandbox
+            .wrap_shell_command(command, &self.sandbox_policy)?;
+        cmd.current_dir(&self.root)
+            // 子命令不接终端：否则交互式命令会抢走主程序的键盘输入，
+            // 或把终端属性改坏（表现为后续退格删字异常）
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        // Unix 下将子进程放进独立进程组，超时或中断时可一并清理整个进程树（防孤儿进程残留）
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        Ok(cmd)
+    }
+
     pub(super) async fn exec_bash(
         &self,
         arguments_json: &str,
@@ -60,21 +85,7 @@ impl ToolBox {
             .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
             .clamp(1, MAX_BASH_TIMEOUT_SECS);
 
-        let mut cmd = self
-            .sandbox
-            .wrap_shell_command(command, &self.sandbox_policy)?;
-        cmd.current_dir(&self.root)
-            // 子命令不接终端：否则交互式命令会抢走主程序的键盘输入，
-            // 或把终端属性改坏（表现为后续退格删字异常）
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        // Unix 下将子进程放进独立进程组，超时或中断时可一并清理整个进程树（防孤儿进程残留）
-        #[cfg(unix)]
-        cmd.process_group(0);
-
+        let mut cmd = self.build_sandboxed_shell_command(command)?;
         let mut child = cmd
             .spawn()
             .with_context(|| format!("启动 Shell 命令失败: {command}"))?;
@@ -83,92 +94,160 @@ impl ToolBox {
         let stdout_pipe = child.stdout.take().context("无法捕获 stdout")?;
         let stderr_pipe = child.stderr.take().context("无法捕获 stderr")?;
 
-        let stdout_task = tokio::spawn(read_stream_head_tail(stdout_pipe, MAX_STREAM_CAPTURE_BYTES));
-        let stderr_task = tokio::spawn(read_stream_head_tail(stderr_pipe, MAX_STREAM_CAPTURE_BYTES));
+        let stdout_buf = Arc::new(Mutex::new(StreamHeadTailBuffer::new(
+            MAX_STREAM_CAPTURE_BYTES,
+        )));
+        let stderr_buf = Arc::new(Mutex::new(StreamHeadTailBuffer::new(
+            MAX_STREAM_CAPTURE_BYTES,
+        )));
+
+        let mut stdout_task = tokio::spawn(pump_stream_head_tail(
+            stdout_pipe,
+            Arc::clone(&stdout_buf),
+        ));
+        let mut stderr_task = tokio::spawn(pump_stream_head_tail(
+            stderr_pipe,
+            Arc::clone(&stderr_buf),
+        ));
 
         let status = tokio::select! {
             wait_res = child.wait() => {
                 match wait_res {
                     Ok(status) => status,
                     Err(err) => {
-                        stdout_task.abort();
-                        stderr_task.abort();
+                        abort_and_join(&mut stdout_task).await;
+                        abort_and_join(&mut stderr_task).await;
                         return Err(err).context("等待命令结束失败");
                     }
                 }
             }
             _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
                 terminate_process_tree(pid, &mut child).await;
-                stdout_task.abort();
-                stderr_task.abort();
+                abort_and_join(&mut stdout_task).await;
+                abort_and_join(&mut stderr_task).await;
                 bail!("命令执行超过 {timeout_secs} 秒已强制终止：{command}");
             }
             _ = cancel.cancelled() => {
                 terminate_process_tree(pid, &mut child).await;
-                stdout_task.abort();
-                stderr_task.abort();
+                abort_and_join(&mut stdout_task).await;
+                abort_and_join(&mut stderr_task).await;
                 bail!("命令已被用户中断");
             }
         };
 
-        // 进程已退出，给管道读取任务短暂收尾时间（防止后台孤儿进程一直占着 fd）
-        let stdout_text = match tokio::time::timeout(Duration::from_secs(1), stdout_task).await {
-            Ok(Ok(captured)) => captured.into_string(MAX_STREAM_CAPTURE_BYTES),
-            _ => String::new(),
-        };
-        let stderr_text = match tokio::time::timeout(Duration::from_secs(1), stderr_task).await {
-            Ok(Ok(captured)) => captured.into_string(MAX_STREAM_CAPTURE_BYTES),
-            _ => String::new(),
-        };
+        // 进程已退出，给管道读取任务短暂收尾时间；超时则显式终止并回收任务，同时保留已有快照
+        let stdout_timed_out = drain_or_abort(&mut stdout_task, PIPE_DRAIN_TIMEOUT).await;
+        let stderr_timed_out = drain_or_abort(&mut stderr_task, PIPE_DRAIN_TIMEOUT).await;
+
+        let stdout = stdout_buf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_text(MAX_STREAM_CAPTURE_BYTES);
+        let stderr = stderr_buf
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_text(MAX_STREAM_CAPTURE_BYTES);
+
+        let mut capture_notes = Vec::new();
+        if stdout.dropped_bytes > 0 {
+            capture_notes.push(format!(
+                "stdout 超过单流 {MAX_STREAM_CAPTURE_BYTES} 字节上限，已丢弃中间约 {} 字节，仅保留头尾",
+                stdout.dropped_bytes
+            ));
+        }
+        if stderr.dropped_bytes > 0 {
+            capture_notes.push(format!(
+                "stderr 超过单流 {MAX_STREAM_CAPTURE_BYTES} 字节上限，已丢弃中间约 {} 字节，仅保留头尾",
+                stderr.dropped_bytes
+            ));
+        }
+        if stdout_timed_out {
+            capture_notes.push("stdout 管道收尾超时，已保留超时前采集内容".to_string());
+        }
+        if stderr_timed_out {
+            capture_notes.push("stderr 管道收尾超时，已保留超时前采集内容".to_string());
+        }
+        let capture_note = (!capture_notes.is_empty()).then(|| capture_notes.join("；"));
 
         let exit_desc = match status.code() {
             Some(code) => format!("exit_code: {code}"),
             None => "exit_code: (被信号终止)".to_string(),
         };
 
+        let stdout_nonempty = !stdout.text.trim().is_empty();
+        let stderr_nonempty = !stderr.text.trim().is_empty();
+
+        if !stdout_nonempty && !stderr_nonempty {
+            let empty_out = format!("{exit_desc}\n(无输出)");
+            return Ok(format_large_output_with_meta(
+                "bash",
+                &empty_out,
+                MAX_OUTPUT_BYTES,
+                self.outputs_dir.as_deref(),
+                capture_note.as_deref(),
+            ));
+        }
+
         let mut combined = String::new();
         combined.push_str(&exit_desc);
         combined.push('\n');
-
-        if stdout_text.trim().is_empty() && stderr_text.trim().is_empty() {
-            combined.push_str("(无输出)");
-        } else {
-            if !stdout_text.trim().is_empty() {
-                combined.push_str(&stdout_text);
-                if !stdout_text.ends_with('\n') {
-                    combined.push('\n');
-                }
+        if stdout_nonempty {
+            combined.push_str(&stdout.text);
+            if !stdout.text.ends_with('\n') {
+                combined.push('\n');
             }
-            if !stderr_text.trim().is_empty() {
-                combined.push_str("[stderr]\n");
-                combined.push_str(&stderr_text);
-                if !stderr_text.ends_with('\n') {
-                    combined.push('\n');
-                }
+        }
+        if stderr_nonempty {
+            combined.push_str("[stderr]\n");
+            combined.push_str(&stderr.text);
+            if !stderr.text.ends_with('\n') {
+                combined.push('\n');
             }
         }
 
-        Ok(format_large_output(
+        let combined_trimmed = combined.trim_end();
+
+        // 双流同时非空且合并后超出展示上限时，为两个流分别分配展示预算并各自保留头尾，
+        // 避免大 stderr 把 stdout 末尾的关键失败摘要挤出视野；合并文本仍统一落盘一份归档。
+        if stdout_nonempty && stderr_nonempty && combined_trimmed.len() > MAX_OUTPUT_BYTES {
+            let saved_path =
+                spill_archive("bash", combined_trimmed, self.outputs_dir.as_deref());
+            let stdout_body = stdout.text.trim_end();
+            let stderr_body = stderr.text.trim_end();
+            let content_budget = MAX_OUTPUT_BYTES.saturating_sub(exit_desc.len() + 32);
+            let half = content_budget / 2;
+            let (stdout_budget, stderr_budget) = if stdout_body.len() <= half {
+                (
+                    stdout_body.len(),
+                    content_budget.saturating_sub(stdout_body.len()),
+                )
+            } else if stderr_body.len() <= half {
+                (
+                    content_budget.saturating_sub(stderr_body.len()),
+                    stderr_body.len(),
+                )
+            } else {
+                (half, content_budget.saturating_sub(half))
+            };
+
+            let stdout_view = truncate_head_tail(stdout_body, stdout_budget);
+            let stderr_view = truncate_head_tail(stderr_body, stderr_budget);
+            let archive_notice =
+                format_archive_notice(saved_path.as_deref(), capture_note.as_deref());
+
+            return Ok(format!(
+                "{exit_desc}\n{stdout_view}\n[stderr]\n{stderr_view}\n... [{archive_notice}] ..."
+            ));
+        }
+
+        Ok(format_large_output_with_meta(
             "bash",
-            combined.trim_end(),
+            combined_trimmed,
             MAX_OUTPUT_BYTES,
             self.outputs_dir.as_deref(),
+            capture_note.as_deref(),
         ))
     }
-}
-
-#[cfg(unix)]
-pub(super) fn build_shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("/bin/bash");
-    cmd.arg("-c").arg(command);
-    cmd
-}
-
-#[cfg(windows)]
-pub(super) fn build_shell_command(command: &str) -> Command {
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", command]);
-    cmd
 }
 
 pub(super) async fn kill_process_tree_by_pid(pid: u32) {
@@ -200,99 +279,223 @@ pub(super) async fn terminate_process_tree(pid: Option<u32>, child: &mut tokio::
     let _ = child.wait().await;
 }
 
-/// 单流 Head + Tail 滑动/分段采集结果（避免海量输出 OOM 且不丢末尾报错）
-pub(super) struct CapturedStream {
+async fn abort_and_join(task: &mut JoinHandle<()>) {
+    task.abort();
+    let _ = task.await;
+}
+
+/// 等待管道任务收尾；若超时则显式终止并回收任务，返回是否超时。
+async fn drain_or_abort(task: &mut JoinHandle<()>, timeout: Duration) -> bool {
+    if tokio::time::timeout(timeout, &mut *task).await.is_err() {
+        abort_and_join(task).await;
+        true
+    } else {
+        false
+    }
+}
+
+/// 单流 Head + Tail 采集结果（编码后严格不超过单流字节上限）
+pub(super) struct CapturedText {
+    pub(super) text: String,
+    pub(super) dropped_bytes: u64,
+}
+
+/// 线程安全的单流 Head + Tail 缓冲区：边读边留头部 35% + 滚动尾部 65%，支持超时快照
+pub(super) struct StreamHeadTailBuffer {
+    head_limit: usize,
+    tail_limit: usize,
     head: Vec<u8>,
     tail: VecDeque<u8>,
     dropped_bytes: u64,
 }
 
-impl CapturedStream {
-    pub(super) fn into_string(self, limit: usize) -> String {
-        let (tail_a, tail_b) = self.tail.as_slices();
-        if self.dropped_bytes == 0 {
-            let mut bytes = Vec::with_capacity(self.head.len() + self.tail.len());
-            bytes.extend_from_slice(&self.head);
-            bytes.extend_from_slice(tail_a);
-            bytes.extend_from_slice(tail_b);
-            return String::from_utf8_lossy(&bytes).into_owned();
+impl StreamHeadTailBuffer {
+    pub(super) fn new(limit: usize) -> Self {
+        let head_limit = ((limit as u128) * (STREAM_HEAD_PERCENT as u128) / 100) as usize;
+        let tail_limit = limit.saturating_sub(head_limit);
+        Self {
+            head_limit,
+            tail_limit,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            dropped_bytes: 0,
         }
+    }
 
-        let mut tail_bytes = Vec::with_capacity(self.tail.len());
-        tail_bytes.extend_from_slice(tail_a);
-        tail_bytes.extend_from_slice(tail_b);
-        // 丢弃滑动窗口头部可能被截断的 UTF-8 续字节，避免产生乱码替换符
-        let tail_offset = tail_bytes
-            .iter()
-            .position(|&b| (b & 0b1100_0000) != 0b1000_0000)
-            .unwrap_or(tail_bytes.len());
-
-        let head_str = String::from_utf8_lossy(&self.head);
-        let tail_str = String::from_utf8_lossy(&tail_bytes[tail_offset..]);
-        let mut out = String::with_capacity(head_str.len() + tail_str.len() + 96);
-        out.push_str(&head_str);
-        if !head_str.is_empty() && !head_str.ends_with('\n') {
-            out.push('\n');
+    fn push(&mut self, mut slice: &[u8]) {
+        if self.head.len() < self.head_limit {
+            let take = slice.len().min(self.head_limit - self.head.len());
+            self.head.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
         }
-        out.push_str(&format!(
-            "... (流中间已丢弃约 {} 字节，单流内存采集上限 {limit} 字节) ...\n",
-            self.dropped_bytes
-        ));
-        out.push_str(&tail_str);
-        out
+        if slice.is_empty() {
+            return;
+        }
+        if self.tail_limit == 0 {
+            self.dropped_bytes = self.dropped_bytes.saturating_add(slice.len() as u64);
+            return;
+        }
+        if slice.len() >= self.tail_limit {
+            let drop_now = self.tail.len() + (slice.len() - self.tail_limit);
+            self.dropped_bytes = self.dropped_bytes.saturating_add(drop_now as u64);
+            self.tail.clear();
+            self.tail
+                .extend(slice[slice.len() - self.tail_limit..].iter().copied());
+        } else {
+            let overflow = (self.tail.len() + slice.len()).saturating_sub(self.tail_limit);
+            if overflow > 0 {
+                self.tail.drain(..overflow);
+                self.dropped_bytes = self.dropped_bytes.saturating_add(overflow as u64);
+            }
+            self.tail.extend(slice.iter().copied());
+        }
+    }
+
+    pub(super) fn take_text(&mut self, limit: usize) -> CapturedText {
+        let head = std::mem::take(&mut self.head);
+        let tail = std::mem::take(&mut self.tail);
+        let dropped = std::mem::take(&mut self.dropped_bytes);
+        encode_head_tail_capped(&head, &tail, dropped, limit)
     }
 }
 
-/// 边读边保留头部 35% 与滚动尾部 65%，总内存严格不超过 `limit`
-pub(super) async fn read_stream_head_tail<R: AsyncRead + Unpin>(
+async fn pump_stream_head_tail<R: AsyncRead + Unpin>(
     mut reader: R,
-    limit: usize,
-) -> CapturedStream {
-    let head_limit = ((limit as u128) * (STREAM_HEAD_PERCENT as u128) / 100) as usize;
-    let tail_limit = limit.saturating_sub(head_limit);
-
-    let mut head = Vec::new();
-    let mut tail = VecDeque::new();
-    let mut dropped_bytes = 0u64;
+    target: Arc<Mutex<StreamHeadTailBuffer>>,
+) {
     let mut buf = [0u8; 8192];
-
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let mut slice = &buf[..n];
-                if head.len() < head_limit {
-                    let take = slice.len().min(head_limit - head.len());
-                    head.extend_from_slice(&slice[..take]);
-                    slice = &slice[take..];
-                }
-                if slice.is_empty() {
-                    continue;
-                }
-                if tail_limit == 0 {
-                    dropped_bytes = dropped_bytes.saturating_add(slice.len() as u64);
-                    continue;
-                }
-                if slice.len() >= tail_limit {
-                    let drop_now = tail.len() + (slice.len() - tail_limit);
-                    dropped_bytes = dropped_bytes.saturating_add(drop_now as u64);
-                    tail.clear();
-                    tail.extend(slice[slice.len() - tail_limit..].iter().copied());
-                } else {
-                    let overflow = (tail.len() + slice.len()).saturating_sub(tail_limit);
-                    if overflow > 0 {
-                        tail.drain(..overflow);
-                        dropped_bytes = dropped_bytes.saturating_add(overflow as u64);
-                    }
-                    tail.extend(slice.iter().copied());
-                }
+                target
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(&buf[..n]);
             }
         }
     }
+}
 
-    CapturedStream {
-        head,
-        tail,
+/// 将原始 head/tail 字节安全解码为 UTF-8，确保最终编码字节数严格不超过 `limit`。
+fn encode_head_tail_capped(
+    head: &[u8],
+    tail: &VecDeque<u8>,
+    mut dropped_bytes: u64,
+    limit: usize,
+) -> CapturedText {
+    let (tail_a, tail_b) = tail.as_slices();
+    if dropped_bytes == 0 {
+        let mut bytes = Vec::with_capacity(head.len() + tail.len());
+        bytes.extend_from_slice(head);
+        bytes.extend_from_slice(tail_a);
+        bytes.extend_from_slice(tail_b);
+        let decoded = String::from_utf8_lossy(&bytes).into_owned();
+        if decoded.len() <= limit {
+            return CapturedText {
+                text: decoded,
+                dropped_bytes: 0,
+            };
+        }
+        // 含非法 UTF-8 字节经替换膨胀后超过 `limit`，继续按头尾收紧并记录丢弃字节
+        let head_budget = ((limit as u128) * (STREAM_HEAD_PERCENT as u128) / 100) as usize;
+        let tail_budget = limit.saturating_sub(head_budget);
+        let split_at = decoded.floor_char_boundary(head_budget.min(decoded.len()));
+        let tail_start = decoded
+            .ceil_char_boundary(decoded.len().saturating_sub(tail_budget).max(split_at));
+        let mut fallback_tail = VecDeque::new();
+        fallback_tail.extend(decoded.as_bytes()[tail_start..].iter().copied());
+        dropped_bytes = (tail_start.saturating_sub(split_at)) as u64;
+        return encode_head_tail_capped(
+            &decoded.as_bytes()[..split_at],
+            &fallback_tail,
+            dropped_bytes,
+            limit,
+        );
+    }
+
+    let mut tail_bytes = Vec::with_capacity(tail.len());
+    tail_bytes.extend_from_slice(tail_a);
+    tail_bytes.extend_from_slice(tail_b);
+    // 丢弃滑动窗口头部可能被截断的 UTF-8 续字节，避免产生乱码替换符
+    let tail_offset = tail_bytes
+        .iter()
+        .position(|&b| (b & 0b1100_0000) != 0b1000_0000)
+        .unwrap_or(tail_bytes.len());
+    dropped_bytes = dropped_bytes.saturating_add(tail_offset as u64);
+
+    let head_owned = String::from_utf8_lossy(head).into_owned();
+    let tail_owned = String::from_utf8_lossy(&tail_bytes[tail_offset..]).into_owned();
+    let mut head_str = head_owned.as_str();
+    let mut tail_str = tail_owned.as_str();
+
+    let build_marker = |dropped: u64, head_s: &str| -> String {
+        let prefix = if !head_s.is_empty() && !head_s.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        format!("{prefix}... (流中间已丢弃约 {dropped} 字节，单流上限 {limit} 字节) ...\n")
+    };
+
+    // 最多迭代三次以吸收 marker 数字位数变化带来的字节差
+    for _ in 0..3 {
+        let marker = build_marker(dropped_bytes, head_str);
+        if marker.len() >= limit {
+            let cut = marker.floor_char_boundary(limit);
+            return CapturedText {
+                text: marker[..cut].to_string(),
+                dropped_bytes,
+            };
+        }
+        let body_budget = limit - marker.len();
+        if head_str.len() + tail_str.len() <= body_budget {
+            let mut out = String::with_capacity(head_str.len() + marker.len() + tail_str.len());
+            out.push_str(head_str);
+            out.push_str(&marker);
+            out.push_str(tail_str);
+            return CapturedText {
+                text: out,
+                dropped_bytes,
+            };
+        }
+
+        let head_budget = ((body_budget as u128) * (STREAM_HEAD_PERCENT as u128) / 100) as usize;
+        let tail_budget = body_budget.saturating_sub(head_budget);
+        let new_head_end = head_str.floor_char_boundary(head_budget.min(head_str.len()));
+        let new_tail_start = tail_str.ceil_char_boundary(tail_str.len().saturating_sub(tail_budget));
+        let extra_drop = (head_str.len() - new_head_end) + new_tail_start;
+        head_str = &head_str[..new_head_end];
+        tail_str = &tail_str[new_tail_start..];
+        dropped_bytes = dropped_bytes.saturating_add(extra_drop as u64);
+    }
+
+    let marker = build_marker(dropped_bytes, head_str);
+    let body_budget = limit.saturating_sub(marker.len());
+    let head_end = head_str.floor_char_boundary((body_budget / 2).min(head_str.len()));
+    let tail_keep = body_budget.saturating_sub(head_end);
+    let tail_start = tail_str.ceil_char_boundary(tail_str.len().saturating_sub(tail_keep));
+    let mut out = String::with_capacity(limit);
+    out.push_str(&head_str[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&tail_str[tail_start..]);
+    if out.len() > limit {
+        out.truncate(out.floor_char_boundary(limit));
+    }
+    CapturedText {
+        text: out,
         dropped_bytes,
     }
+}
+
+#[cfg(test)]
+pub(super) async fn read_stream_head_tail<R: AsyncRead + Unpin>(
+    reader: R,
+    limit: usize,
+) -> CapturedText {
+    let buf = Arc::new(Mutex::new(StreamHeadTailBuffer::new(limit)));
+    pump_stream_head_tail(reader, Arc::clone(&buf)).await;
+    buf.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_text(limit)
 }

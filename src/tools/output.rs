@@ -14,50 +14,38 @@ const HEAD_PERCENT: usize = 35;
 /// - 当超出 `max_bytes` 且提供了 `outputs_dir` 时，原子落盘全文至
 ///   `<outputs_dir>/<tool_name>_<seq>.log`，并在省略提示中返回归档绝对路径，
 ///   引导模型按需使用 `read_file` 分段查阅。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_large_output(
     tool_name: &str,
     content: &str,
     max_bytes: usize,
     outputs_dir: Option<&Path>,
 ) -> String {
+    format_large_output_with_meta(tool_name, content, max_bytes, outputs_dir, None)
+}
+
+/// 同 [`format_large_output`]，并允许携带采集不完整说明（如单流超出 2 MiB 上限或管道收尾超时）。
+/// 当存在 `capture_note` 时，归档提示会明确标注仅保存部分采集输出，避免误导为“完整输出”。
+pub fn format_large_output_with_meta(
+    tool_name: &str,
+    content: &str,
+    max_bytes: usize,
+    outputs_dir: Option<&Path>,
+    capture_note: Option<&str>,
+) -> String {
     if content.len() <= max_bytes {
-        return content.to_string();
+        return match capture_note {
+            Some(note) => format!("{content}\n... [{note}] ..."),
+            None => content.to_string(),
+        };
     }
 
-    let head_budget = ((max_bytes as u128) * (HEAD_PERCENT as u128) / 100) as usize;
-    let tail_budget = max_bytes.saturating_sub(head_budget);
-
-    let head_end = choose_head_end(content, head_budget);
-    let tail_start = choose_tail_start(content, head_end, tail_budget);
-
-    let head = &content[..head_end];
-    let tail = &content[tail_start..];
-    let omitted = &content[head_end..tail_start];
-    let omitted_bytes = omitted.len();
-    let omitted_lines = count_omitted_lines(omitted);
-
-    let saved_path = outputs_dir.and_then(|dir| match spill_output_atomic(dir, tool_name, content) {
-        Ok(path) => Some(path),
-        Err(err) => {
-            tracing::warn!(
-                tool = %tool_name,
-                dir = %dir.display(),
-                error = %err,
-                "超大工具输出落盘失败，仅返回 Head+Tail 截断结果"
-            );
-            None
-        }
-    });
-
-    let notice = match saved_path {
-        Some(path) => format!(
-            "... [已省略中间 {omitted_bytes} 字节（约 {omitted_lines} 行）；完整输出已保存至 {}，如需查阅请调用 read_file 分段读取该路径] ...",
-            path.display()
-        ),
-        None => format!(
-            "... [已省略中间 {omitted_bytes} 字节（约 {omitted_lines} 行）；未落盘完整输出，请缩小命令或搜索范围] ..."
-        ),
-    };
+    let (head, tail, omitted_bytes, omitted_lines) = split_head_tail(content, max_bytes);
+    let saved_path = spill_archive(tool_name, content, outputs_dir);
+    let archive_notice = format_archive_notice(saved_path.as_deref(), capture_note);
+    let notice = format!(
+        "... [已省略中间 {omitted_bytes} 字节（约 {omitted_lines} 行）；{archive_notice}] ..."
+    );
 
     let mut out = String::with_capacity(head.len() + notice.len() + tail.len() + 2);
     out.push_str(head);
@@ -70,6 +58,75 @@ pub fn format_large_output(
         out.push_str(tail);
     }
     out
+}
+
+/// 仅对单个文本段执行 Head 35% + Tail 65% 截断（用于双流各自保留尾部的场景）。
+pub fn truncate_head_tail(content: &str, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
+        return content.to_string();
+    }
+    let (head, tail, omitted_bytes, omitted_lines) = split_head_tail(content, max_bytes);
+    let notice = format!("... [已省略该流中间 {omitted_bytes} 字节（约 {omitted_lines} 行）] ...");
+    let mut out = String::with_capacity(head.len() + notice.len() + tail.len() + 2);
+    out.push_str(head);
+    if !head.is_empty() && !head.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&notice);
+    if !tail.is_empty() {
+        out.push('\n');
+        out.push_str(tail);
+    }
+    out
+}
+
+/// 将采集结果原子落盘至 `outputs_dir`（若提供）；失败时记录告警并返回 `None`。
+pub fn spill_archive(
+    tool_name: &str,
+    content: &str,
+    outputs_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    outputs_dir.and_then(|dir| match spill_output_atomic(dir, tool_name, content) {
+        Ok(path) => Some(path),
+        Err(err) => {
+            tracing::warn!(
+                tool = %tool_name,
+                dir = %dir.display(),
+                error = %err,
+                "超大工具输出落盘失败，仅返回 Head+Tail 截断结果"
+            );
+            None
+        }
+    })
+}
+
+/// 构造统一的归档完整性提示文案（供单流与双流输出共用单一真值源）。
+pub fn format_archive_notice(saved_path: Option<&Path>, capture_note: Option<&str>) -> String {
+    match (saved_path, capture_note) {
+        (Some(path), None) => format!(
+            "完整输出已保存至 {}，如需查阅请调用 read_file 分段读取该路径",
+            path.display()
+        ),
+        (Some(path), Some(note)) => format!(
+            "部分采集输出（{note}）已保存至 {}，如需查阅请调用 read_file 分段读取该路径",
+            path.display()
+        ),
+        (None, None) => "未落盘完整输出，请缩小命令或搜索范围".to_string(),
+        (None, Some(note)) => format!("未落盘采集输出（{note}），请缩小命令或搜索范围"),
+    }
+}
+
+fn split_head_tail(content: &str, max_bytes: usize) -> (&str, &str, usize, usize) {
+    let head_budget = ((max_bytes as u128) * (HEAD_PERCENT as u128) / 100) as usize;
+    let tail_budget = max_bytes.saturating_sub(head_budget);
+
+    let head_end = choose_head_end(content, head_budget);
+    let tail_start = choose_tail_start(content, head_end, tail_budget);
+
+    let head = &content[..head_end];
+    let tail = &content[tail_start..];
+    let omitted = &content[head_end..tail_start];
+    (head, tail, omitted.len(), count_omitted_lines(omitted))
 }
 
 /// 在头部预算内优先对齐到换行符之后（若单行过长则退回到 UTF-8 字符边界）
@@ -119,7 +176,11 @@ fn sanitize_tool_name(tool_name: &str) -> String {
 }
 
 /// 原子落盘完整输出至 `<outputs_dir>/<tool_name>_<seq>.log`（避免覆写已有日志与半写脏文件）
-fn spill_output_atomic(outputs_dir: &Path, tool_name: &str, content: &str) -> std::io::Result<PathBuf> {
+fn spill_output_atomic(
+    outputs_dir: &Path,
+    tool_name: &str,
+    content: &str,
+) -> std::io::Result<PathBuf> {
     fs::create_dir_all(outputs_dir)?;
     let abs_dir = outputs_dir.canonicalize().unwrap_or_else(|_| {
         if outputs_dir.is_absolute() {
@@ -263,9 +324,37 @@ mod tests {
     }
 
     #[test]
+    fn large_output_with_capture_note_marks_archive_partial() {
+        let dir = make_temp_dir("partial");
+        let full = "HEAD\n".to_string() + &"filler line 1234567890\n".repeat(40) + "TAIL\n";
+        let out = format_large_output_with_meta(
+            "bash",
+            &full,
+            200,
+            Some(&dir),
+            Some("stdout 超过单流上限，仅保留头尾"),
+        );
+        assert!(out.contains("部分采集输出（stdout 超过单流上限，仅保留头尾）已保存至"));
+        assert!(!out.contains("完整输出已保存至"));
+
+        let small = format_large_output_with_meta(
+            "bash",
+            "short",
+            200,
+            Some(&dir),
+            Some("stdout 管道收尾超时"),
+        );
+        assert!(small.contains("stdout 管道收尾超时"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn large_output_respects_utf8_boundaries_and_sanitizes_tool_name() {
         let dir = make_temp_dir("utf8");
-        let full = format!("开头中文日志\n{}\n末尾报错信息：类型不匹配", "测试行内容🚀".repeat(80));
+        let full = format!(
+            "开头中文日志\n{}\n末尾报错信息：类型不匹配",
+            "测试行内容🚀".repeat(80)
+        );
         let out = format_large_output("../evil/tool", &full, 300, Some(&dir));
         assert!(out.contains("开头中文日志"), "{out}");
         assert!(out.contains("末尾报错信息：类型不匹配"), "{out}");

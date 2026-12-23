@@ -33,6 +33,8 @@ struct ReadFileArgs {
     start_line: Option<usize>,
     #[serde(default)]
     end_line: Option<usize>,
+    #[serde(default)]
+    byte_offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -229,6 +231,16 @@ impl ToolBox {
             bail!("end_line ({requested_end}) 不能小于 start_line ({start})");
         }
 
+        let requested_offset = args.byte_offset.unwrap_or(0);
+        let first_line = all_lines[start - 1];
+        if requested_offset > 0 && requested_offset >= first_line.len() {
+            bail!(
+                "第 {start} 行共 {} 字节，请求的 byte_offset={requested_offset} 超出范围",
+                first_line.len()
+            );
+        }
+        let effective_offset = first_line.floor_char_boundary(requested_offset);
+
         self.read_tracker.record(file_path, digest);
 
         let max_end = (start + MAX_READ_LINES - 1).min(requested_end);
@@ -237,12 +249,46 @@ impl ToolBox {
         let mut truncated_by_bytes = false;
 
         for line_no in start..=max_end {
-            let formatted = format!("{line_no:>4} | {}\n", all_lines[line_no - 1]);
+            let full_line = all_lines[line_no - 1];
+            let (body, line_start_offset, prefix) = if line_no == start && effective_offset > 0 {
+                (
+                    &full_line[effective_offset..],
+                    effective_offset,
+                    format!("{line_no:>4} | [offset={effective_offset}] "),
+                )
+            } else {
+                (full_line, 0usize, format!("{line_no:>4} | "))
+            };
+            let formatted = format!("{prefix}{body}\n");
             if out.len() + formatted.len() > MAX_OUTPUT_BYTES {
                 if out.is_empty() {
-                    let cut = formatted.floor_char_boundary(MAX_OUTPUT_BYTES);
-                    out.push_str(&formatted[..cut]);
+                    let body_budget = MAX_OUTPUT_BYTES.saturating_sub(prefix.len() + 1).max(1);
+                    let mut cut = body.floor_char_boundary(body_budget.min(body.len()));
+                    if cut == 0
+                        && let Some(ch) = body.chars().next()
+                    {
+                        cut = ch.len_utf8();
+                    }
+                    out.push_str(&prefix);
+                    out.push_str(&body[..cut]);
                     out.push('\n');
+
+                    let next_offset = line_start_offset + cut;
+                    if next_offset < full_line.len() {
+                        if line_no < total_lines {
+                            out.push_str(&format!(
+                                "... (第 {line_no} 行共 {} 字节，已显示字节 {line_start_offset}..{next_offset}；如需继续读取该行请调用 read_file 并设置 start_line={line_no}, byte_offset={next_offset}；如需跳至下一行请设置 start_line={})",
+                                full_line.len(),
+                                line_no + 1
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "... (第 {line_no} 行共 {} 字节，已显示字节 {line_start_offset}..{next_offset}；如需继续读取该行请调用 read_file 并设置 start_line={line_no}, byte_offset={next_offset})",
+                                full_line.len()
+                            ));
+                        }
+                        return Ok(out);
+                    }
                     last_rendered_line = line_no;
                 }
                 truncated_by_bytes = true;
@@ -353,11 +399,14 @@ impl ToolBox {
         if path.is_empty() {
             return None;
         }
-        let range = match (args.start_line, args.end_line) {
-            (Some(s), Some(e)) => format!("（L{s}-L{e}）"),
-            (Some(s), None) => format!("（从 L{s} 起）"),
-            (None, Some(e)) => format!("（至 L{e}）"),
-            (None, None) => String::new(),
+        let range = match (args.start_line, args.end_line, args.byte_offset) {
+            (Some(s), Some(e), Some(o)) if o > 0 => format!("（L{s}-L{e}，offset={o}）"),
+            (Some(s), None, Some(o)) if o > 0 => format!("（从 L{s} offset={o} 起）"),
+            (None, None, Some(o)) if o > 0 => format!("（L1 offset={o} 起）"),
+            (Some(s), Some(e), _) => format!("（L{s}-L{e}）"),
+            (Some(s), None, _) => format!("（从 L{s} 起）"),
+            (None, Some(e), _) => format!("（至 L{e}）"),
+            (None, None, _) => String::new(),
         };
         Some(format!("读取文件：{path}{range}"))
     }
