@@ -267,6 +267,26 @@ impl IgnoreRules {
         Ok(())
     }
 
+    /// 为被保护目录剪枝跳过的精确路径补加载祖先目录中的 `.gitignore`（遇到已被忽略的祖先即停止）
+    fn record_ancestors_within(&mut self, work_dir: &Path, abs_path: &Path) -> Result<()> {
+        let Ok(rel) = abs_path.strip_prefix(work_dir) else {
+            return Ok(());
+        };
+        let mut cur = work_dir.to_path_buf();
+        let mut comps = rel.components().peekable();
+        while let Some(comp) = comps.next() {
+            if comps.peek().is_none() {
+                break;
+            }
+            cur.push(comp.as_os_str());
+            if self.is_ignored(&cur, true) {
+                break;
+            }
+            self.record_dir(&cur)?;
+        }
+        Ok(())
+    }
+
     fn insert_matcher(&mut self, dir: PathBuf, gi: Gitignore) {
         self.matchers.insert(dir, gi);
     }
@@ -929,12 +949,13 @@ fn scan_workspace(
         }
     }
 
-    // 针对 PreRewind：先判定条目真实类型与忽略状态，仅记录受保护路径/目录子树元数据，绝不读取内容写入 Blob
+    // 针对 PreRewind：先判定条目真实类型与当前生效忽略规则（含剪枝目录内规则），
+    // 被忽略项仅记录元数据绝不读取内容；因 protected_paths.dirs 被剪枝但当前未被忽略的目标受管文件则精确补扫
     if let Some(ctx) = rewind_ctx
         && !protected_paths.work_dir_excluded
     {
         for (rel_key, target_state) in &ctx.target.files {
-            if files.contains_key(rel_key) || protected_paths.contains_rel(rel_key) {
+            if files.contains_key(rel_key) || protected_paths.files.contains(rel_key) {
                 continue;
             }
             if !matches!(target_state, FileEntryState::Present { .. }) {
@@ -955,15 +976,30 @@ fn scan_workspace(
             ) {
                 continue;
             }
+            ignore_rules.record_ancestors_within(work_dir, &abs_path)?;
             match fs::symlink_metadata(&abs_path) {
                 Ok(meta) => {
                     let is_dir = meta.file_type().is_dir();
                     if ignore_rules.is_ignored(&abs_path, is_dir) {
-                        if is_dir {
-                            protected_paths.dirs.insert(rel_key.clone());
-                        } else {
-                            protected_paths.files.insert(rel_key.clone());
+                        if !protected_paths.contains_rel(rel_key) {
+                            if is_dir {
+                                protected_paths.dirs.insert(rel_key.clone());
+                            } else {
+                                protected_paths.files.insert(rel_key.clone());
+                            }
                         }
+                    } else if meta.file_type().is_file() && protected_paths.contains_rel(rel_key) {
+                        let (state, version, hit) =
+                            snapshot_exact_managed_file(&abs_path, &meta, blobs_dir, stat_cache)?;
+                        if hit {
+                            cache_hits += 1;
+                        } else if version.is_some() {
+                            hashed_files += 1;
+                        }
+                        if let Some(ver) = version {
+                            versions.insert(rel_key.clone(), ver);
+                        }
+                        files.insert(rel_key.clone(), state);
                     }
                 }
                 Err(err)
@@ -979,9 +1015,9 @@ fn scan_workspace(
             }
         }
 
-        // 针对上次回滚在受保护忽略目录内恢复的缺失文件，仅精确纳管这些路径以便撤销时校验删除，绝不扫描目录内其他忽略文件
+        // 针对上次回滚在受保护忽略目录内恢复的缺失文件，仅精确纳管当前未被忽略的路径以便撤销时校验删除
         for rel_key in &ctx.target_protected.recreated_files {
-            if files.contains_key(rel_key) {
+            if files.contains_key(rel_key) || protected_paths.files.contains(rel_key) {
                 continue;
             }
             let Ok(abs_path) = join_safe_rel_path(work_dir, rel_key) else {
@@ -996,6 +1032,10 @@ fn scan_workspace(
                 inspect_target_parent_state(work_dir, rel_key, None),
                 Ok(ParentState::Ready)
             ) {
+                continue;
+            }
+            ignore_rules.record_ancestors_within(work_dir, &abs_path)?;
+            if ignore_rules.is_ignored(&abs_path, false) {
                 continue;
             }
             let metadata = match fs::symlink_metadata(&abs_path) {
@@ -1017,16 +1057,11 @@ fn scan_workspace(
             if !metadata.file_type().is_file() {
                 continue;
             }
-            let len = metadata.len();
-            if len > MAX_SNAPSHOT_FILE_BYTES {
-                files.insert(rel_key.clone(), FileEntryState::SkippedLarge { len });
-                continue;
-            }
             let (state, version, hit) =
-                snapshot_single_file(&abs_path, &metadata, blobs_dir, stat_cache)?;
+                snapshot_exact_managed_file(&abs_path, &metadata, blobs_dir, stat_cache)?;
             if hit {
                 cache_hits += 1;
-            } else {
+            } else if version.is_some() {
                 hashed_files += 1;
             }
             if let Some(ver) = version {
@@ -1126,6 +1161,19 @@ fn collect_newly_unignored_protected_paths(
         }
     }
     Ok(())
+}
+
+fn snapshot_exact_managed_file(
+    abs_path: &Path,
+    metadata: &fs::Metadata,
+    blobs_dir: &Path,
+    stat_cache: &HashMap<PathBuf, StatCacheEntry>,
+) -> Result<(FileEntryState, Option<FileVersion>, bool)> {
+    let len = metadata.len();
+    if len > MAX_SNAPSHOT_FILE_BYTES {
+        return Ok((FileEntryState::SkippedLarge { len }, None, false));
+    }
+    snapshot_single_file(abs_path, metadata, blobs_dir, stat_cache)
 }
 
 fn snapshot_single_file(
@@ -2941,6 +2989,7 @@ mod tests {
 
         // 撤销回滚：必须删除首次回滚创建的 dist/a.js，并保留且不读取 dist/local.js
         let undo_report = store.rewind_files(&safety_id).unwrap();
+        let safety_2_id = undo_report.safety_checkpoint_id.unwrap();
         assert!(undo_report.deleted_files.contains(&"dist/a.js".to_string()));
         assert!(!work.join("dist/a.js").exists(), "回滚前不存在的 dist/a.js 应在撤销后删除");
         assert_eq!(fs::read_to_string(work.join(".gitignore")).unwrap(), "dist/\n");
@@ -2955,6 +3004,40 @@ mod tests {
                 .any(|w| w == b"DIST_LOCAL_ONLY_SECRET_7788")
         );
 
+        // ISS-027：在 dist/ 已被重新忽略时生成同名 dist/a.js 并复用原 safety_id，不得读取入库或删除
+        fs::write(work.join("dist/a.js"), "REBUILT_IGNORED_SECRET_9900").unwrap();
+        let reuse_report = store.rewind_files(&safety_id).unwrap();
+        assert!(!reuse_report.deleted_files.contains(&"dist/a.js".to_string()));
+        assert_eq!(
+            fs::read_to_string(work.join("dist/a.js")).unwrap(),
+            "REBUILT_IGNORED_SECRET_9900"
+        );
+        let dumped_after_reuse = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_reuse
+                .windows(b"REBUILT_IGNORED_SECRET_9900".len())
+                .any(|w| w == b"REBUILT_IGNORED_SECRET_9900")
+        );
+
+        // 若根 .gitignore 未忽略 dist/，但被剪枝目录内 dist/.gitignore 忽略 a.js，复用 safety_id 同样不得读取或删除
+        fs::write(work.join(".gitignore"), "").unwrap();
+        fs::write(work.join("dist/.gitignore"), "a.js\n").unwrap();
+        let nested_gi_report = store.rewind_files(&safety_id).unwrap();
+        assert!(!nested_gi_report.deleted_files.contains(&"dist/a.js".to_string()));
+        assert_eq!(
+            fs::read_to_string(work.join("dist/a.js")).unwrap(),
+            "REBUILT_IGNORED_SECRET_9900"
+        );
+        let dumped_after_nested_gi = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_nested_gi
+                .windows(b"REBUILT_IGNORED_SECRET_9900".len())
+                .any(|w| w == b"REBUILT_IGNORED_SECRET_9900")
+        );
+        fs::remove_file(work.join("dist/.gitignore")).unwrap();
+        fs::remove_file(work.join("dist/a.js")).unwrap();
+        fs::write(work.join(".gitignore"), "dist/\n").unwrap();
+
         // 若再次重做回滚到 cp1，应重新恢复 dist/a.js 且依然不读取 dist/local.js
         store.rewind_files(&cp1.id).unwrap();
         assert_eq!(fs::read_to_string(work.join("dist/a.js")).unwrap(), "tracked-a\n");
@@ -2965,6 +3048,22 @@ mod tests {
         let dumped_after_redo = collect_store_contents(&store_dir);
         assert!(
             !dumped_after_redo
+                .windows(b"DIST_LOCAL_ONLY_SECRET_7788".len())
+                .any(|w| w == b"DIST_LOCAL_ONLY_SECRET_7788")
+        );
+
+        // ISS-028/029：编辑 dist/a.js 后回滚到 undo 生成的 safety_2_id（其 files 与 protected.dirs 重叠），应精确还原且不泄露 dist/local.js
+        fs::write(work.join("dist/a.js"), "EDITED_AFTER_REDO\n").unwrap();
+        let to_s2_report = store.rewind_files(&safety_2_id).unwrap();
+        assert!(to_s2_report.restored_files.contains(&"dist/a.js".to_string()));
+        assert_eq!(fs::read_to_string(work.join("dist/a.js")).unwrap(), "tracked-a\n");
+        assert_eq!(
+            fs::read_to_string(work.join("dist/local.js")).unwrap(),
+            "DIST_LOCAL_ONLY_SECRET_7788"
+        );
+        let dumped_after_s2 = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_s2
                 .windows(b"DIST_LOCAL_ONLY_SECRET_7788".len())
                 .any(|w| w == b"DIST_LOCAL_ONLY_SECRET_7788")
         );
