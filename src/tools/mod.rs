@@ -11,42 +11,20 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::llm::ToolDefinition;
+use crate::permission::{
+    AgentMode, PLAN_GLOB_PATTERN, PermissionAction, PermissionEngine, normalize_rel_path,
+};
 
 /// 防止大文件或海量命令输出直接撑爆模型上下文
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 
-/// Agent 运行模式：控制工具暴露范围与变更前确认策略
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentMode {
-    Auto,
-    Plan,
-    Ask,
-}
-
-impl AgentMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Plan => "plan",
-            Self::Ask => "ask",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "plan" => Some(Self::Plan),
-            "ask" => Some(Self::Ask),
-            _ => None,
-        }
-    }
-}
-
-/// 工具读写分类：区分只读查询与可能改变磁盘/执行命令的工具
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolKind {
-    ReadOnly,
-    Mutating,
+/// 权限预检前的目标提取结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetResolution {
+    /// 成功提取用于权限匹配的目标（规整相对路径 / 命令文本 / 任务 ID）
+    Target(String),
+    /// 工具未知或参数/安全沙箱校验已直接失败（无需进入审批，直接返回错误给模型）
+    ImmediateError(String),
 }
 
 /// 【能力层】本地工具箱（10 工具：list_dir / read_file / find_files / grep / bg_status / write_file / edit_file / bash / bash_bg / bg_kill）
@@ -78,17 +56,36 @@ impl ToolBox {
         &self.root
     }
 
-    /// 按工具名返回只读 / 变更分类
-    pub fn tool_kind(name: &str) -> ToolKind {
-        match name {
-            "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" => ToolKind::ReadOnly,
-            _ => ToolKind::Mutating,
-        }
+    /// 判断工具是否属于纯只读工具（用于 research 子代理硬护栏）
+    pub fn is_read_only_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "list_dir" | "read_file" | "find_files" | "grep" | "bg_status"
+        )
     }
 
-    /// 按运行模式返回暴露给模型的工具清单：Plan 模式仅暴露 5 个只读工具，Auto/Ask 暴露全部 10 个工具
-    pub fn definitions_for_mode(&self, mode: AgentMode) -> Vec<ToolDefinition> {
-        let mut defs = vec![
+    /// 按权限模式与规则引擎返回暴露给模型的工具清单（自动过滤掉被彻底禁用的工具）
+    pub fn definitions_for_policy(
+        &self,
+        mode: AgentMode,
+        permissions: &PermissionEngine,
+    ) -> Vec<ToolDefinition> {
+        self.all_definitions(mode)
+            .into_iter()
+            .filter(|def| !permissions.is_tool_totally_denied(mode, &def.function.name))
+            .collect()
+    }
+
+    /// 返回严格只读的工具清单（供 `research` 子代理使用，绝不暴露写入或命令工具）
+    pub fn read_only_definitions(&self, permissions: &PermissionEngine) -> Vec<ToolDefinition> {
+        self.read_only_tool_defs()
+            .into_iter()
+            .filter(|def| !permissions.is_tool_totally_denied(AgentMode::Plan, &def.function.name))
+            .collect()
+    }
+
+    fn read_only_tool_defs(&self) -> Vec<ToolDefinition> {
+        vec![
             ToolDefinition::function(
                 "list_dir",
                 "列出指定目录下的文件和子目录（仅列出一层，默认列出当前工作目录）。",
@@ -189,22 +186,39 @@ impl ToolBox {
                     }
                 }),
             ),
-        ];
+        ]
+    }
 
-        if mode == AgentMode::Plan {
-            return defs;
-        }
+    fn all_definitions(&self, mode: AgentMode) -> Vec<ToolDefinition> {
+        let mut defs = self.read_only_tool_defs();
+
+        let (write_desc, edit_desc, bash_desc) = match mode {
+            AgentMode::Build => (
+                "在工作目录内新建文件或覆盖写入整个文件内容（若父目录不存在会自动创建）。修改已有文件局部代码时请优先用 edit_file。",
+                "精准修改已有文件的局部内容：要求 old_string 在文件中唯一匹配，然后替换为 new_string。使用前请先用 read_file 核对准确代码和缩进。",
+                "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。自带超时控制和输出截断。",
+            ),
+            AgentMode::Plan => (
+                "创建或更新规划文档（当前处于 Plan 规划模式，仅允许写入 .happycode/plans/*.md 计划文件，严禁修改任何项目源码或配置文件）。",
+                "局部编辑已有规划文档（当前处于 Plan 规划模式，仅允许编辑 .happycode/plans/*.md 计划文件，严禁修改任何项目源码或配置文件）。",
+                "在当前工作目录执行 Shell 命令（当前处于 Plan 规划模式，仅建议执行只读查询或诊断命令，执行前将触发用户审批，除非规则已显式放行）。",
+            ),
+        };
 
         defs.extend([
             ToolDefinition::function(
                 "write_file",
-                "在工作目录内新建文件或覆盖写入整个文件内容（若父目录不存在会自动创建）。修改已有文件局部代码时请优先用 edit_file。",
+                write_desc,
                 json!({
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作目录的目标文件路径，例如 \"src/utils.rs\""
+                            "description": if mode == AgentMode::Plan {
+                                "计划文档相对路径，必须匹配 \".happycode/plans/*.md\""
+                            } else {
+                                "相对工作目录的目标文件路径，例如 \"src/utils.rs\""
+                            }
                         },
                         "content": {
                             "type": "string",
@@ -216,13 +230,17 @@ impl ToolBox {
             ),
             ToolDefinition::function(
                 "edit_file",
-                "精准修改已有文件的局部内容：要求 old_string 在文件中唯一匹配，然后替换为 new_string。使用前请先用 read_file 核对准确代码和缩进。",
+                edit_desc,
                 json!({
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作目录的目标文件路径"
+                            "description": if mode == AgentMode::Plan {
+                                "计划文档相对路径，必须匹配 \".happycode/plans/*.md\""
+                            } else {
+                                "相对工作目录的目标文件路径"
+                            }
                         },
                         "old_string": {
                             "type": "string",
@@ -238,7 +256,7 @@ impl ToolBox {
             ),
             ToolDefinition::function(
                 "bash",
-                "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。自带超时控制和输出截断。",
+                bash_desc,
                 json!({
                     "type": "object",
                     "properties": {
@@ -289,7 +307,144 @@ impl ToolBox {
         defs
     }
 
-    /// 在 Ask 模式下于真实执行前生成只读变更预览（不落盘、不修改任何文件）
+    /// 预解析工具调用目标，用于权限规则裁决（写入类路径会先通过沙箱与符号链接规范化校验，杜绝越权绕过）
+    pub fn resolve_permission_target(&self, name: &str, arguments_json: &str) -> TargetResolution {
+        match name {
+            "write_file" | "edit_file" => {
+                let val: serde_json::Value = match serde_json::from_str(arguments_json) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return TargetResolution::ImmediateError(format!(
+                            "Error: {name} 参数 JSON 格式无效: {err}"
+                        ));
+                    }
+                };
+                let Some(raw_path) = val.get("path").and_then(serde_json::Value::as_str) else {
+                    return TargetResolution::ImmediateError(format!(
+                        "Error: {name} 缺少必填字段 path"
+                    ));
+                };
+                let safe_path = match self.resolve_safe_write_path(raw_path) {
+                    Ok(p) => p,
+                    Err(err) => return TargetResolution::ImmediateError(format!("Error: {err}")),
+                };
+                if let Err(err) = ensure_writable_target(&safe_path, raw_path) {
+                    return TargetResolution::ImmediateError(format!("Error: {err}"));
+                }
+                TargetResolution::Target(normalize_rel_path(&self.display_relative(&safe_path)))
+            }
+            "read_file" => {
+                let val: serde_json::Value = match serde_json::from_str(arguments_json) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return TargetResolution::ImmediateError(format!(
+                            "Error: read_file 参数 JSON 格式无效: {err}"
+                        ));
+                    }
+                };
+                let Some(raw_path) = val.get("path").and_then(serde_json::Value::as_str) else {
+                    return TargetResolution::ImmediateError(
+                        "Error: read_file 缺少必填字段 path".to_string(),
+                    );
+                };
+                let target = self
+                    .resolve_safe_read_path(raw_path)
+                    .map(|p| normalize_rel_path(&self.display_relative(&p)))
+                    .unwrap_or_else(|_| normalize_rel_path(raw_path));
+                TargetResolution::Target(target)
+            }
+            "list_dir" | "find_files" | "grep" => {
+                let raw_path = serde_json::from_str::<serde_json::Value>(arguments_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| ".".to_string());
+                let target = self
+                    .resolve_safe_path(&raw_path)
+                    .map(|p| normalize_rel_path(&self.display_relative(&p)))
+                    .unwrap_or_else(|_| normalize_rel_path(&raw_path));
+                TargetResolution::Target(target)
+            }
+            "bg_status" => {
+                let task_id = serde_json::from_str::<serde_json::Value>(arguments_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("task_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "all".to_string());
+                TargetResolution::Target(task_id.trim().to_string())
+            }
+            "bash" | "bash_bg" => {
+                let val: serde_json::Value = match serde_json::from_str(arguments_json) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return TargetResolution::ImmediateError(format!(
+                            "Error: {name} 参数 JSON 格式无效: {err}"
+                        ));
+                    }
+                };
+                let Some(cmd) = val
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return TargetResolution::ImmediateError("Error: command 不能为空".to_string());
+                };
+                TargetResolution::Target(cmd.to_string())
+            }
+            "bg_kill" => {
+                let val: serde_json::Value = match serde_json::from_str(arguments_json) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return TargetResolution::ImmediateError(format!(
+                            "Error: bg_kill 参数 JSON 格式无效: {err}"
+                        ));
+                    }
+                };
+                let Some(task_id) = val
+                    .get("task_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return TargetResolution::ImmediateError("Error: task_id 不能为空".to_string());
+                };
+                TargetResolution::Target(task_id.to_string())
+            }
+            _ => TargetResolution::ImmediateError(format!("Error: 未知工具: {name}")),
+        }
+    }
+
+    /// 构造统一的权限拒绝错误信息，向模型清晰解释当前模式边界与后续指引
+    pub fn format_denied_message(mode: AgentMode, name: &str, target: &str) -> String {
+        if mode == AgentMode::Plan {
+            match name {
+                "write_file" | "edit_file" => {
+                    return format!(
+                        "Error: 权限拒绝（plan 模式）— 禁止修改项目文件 `{target}`。当前仅允许写入/编辑 `{PLAN_GLOB_PATTERN}` 计划文件；请先完成方案，待用户按 Tab 或 `/mode build` 切换至 build 模式后再修改源码。"
+                    );
+                }
+                "bash_bg" => {
+                    return "Error: 权限拒绝（plan 模式）— 当前不允许启动后台命令（bash_bg）。"
+                        .to_string();
+                }
+                _ => {}
+            }
+        }
+        format!(
+            "Error: 权限规则拒绝在 {} 模式下执行 `{name}`（目标：`{target}`）。",
+            mode.as_str()
+        )
+    }
+
+    /// 在触发 `ask` 审批时于真实执行前生成只读变更预览（不落盘、不修改任何文件）
     pub fn preview_action(&self, name: &str, arguments_json: &str) -> Option<String> {
         match name {
             "edit_file" => self.preview_edit_file(arguments_json),
@@ -297,6 +452,11 @@ impl ToolBox {
             "bash" => bash::preview_bash(arguments_json),
             "bash_bg" => bg::preview_bash_bg(arguments_json),
             "bg_kill" => bg::preview_bg_kill(arguments_json),
+            "read_file" => self.preview_read_file(arguments_json),
+            "list_dir" => self.preview_list_dir(arguments_json),
+            "find_files" => preview_find_files(arguments_json),
+            "grep" => preview_grep(arguments_json),
+            "bg_status" => bg::preview_bg_status(arguments_json),
             _ => None,
         }
     }
@@ -328,19 +488,27 @@ impl ToolBox {
         }
     }
 
-    /// 按运行模式执行工具：Plan 模式下拦截所有写入与命令工具，其余情况委托给 `execute`
-    pub async fn execute_with_mode(
+    /// 按权限策略执行非交互工具调用（用于子代理与单元测试）：`Allow` 执行，`Ask` / `Deny` 均拦截
+    pub async fn execute_with_policy(
         &self,
         name: &str,
         arguments_json: &str,
         mode: AgentMode,
+        permissions: &PermissionEngine,
         cancel: &CancellationToken,
     ) -> String {
-        if mode == AgentMode::Plan && Self::tool_kind(name) == ToolKind::Mutating {
-            return "Error: 当前处于 Plan 只读规划模式，禁止执行写入或命令工具。请先只读分析并给出方案，待用户切回 auto/ask 模式后再修改。".to_string();
+        let target = match self.resolve_permission_target(name, arguments_json) {
+            TargetResolution::Target(t) => t,
+            TargetResolution::ImmediateError(err) => return err,
+        };
+        match permissions.evaluate(mode, name, &target) {
+            PermissionAction::Allow => self.execute(name, arguments_json, cancel).await,
+            PermissionAction::Ask => format!(
+                "Error: 工具 `{name}`（目标：`{target}`）在 {} 模式下需要交互审批，当前上下文无法确认，请交由主代理发起确认。",
+                mode.as_str()
+            ),
+            PermissionAction::Deny => Self::format_denied_message(mode, name, &target),
         }
-
-        self.execute(name, arguments_json, cancel).await
     }
 
     fn resolve_canonical_candidate(&self, raw_path: &str) -> Result<PathBuf> {
@@ -454,20 +622,40 @@ impl ToolBox {
     }
 }
 
-/// 返回子代理派发工具（`spawn_subagent`）的 Schema，按当前运行模式调整说明
-pub fn subagent_tool_definition(mode: AgentMode) -> ToolDefinition {
-    let (description, role_desc) = match mode {
-        AgentMode::Plan => (
-            "派发独立子代理执行调研任务（拥有独立上下文，避免污染主对话）。当前处于 Plan 只读规划模式，仅允许使用 role=\"research\"（只读调研，同轮多个会自动并行执行），禁止写入文件或运行命令。",
-            "子代理角色：当前 Plan 模式仅允许 \"research\"（只读调研，默认）",
+/// 返回子代理派发工具（`spawn_subagent`）的 Schema，按当前模式与权限规则动态收敛角色枚举
+pub fn subagent_tool_definition(
+    mode: AgentMode,
+    permissions: &PermissionEngine,
+) -> Option<ToolDefinition> {
+    let allow_research = permissions.can_use_subagent_role(mode, "research");
+    let allow_worker = permissions.can_use_subagent_role(mode, "worker");
+    if !allow_research && !allow_worker {
+        return None;
+    }
+
+    let (roles, default_role, description, role_desc) = match (allow_research, allow_worker) {
+        (true, false) => (
+            json!(["research"]),
+            "research",
+            "派发独立子代理执行调研任务（拥有独立上下文，避免污染主对话）。当前处于 Plan 规划模式，仅允许使用 role=\"research\"（只读调研，同轮多个会自动并行执行），禁止写入文件或运行命令。",
+            "子代理角色：当前仅允许 \"research\"（只读调研，默认）",
         ),
-        AgentMode::Auto | AgentMode::Ask => (
+        (false, true) => (
+            json!(["worker"]),
+            "worker",
+            "派发独立子代理执行子任务（拥有独立上下文，避免污染主对话）。当前权限策略允许 role=\"worker\"。",
+            "子代理角色：\"worker\"（独立子任务读写执行）",
+        ),
+        (true, true) => (
+            json!(["research", "worker"]),
+            "research",
             "派发独立子代理执行任务（拥有独立上下文，避免污染主对话）。支持两种角色：\"research\"（只读调研，同轮多个会自动并行执行）与 \"worker\"（独立子任务读写执行，拥有独立上下文避免污染主对话）。",
             "子代理角色：\"research\"（只读调研，同轮多个会自动并行执行，默认）或 \"worker\"（独立子任务读写执行，拥有独立上下文避免污染主对话）",
         ),
+        (false, false) => unreachable!(),
     };
 
-    ToolDefinition::function(
+    Some(ToolDefinition::function(
         "spawn_subagent",
         description,
         json!({
@@ -479,8 +667,8 @@ pub fn subagent_tool_definition(mode: AgentMode) -> ToolDefinition {
                 },
                 "role": {
                     "type": "string",
-                    "enum": ["research", "worker"],
-                    "default": "research",
+                    "enum": roles,
+                    "default": default_role,
                     "description": role_desc
                 },
                 "max_steps": {
@@ -493,7 +681,35 @@ pub fn subagent_tool_definition(mode: AgentMode) -> ToolDefinition {
             },
             "required": ["prompt"]
         }),
-    )
+    ))
+}
+
+fn preview_find_files(arguments_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(arguments_json).ok()?;
+    let pattern = val.get("pattern")?.as_str()?.trim();
+    if pattern.is_empty() {
+        return None;
+    }
+    let path = val
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(".");
+    Some(format!("搜索文件：{pattern}（目录：{path}）"))
+}
+
+fn preview_grep(arguments_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(arguments_json).ok()?;
+    let pattern = val.get("pattern")?.as_str()?;
+    if pattern.is_empty() {
+        return None;
+    }
+    let path = val
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(".");
+    Some(format!("搜索内容：\"{pattern}\"（路径：{path}）"))
 }
 
 /// 词法归一化路径中的 `.` 与 `..`（仅用于尚未存在的目标路径预处理）
@@ -562,7 +778,12 @@ mod tests {
         let tools = ToolBox::new(dir.clone()).unwrap();
         let cancel = CancellationToken::new();
 
-        assert_eq!(tools.definitions_for_mode(AgentMode::Auto).len(), 10);
+        assert_eq!(
+            tools
+                .definitions_for_policy(AgentMode::Build, &PermissionEngine::default())
+                .len(),
+            10
+        );
 
         let listing = tools.execute("list_dir", r#"{"path":"."}"#, &cancel).await;
         assert!(listing.contains("[dir]  src/"));
@@ -984,116 +1205,192 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_mode_exposes_only_read_only_tools_and_blocks_mutations() {
+    async fn plan_mode_allows_plan_files_asks_bash_and_blocks_source_writes() {
         let dir = make_temp_dir("plan_mode");
         std::fs::write(dir.join("hello.txt"), "initial\n").unwrap();
 
-        assert_eq!(AgentMode::parse("auto"), Some(AgentMode::Auto));
-        assert_eq!(AgentMode::parse(" PLAN "), Some(AgentMode::Plan));
-        assert_eq!(AgentMode::parse("Ask"), Some(AgentMode::Ask));
-        assert_eq!(AgentMode::parse("unknown"), None);
-        assert_eq!(AgentMode::Plan.as_str(), "plan");
-
         let tools = ToolBox::new(dir.clone()).unwrap();
+        let perms = PermissionEngine::default();
         let cancel = CancellationToken::new();
 
-        let plan_defs = tools.definitions_for_mode(AgentMode::Plan);
+        let plan_defs = tools.definitions_for_policy(AgentMode::Plan, &perms);
         let plan_names: Vec<&str> = plan_defs
             .iter()
             .map(|d| d.function.name.as_str())
             .collect();
+        // Plan 模式默认暴露只读工具 + write_file/edit_file（仅计划文件）+ bash/bg_kill（需审批），隐藏 bash_bg
         assert_eq!(
             plan_names,
-            ["list_dir", "read_file", "find_files", "grep", "bg_status"]
+            [
+                "list_dir",
+                "read_file",
+                "find_files",
+                "grep",
+                "bg_status",
+                "write_file",
+                "edit_file",
+                "bash",
+                "bg_kill",
+            ]
         );
-        assert_eq!(tools.definitions_for_mode(AgentMode::Auto).len(), 10);
-        assert_eq!(tools.definitions_for_mode(AgentMode::Ask).len(), 10);
-
-        for name in ["list_dir", "read_file", "find_files", "grep", "bg_status"] {
-            assert_eq!(ToolBox::tool_kind(name), ToolKind::ReadOnly);
-        }
-        for name in [
-            "write_file",
-            "edit_file",
-            "bash",
-            "bash_bg",
-            "bg_kill",
-            "unknown",
-        ] {
-            assert_eq!(ToolBox::tool_kind(name), ToolKind::Mutating);
-        }
+        assert_eq!(
+            tools.definitions_for_policy(AgentMode::Build, &perms).len(),
+            10
+        );
+        assert_eq!(tools.read_only_definitions(&perms).len(), 5);
 
         // Plan 模式允许只读读取与后台状态查询
         let read_res = tools
-            .execute_with_mode(
+            .execute_with_policy(
                 "read_file",
                 r#"{"path":"hello.txt"}"#,
                 AgentMode::Plan,
+                &perms,
                 &cancel,
             )
             .await;
         assert!(read_res.contains("   1 | initial"));
 
         let bg_status_res = tools
-            .execute_with_mode("bg_status", r#"{}"#, AgentMode::Plan, &cancel)
+            .execute_with_policy("bg_status", r#"{}"#, AgentMode::Plan, &perms, &cancel)
             .await;
         assert_eq!(bg_status_res, "(暂无后台任务)");
 
-        // Plan 模式拦截 write_file / edit_file / bash / bash_bg / bg_kill 且绝不落盘
+        // Plan 模式允许写入和编辑 .happycode/plans/*.md
+        let plan_write = tools
+            .execute_with_policy(
+                "write_file",
+                r##"{"path":".happycode/plans/refactor.md","content":"# Plan\n- step 1\n"}"##,
+                AgentMode::Plan,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(
+            plan_write.contains("已新建 .happycode/plans/refactor.md"),
+            "{plan_write}"
+        );
+
+        let plan_edit = tools
+            .execute_with_policy(
+                "edit_file",
+                r#"{"path":".happycode/plans/refactor.md","old_string":"step 1","new_string":"step 1 (verified)"}"#,
+                AgentMode::Plan,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(
+            plan_edit.contains("已修改 .happycode/plans/refactor.md"),
+            "{plan_edit}"
+        );
+
+        // Plan 模式拦截源码写入/编辑、路径穿越逃逸 .happycode/plans 与 bash_bg，且绝不落盘
         let write_res = tools
-            .execute_with_mode(
+            .execute_with_policy(
                 "write_file",
                 r#"{"path":"blocked.txt","content":"nope"}"#,
                 AgentMode::Plan,
+                &perms,
                 &cancel,
             )
             .await;
-        assert!(write_res.starts_with("Error: 当前处于 Plan 只读规划模式"));
+        assert!(write_res.contains("权限拒绝（plan 模式）"), "{write_res}");
         assert!(!dir.join("blocked.txt").exists());
 
+        let traversal_res = tools
+            .execute_with_policy(
+                "write_file",
+                r#"{"path":".happycode/plans/../escaped.md","content":"nope"}"#,
+                AgentMode::Plan,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(
+            traversal_res.contains("权限拒绝（plan 模式）"),
+            "{traversal_res}"
+        );
+        assert!(!dir.join(".happycode/escaped.md").exists());
+
         let edit_res = tools
-            .execute_with_mode(
+            .execute_with_policy(
                 "edit_file",
                 r#"{"path":"hello.txt","old_string":"initial","new_string":"changed"}"#,
                 AgentMode::Plan,
+                &perms,
                 &cancel,
             )
             .await;
-        assert!(edit_res.starts_with("Error: 当前处于 Plan 只读规划模式"));
+        assert!(edit_res.contains("权限拒绝（plan 模式）"), "{edit_res}");
         assert_eq!(
             std::fs::read_to_string(dir.join("hello.txt")).unwrap(),
             "initial\n"
         );
 
+        // 非交互执行路径下，bash / bg_kill 在 Plan 模式下为 ask，不能静默执行
         let bash_res = tools
-            .execute_with_mode(
+            .execute_with_policy(
                 "bash",
                 r#"{"command":"echo should_not_run"}"#,
                 AgentMode::Plan,
+                &perms,
                 &cancel,
             )
             .await;
-        assert!(bash_res.starts_with("Error: 当前处于 Plan 只读规划模式"));
+        assert!(bash_res.contains("需要交互审批"), "{bash_res}");
 
         let bash_bg_res = tools
-            .execute_with_mode(
+            .execute_with_policy(
                 "bash_bg",
                 r#"{"command":"echo should_not_run"}"#,
                 AgentMode::Plan,
+                &perms,
                 &cancel,
             )
             .await;
-        assert!(bash_bg_res.starts_with("Error: 当前处于 Plan 只读规划模式"));
+        assert!(
+            bash_bg_res.contains("权限拒绝（plan 模式）"),
+            "{bash_bg_res}"
+        );
 
         let bg_kill_res = tools
-            .execute_with_mode(
+            .execute_with_policy(
                 "bg_kill",
                 r#"{"task_id":"bg_1"}"#,
                 AgentMode::Plan,
+                &perms,
                 &cancel,
             )
             .await;
-        assert!(bg_kill_res.starts_with("Error: 当前处于 Plan 只读规划模式"));
+        assert!(bg_kill_res.contains("需要交互审批"), "{bg_kill_res}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plan_mode_blocks_symlink_escape_under_plans_dir() {
+        let dir = make_temp_dir("plan_symlink");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".happycode")).unwrap();
+        std::os::unix::fs::symlink(dir.join("src"), dir.join(".happycode/plans")).unwrap();
+
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let perms = PermissionEngine::default();
+        let cancel = CancellationToken::new();
+
+        let res = tools
+            .execute_with_policy(
+                "write_file",
+                r#"{"path":".happycode/plans/hijack.md","content":"bad"}"#,
+                AgentMode::Plan,
+                &perms,
+                &cancel,
+            )
+            .await;
+        assert!(res.contains("权限拒绝（plan 模式）"), "{res}");
+        assert!(!dir.join("src/hijack.md").exists());
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1193,10 +1490,23 @@ mod tests {
             .expect("bg_kill 应返回终止任务预览");
         assert_eq!(bg_kill_preview, "终止后台任务：bg_1");
 
-        // 只读工具与非法路径/参数返回 None
-        assert!(tools.preview_action("read_file", r#"{"path":"src/demo.rs"}"#).is_none());
-        assert!(tools.preview_action("list_dir", r#"{"path":"."}"#).is_none());
-        assert!(tools.preview_action("bg_status", r#"{}"#).is_none());
+        // 只读工具同样支持生成审批预览（便于用户配置 read = "ask" 时清晰展示），非法路径/参数返回 None
+        assert_eq!(
+            tools
+                .preview_action("read_file", r#"{"path":"src/demo.rs"}"#)
+                .as_deref(),
+            Some("读取文件：src/demo.rs")
+        );
+        assert_eq!(
+            tools
+                .preview_action("list_dir", r#"{"path":"."}"#)
+                .as_deref(),
+            Some("列出目录：.")
+        );
+        assert_eq!(
+            tools.preview_action("bg_status", r#"{}"#).as_deref(),
+            Some("查询后台任务：all")
+        );
         assert!(
             tools
                 .preview_action(
@@ -1292,14 +1602,16 @@ mod tests {
 
     #[test]
     fn subagent_tool_definition_matches_mode_contract() {
-        let plan_def = subagent_tool_definition(AgentMode::Plan);
+        let perms = PermissionEngine::default();
+        let plan_def = subagent_tool_definition(AgentMode::Plan, &perms)
+            .expect("Plan 应暴露 research 子代理");
         assert_eq!(plan_def.function.name, "spawn_subagent");
         assert!(plan_def.function.description.contains("research"));
         assert!(plan_def.function.description.contains("Plan"));
         assert_eq!(plan_def.function.parameters["required"], json!(["prompt"]));
         assert_eq!(
             plan_def.function.parameters["properties"]["role"]["enum"],
-            json!(["research", "worker"])
+            json!(["research"])
         );
         assert_eq!(
             plan_def.function.parameters["properties"]["role"]["default"],
@@ -1318,13 +1630,14 @@ mod tests {
             json!(20)
         );
 
-        let auto_def = subagent_tool_definition(AgentMode::Auto);
-        assert_eq!(auto_def.function.name, "spawn_subagent");
-        assert!(auto_def.function.description.contains("research"));
-        assert!(auto_def.function.description.contains("worker"));
-
-        let ask_def = subagent_tool_definition(AgentMode::Ask);
-        assert_eq!(ask_def.function.name, "spawn_subagent");
-        assert!(ask_def.function.description.contains("worker"));
+        let build_def = subagent_tool_definition(AgentMode::Build, &perms)
+            .expect("Build 应暴露全部子代理");
+        assert_eq!(build_def.function.name, "spawn_subagent");
+        assert!(build_def.function.description.contains("research"));
+        assert!(build_def.function.description.contains("worker"));
+        assert_eq!(
+            build_def.function.parameters["properties"]["role"]["enum"],
+            json!(["research", "worker"])
+        );
     }
 }

@@ -10,22 +10,28 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::compact::{self, CompactionResult};
+use crate::inbox::{Inbox, Pending};
 use crate::llm::{
     Cancelled, LlmClient, LlmTarget, Message, ModelLimits, StreamDelta, ToolCall, Usage,
     is_cancelled_error,
 };
+use crate::permission::{
+    AgentMode, ApprovalDecision, PLAN_GLOB_PATTERN, PermissionAction, PermissionConfig,
+    PermissionEngine, SessionGrant, is_plan_file_path,
+};
 use crate::session::{CompactionRecord, SessionStore, generate_session_id};
-use crate::tools::{AgentMode, ToolBox, ToolKind, subagent_tool_definition};
-use crate::ui::ApprovalDecision;
+use crate::tools::{TargetResolution, ToolBox, subagent_tool_definition};
 
 const DEFAULT_SUBAGENT_MAX_STEPS: usize = 20;
 const MAX_SUBAGENT_STEPS: usize = 30;
 const MAX_SUBAGENT_OUTPUT_BYTES: usize = 12 * 1024;
 
-/// Ask 模式下触发人工确认的请求载荷
+/// 触发 `ask` 规则时的人工审批请求载荷
 pub struct ToolApprovalRequest<'a> {
     pub name: &'a str,
     pub preview: &'a str,
+    pub grant_key: &'a str,
+    pub grant_pattern: &'a str,
 }
 
 /// 【编排层 -> 交互层】向上汇报的状态事件（Agent 本身不直接 println!，解耦 UI）
@@ -79,8 +85,15 @@ pub enum AgentEvent<'a> {
         line_count: usize,
         char_count: usize,
     },
-    ModeChanged(AgentMode),
+    PermissionGranted {
+        key: &'a str,
+        pattern: &'a str,
+    },
     AwaitingApproval,
+    /// 用户在本轮进行中发出的内容已加入对话，模型接下来就会看到
+    FollowUp {
+        text: &'a str,
+    },
     AssistantDone,
 }
 
@@ -89,6 +102,7 @@ pub enum AgentEvent<'a> {
 pub struct AgentOptions {
     pub model_limits: ModelLimits,
     pub mode: AgentMode,
+    pub permission: PermissionConfig,
     pub project_guide: Option<(PathBuf, String)>,
     pub session_id: Option<String>,
 }
@@ -100,7 +114,8 @@ impl Default for AgentOptions {
                 context_window: crate::config::DEFAULT_CONTEXT_WINDOW,
                 max_output: None,
             },
-            mode: AgentMode::Auto,
+            mode: AgentMode::Build,
+            permission: PermissionConfig::default(),
             project_guide: None,
             session_id: None,
         }
@@ -130,8 +145,9 @@ struct SubagentOutcome {
 }
 
 /// 【大脑编排层】核心 Agent 状态机：
-/// 驱动流式「思考 → 调工具 / 派子代理 → 回传结果」闭环，支持 Auto/Plan/Ask 模式、
-/// 运行时模型热切换、后台命令、并发子代理调研、随时取消、两级上下文压缩与 `.jsonl` 持久化
+/// 驱动流式「思考 → 调工具 / 派子代理 → 回传结果」闭环，支持 Build/Plan 双权限模式、
+/// 细粒度 allow/ask/deny 权限裁决、运行时模型热切换、后台命令、并发子代理调研、
+/// 随时取消、两级上下文压缩与 `.jsonl` 持久化
 pub struct Agent<C: LlmClient> {
     client: Arc<C>,
     tools: ToolBox,
@@ -139,8 +155,13 @@ pub struct Agent<C: LlmClient> {
     session_store: Option<SessionStore>,
     messages: Vec<Message>,
     paste_refs: HashMap<usize, PathBuf>,
+    /// 运行期间用户发出的内容，每次调用模型前取走可送达的部分
+    inbox: Inbox,
     model_limits: ModelLimits,
     mode: AgentMode,
+    last_sent_mode: Option<AgentMode>,
+    active_plan_file: Option<String>,
+    permissions: PermissionEngine,
     project_guide: Option<(PathBuf, String)>,
     last_usage: Option<Usage>,
     subagent_seq: usize,
@@ -164,8 +185,12 @@ impl<C: LlmClient> Agent<C> {
             tools.set_extra_read_dir(Some(store.pastes_dir()));
         }
 
-        let system_prompt =
-            build_system_prompt(tools.root(), options.mode, options.project_guide.as_ref());
+        let system_prompt = build_system_prompt(
+            tools.root(),
+            options.mode,
+            None,
+            options.project_guide.as_ref(),
+        );
         let mut messages = Vec::with_capacity(1 + restored_messages.len());
         messages.push(Message::system(system_prompt));
         messages.extend(restored_messages);
@@ -177,8 +202,12 @@ impl<C: LlmClient> Agent<C> {
             session_store,
             messages,
             paste_refs: HashMap::new(),
+            inbox: Inbox::default(),
             model_limits: options.model_limits,
             mode: options.mode,
+            last_sent_mode: None,
+            active_plan_file: None,
+            permissions: PermissionEngine::new(options.permission),
             project_guide: options.project_guide,
             last_usage: None,
             subagent_seq: 0,
@@ -193,22 +222,51 @@ impl<C: LlmClient> Agent<C> {
         self.mode
     }
 
+    pub fn active_plan_file(&self) -> Option<&str> {
+        self.active_plan_file.as_deref()
+    }
+
+    pub fn describe_permissions(&self) -> Vec<(String, String)> {
+        self.permissions.describe_mode(self.mode)
+    }
+
+    pub fn session_grants(&self) -> Vec<&SessionGrant> {
+        self.permissions.session_grants_for_mode(self.mode)
+    }
+
     pub fn context_window(&self) -> u64 {
         self.model_limits.context_window
     }
 
-    /// 运行时切换工作模式（Auto / Plan / Ask），同步刷新 System Prompt
+    /// 运行时切换权限模式（Build / Plan），同步刷新 System Prompt
     pub fn set_mode(&mut self, mode: AgentMode) {
         if self.mode == mode {
             return;
         }
         self.mode = mode;
+        self.refresh_system_prompt();
+        tracing::info!(session_id = %self.session_id, mode = mode.as_str(), "已切换 Agent 权限模式");
+    }
+
+    fn refresh_system_prompt(&mut self) {
+        let active_plan = self.existing_active_plan_file();
         self.messages[0] = Message::system(build_system_prompt(
             self.tools.root(),
-            mode,
+            self.mode,
+            active_plan.as_deref(),
             self.project_guide.as_ref(),
         ));
-        tracing::info!(session_id = %self.session_id, mode = mode.as_str(), "已切换 Agent 工作模式");
+    }
+
+    fn existing_active_plan_file(&self) -> Option<String> {
+        self.active_plan_file
+            .as_ref()
+            .filter(|rel| self.tools.root().join(rel).is_file())
+            .cloned()
+    }
+
+    pub fn client(&self) -> &C {
+        &self.client
     }
 
     /// 运行时热切换底层 LLM 目标及模型容量上限，不丢失当前会话历史
@@ -225,6 +283,11 @@ impl<C: LlmClient> Agent<C> {
         self.last_usage = None;
     }
 
+    /// 运行时调整思考等级，下一次请求起生效
+    pub fn set_reasoning_effort(&self, effort: Option<String>) {
+        self.client.set_reasoning_effort(effort);
+    }
+
     pub fn estimated_context_tokens(&self) -> u64 {
         let estimated = compact::estimate_messages_tokens(&self.messages);
         self.last_usage
@@ -237,6 +300,10 @@ impl<C: LlmClient> Agent<C> {
         self.messages.truncate(1);
         self.paste_refs.clear();
         self.last_usage = None;
+        self.last_sent_mode = None;
+        self.active_plan_file = None;
+        self.permissions.clear_session_grants();
+        self.refresh_system_prompt();
 
         if let Some(store) = new_store {
             self.session_id = store.session_id().to_string();
@@ -249,6 +316,11 @@ impl<C: LlmClient> Agent<C> {
         }
     }
 
+    /// 接入交互层的收件箱
+    pub fn set_inbox(&mut self, inbox: Inbox) {
+        self.inbox = inbox;
+    }
+
     /// 手动执行 `/compact [focus]`
     pub async fn compact(
         &mut self,
@@ -258,7 +330,7 @@ impl<C: LlmClient> Agent<C> {
         self.compact_internal(true, focus, cancel).await
     }
 
-    /// 执行一轮用户对话（带 Ask 模式审批回调）
+    /// 执行一轮用户对话（带细粒度权限裁决与审批回调）
     pub async fn run_turn(
         &mut self,
         user_input: &str,
@@ -267,20 +339,22 @@ impl<C: LlmClient> Agent<C> {
         mut on_approve: impl FnMut(ToolApprovalRequest<'_>) -> ApprovalDecision + Send,
     ) -> Result<()> {
         let turn_checkpoint = self.messages.len();
-        let user_msg_index = self.messages.len();
+        let prev_sent_mode = self.last_sent_mode;
+        self.archive_large_paste(user_input, &mut on_event);
 
-        if let Some(store) = &self.session_store
-            && let Ok(Some(archived)) = store.maybe_archive_large_paste(user_input)
-        {
-            on_event(AgentEvent::PasteArchived {
-                path: &archived.path,
-                line_count: archived.line_count,
-                char_count: archived.char_count,
-            });
-            self.paste_refs.insert(user_msg_index, archived.path);
-        }
+        // 当用户在多轮对话中途切换了 build <-> plan 模式时，向模型注入一次性切换提醒（含计划路径）
+        let active_plan = self.existing_active_plan_file();
+        let user_content = match prev_sent_mode.filter(|&prev| prev != self.mode) {
+            Some(prev) => {
+                let reminder =
+                    build_mode_transition_reminder(prev, self.mode, active_plan.as_deref());
+                format!("{user_input}\n\n{reminder}")
+            }
+            None => user_input.to_string(),
+        };
 
-        self.messages.push(Message::user(user_input));
+        self.last_sent_mode = Some(self.mode);
+        self.messages.push(Message::user(user_content));
 
         match self
             .run_loop(turn_checkpoint, cancel, &mut on_event, &mut on_approve)
@@ -290,9 +364,38 @@ impl<C: LlmClient> Agent<C> {
             Err(err) => {
                 if self.messages.len() <= turn_checkpoint + 1 {
                     self.rollback_to(turn_checkpoint);
+                    self.last_sent_mode = prev_sent_mode;
                 }
                 Err(err)
             }
+        }
+    }
+
+    /// 归档即将加入对话的大段粘贴内容；须在写入对应消息之前调用
+    fn archive_large_paste(
+        &mut self,
+        user_input: &str,
+        on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
+    ) {
+        if let Some(store) = &self.session_store
+            && let Ok(Some(archived)) = store.maybe_archive_large_paste(user_input)
+        {
+            on_event(AgentEvent::PasteArchived {
+                path: &archived.path,
+                line_count: archived.line_count,
+                char_count: archived.char_count,
+            });
+            self.paste_refs.insert(self.messages.len(), archived.path);
+        }
+    }
+
+    /// 把用户在本轮进行中发出的内容加入对话
+    fn deliver_follow_ups(&mut self, on_event: &mut (impl FnMut(AgentEvent<'_>) + Send)) {
+        for Pending { text, prompt } in self.inbox.take_ready() {
+            let Some(prompt) = prompt else { continue };
+            on_event(AgentEvent::FollowUp { text: &text });
+            self.archive_large_paste(&prompt, on_event);
+            self.messages.push(Message::user(prompt));
         }
     }
 
@@ -312,6 +415,8 @@ impl<C: LlmClient> Agent<C> {
                 return Err(Cancelled.into());
             }
 
+            self.deliver_follow_ups(on_event);
+
             match self.maybe_auto_manage_context(cancel, on_event).await {
                 Ok(true) => {
                     persisted_up_to = self.messages.len();
@@ -327,9 +432,13 @@ impl<C: LlmClient> Agent<C> {
                 }
             }
 
-            // 按当前模式动态生成工具列表，并为主 Agent 挂上 `spawn_subagent`（子代理不再递归提供）
-            let mut tool_defs = self.tools.definitions_for_mode(self.mode);
-            tool_defs.push(subagent_tool_definition(self.mode));
+            // 按当前权限模式与规则动态生成工具列表，并按需挂上 `spawn_subagent`（子代理不再递归提供）
+            let mut tool_defs = self
+                .tools
+                .definitions_for_policy(self.mode, &self.permissions);
+            if let Some(sub_def) = subagent_tool_definition(self.mode, &self.permissions) {
+                tool_defs.push(sub_def);
+            }
 
             step += 1;
             on_event(AgentEvent::Thinking { step });
@@ -383,6 +492,11 @@ impl<C: LlmClient> Agent<C> {
 
             if tool_calls.is_empty() {
                 self.persist_range(persisted_up_to..self.messages.len());
+                persisted_up_to = self.messages.len();
+                // 回复期间用户又发来内容：接着处理，不结束本轮
+                if self.inbox.has_ready() {
+                    continue;
+                }
                 on_event(AgentEvent::AssistantDone);
                 return Ok(());
             }
@@ -396,8 +510,16 @@ impl<C: LlmClient> Agent<C> {
                     return Err(Cancelled.into());
                 }
 
-                // 探测连续的只读 research 子代理批次
-                let batch_end = collect_parallel_research_batch(&tool_calls, idx);
+                // 仅当 research 子代理可直接放行时，对连续 2+ 个只读调研调用并发提速
+                let batch_end = if self
+                    .permissions
+                    .evaluate(self.mode, "spawn_subagent", "research")
+                    == PermissionAction::Allow
+                {
+                    collect_parallel_research_batch(&tool_calls, idx)
+                } else {
+                    idx
+                };
                 if batch_end - idx >= 2 {
                     let batch = &tool_calls[idx..batch_end];
                     let outputs = self.run_parallel_research_subagents(batch, cancel, on_event).await;
@@ -459,46 +581,88 @@ impl<C: LlmClient> Agent<C> {
         on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
         on_approve: &mut (impl FnMut(ToolApprovalRequest<'_>) -> ApprovalDecision + Send),
     ) -> String {
-        let mut denied = false;
-        if self.mode == AgentMode::Ask
-            && ToolBox::tool_kind(&call.function.name) == ToolKind::Mutating
-            && let Some(preview) = self
-                .tools
-                .preview_action(&call.function.name, &call.function.arguments)
+        let target = match self
+            .tools
+            .resolve_permission_target(&call.function.name, &call.function.arguments)
         {
-            on_event(AgentEvent::AwaitingApproval);
-            match on_approve(ToolApprovalRequest {
-                name: &call.function.name,
-                preview: &preview,
-            }) {
-                ApprovalDecision::AllowOnce => {}
-                ApprovalDecision::AllowSessionAuto => {
-                    self.set_mode(AgentMode::Auto);
-                    on_event(AgentEvent::ModeChanged(AgentMode::Auto));
-                }
-                ApprovalDecision::Deny => {
-                    denied = true;
+            TargetResolution::Target(t) => t,
+            TargetResolution::ImmediateError(err) => return err,
+        };
+
+        let action = self
+            .permissions
+            .evaluate(self.mode, &call.function.name, &target);
+        let mut denied_output: Option<String> = None;
+
+        match action {
+            PermissionAction::Allow => {}
+            PermissionAction::Deny => {
+                denied_output = Some(ToolBox::format_denied_message(
+                    self.mode,
+                    &call.function.name,
+                    &target,
+                ));
+            }
+            PermissionAction::Ask => {
+                let preview = self
+                    .tools
+                    .preview_action(&call.function.name, &call.function.arguments)
+                    .unwrap_or_else(|| format!("执行 {}（目标：{}）", call.function.name, target));
+                let (grant_key, grant_pattern) = self
+                    .permissions
+                    .suggest_session_grant(&call.function.name, &target);
+                on_event(AgentEvent::AwaitingApproval);
+                match on_approve(ToolApprovalRequest {
+                    name: &call.function.name,
+                    preview: &preview,
+                    grant_key: &grant_key,
+                    grant_pattern: &grant_pattern,
+                }) {
+                    ApprovalDecision::AllowOnce => {}
+                    ApprovalDecision::AllowAlways => {
+                        self.permissions.grant_session(
+                            self.mode,
+                            &call.function.name,
+                            grant_pattern.clone(),
+                        );
+                        on_event(AgentEvent::PermissionGranted {
+                            key: &grant_key,
+                            pattern: &grant_pattern,
+                        });
+                    }
+                    ApprovalDecision::Deny => {
+                        denied_output = Some(
+                            "Error: 用户拒绝了本次工具执行，请停止该操作或说明原因后等待用户指示。"
+                                .to_string(),
+                        );
+                    }
                 }
             }
         }
 
         let started = Instant::now();
-        let output = if denied {
-            "Error: 用户拒绝了本次工具执行，请停止该操作或说明原因后等待用户指示。".to_string()
+        let denied = denied_output.is_some();
+        let output = if let Some(msg) = denied_output {
+            msg
         } else {
-            self.tools
-                .execute_with_mode(
-                    &call.function.name,
-                    &call.function.arguments,
-                    self.mode,
-                    cancel,
-                )
-                .await
+            let res = self
+                .tools
+                .execute(&call.function.name, &call.function.arguments, cancel)
+                .await;
+            if matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                && !res.starts_with("Error:")
+                && is_plan_file_path(&target)
+            {
+                self.active_plan_file = Some(target.clone());
+            }
+            res
         };
 
         tracing::debug!(
             session_id = %self.session_id,
             tool = %call.function.name,
+            mode = self.mode.as_str(),
+            action = action.as_str(),
             denied,
             elapsed_ms = started.elapsed().as_millis() as u64,
             output_bytes = output.len(),
@@ -544,7 +708,7 @@ impl<C: LlmClient> Agent<C> {
                 self.session_id.clone(),
                 id,
                 "research".to_string(),
-                AgentMode::Plan,
+                self.permissions.clone(),
                 parsed.prompt,
                 max_steps,
                 self.project_guide.clone(),
@@ -608,39 +772,55 @@ impl<C: LlmClient> Agent<C> {
         }
 
         let role = args.role.trim().to_ascii_lowercase();
-        let child_mode = match role.as_str() {
-            "research" => AgentMode::Plan,
-            "worker" => AgentMode::Auto,
-            other => {
-                return format!("Error: 无效的子代理 role `{other}`，仅支持 research 或 worker");
-            }
-        };
+        if !matches!(role.as_str(), "research" | "worker") {
+            return format!("Error: 无效的子代理 role `{role}`，仅支持 research 或 worker");
+        }
 
         let max_steps = args
             .max_steps
             .unwrap_or(DEFAULT_SUBAGENT_MAX_STEPS)
             .clamp(1, MAX_SUBAGENT_STEPS);
 
-        // 权限护栏：Plan 模式下禁止 worker 子代理；Ask 模式下启动 worker 子代理需人工确认
-        if role == "worker" {
-            if self.mode == AgentMode::Plan {
-                return "Error: 当前处于 Plan 只读规划模式，禁止启动可写 worker 子代理（请使用 role=\"research\" 进行只读调研）。"
-                    .to_string();
+        match self.permissions.evaluate(self.mode, "spawn_subagent", &role) {
+            PermissionAction::Allow => {}
+            PermissionAction::Deny => {
+                if self.mode == AgentMode::Plan && role == "worker" {
+                    return "Error: 权限拒绝（plan 模式）— 禁止启动可写 worker 子代理（请使用 role=\"research\" 进行只读调研，或待用户切换至 build 模式后再执行）。"
+                        .to_string();
+                }
+                return ToolBox::format_denied_message(self.mode, "spawn_subagent", &role);
             }
-            if self.mode == AgentMode::Ask {
-                let preview = format!("启动读写子代理（worker，最多 {max_steps} 步）：\n{prompt}");
+            PermissionAction::Ask => {
+                let role_label = if role == "worker" {
+                    "读写子代理（worker"
+                } else {
+                    "只读调研子代理（research"
+                };
+                let preview = format!("启动{role_label}，最多 {max_steps} 步）：\n{prompt}");
+                let (grant_key, grant_pattern) = self
+                    .permissions
+                    .suggest_session_grant("spawn_subagent", &role);
                 on_event(AgentEvent::AwaitingApproval);
                 match on_approve(ToolApprovalRequest {
                     name: "spawn_subagent",
                     preview: &preview,
+                    grant_key: &grant_key,
+                    grant_pattern: &grant_pattern,
                 }) {
                     ApprovalDecision::AllowOnce => {}
-                    ApprovalDecision::AllowSessionAuto => {
-                        self.set_mode(AgentMode::Auto);
-                        on_event(AgentEvent::ModeChanged(AgentMode::Auto));
+                    ApprovalDecision::AllowAlways => {
+                        self.permissions.grant_session(
+                            self.mode,
+                            "spawn_subagent",
+                            grant_pattern.clone(),
+                        );
+                        on_event(AgentEvent::PermissionGranted {
+                            key: &grant_key,
+                            pattern: &grant_pattern,
+                        });
                     }
                     ApprovalDecision::Deny => {
-                        return "Error: 用户拒绝启动 worker 子代理。".to_string();
+                        return format!("Error: 用户拒绝启动 {role} 子代理。");
                     }
                 }
             }
@@ -662,7 +842,7 @@ impl<C: LlmClient> Agent<C> {
             self.session_id.clone(),
             id,
             role.clone(),
-            child_mode,
+            self.permissions.clone(),
             prompt.to_string(),
             max_steps,
             self.project_guide.clone(),
@@ -863,7 +1043,7 @@ fn collect_parallel_research_batch(calls: &[ToolCall], start: usize) -> usize {
     end
 }
 
-/// 独立运行的子代理状态机（无递归 `spawn_subagent` 工具、独立上下文窗口、支持级联取消）
+/// 独立运行的子代理状态机（无递归 `spawn_subagent` 工具、独立上下文窗口、支持级联取消与权限隔离）
 #[allow(clippy::too_many_arguments)]
 async fn run_subagent_task<C: LlmClient>(
     client: Arc<C>,
@@ -871,7 +1051,7 @@ async fn run_subagent_task<C: LlmClient>(
     parent_session_id: String,
     id: usize,
     role: String,
-    child_mode: AgentMode,
+    permissions: PermissionEngine,
     prompt: String,
     max_steps: usize,
     project_guide: Option<(PathBuf, String)>,
@@ -880,7 +1060,12 @@ async fn run_subagent_task<C: LlmClient>(
 ) -> SubagentOutcome {
     let started = Instant::now();
     let child_session_id = format!("{parent_session_id}-sub-{id}");
-    let child_tool_defs = tools.definitions_for_mode(child_mode);
+    let is_research = role == "research";
+    let child_tool_defs = if is_research {
+        tools.read_only_definitions(&permissions)
+    } else {
+        tools.definitions_for_policy(AgentMode::Build, &permissions)
+    };
     let child_system = build_subagent_system_prompt(tools.root(), &role, project_guide.as_ref());
     let mut messages = vec![Message::system(child_system), Message::user(prompt)];
 
@@ -978,14 +1163,27 @@ async fn run_subagent_task<C: LlmClient>(
                 call.function.arguments.clone(),
             ));
 
-            let output = tools
-                .execute_with_mode(
-                    &call.function.name,
-                    &call.function.arguments,
-                    child_mode,
-                    &cancel,
+            let output = if is_research && !ToolBox::is_read_only_tool(&call.function.name) {
+                format!(
+                    "Error: 只读调研子代理（research）禁止调用非只读工具 `{}`。",
+                    call.function.name
                 )
-                .await;
+            } else {
+                let policy_mode = if is_research {
+                    AgentMode::Plan
+                } else {
+                    AgentMode::Build
+                };
+                tools
+                    .execute_with_policy(
+                        &call.function.name,
+                        &call.function.arguments,
+                        policy_mode,
+                        &permissions,
+                        &cancel,
+                    )
+                    .await
+            };
             messages.push(Message::tool_result(&call.id, output));
         }
     }
@@ -1045,9 +1243,33 @@ fn build_subagent_system_prompt(
     prompt
 }
 
+fn build_mode_transition_reminder(
+    from: AgentMode,
+    to: AgentMode,
+    active_plan_file: Option<&str>,
+) -> String {
+    match (from, to) {
+        (AgentMode::Plan, AgentMode::Build) => {
+            if let Some(plan_path) = active_plan_file {
+                format!(
+                    "<system-reminder>\n模式已从 plan 切换为 build。现在你已退出规划只读限制，可以修改项目代码并执行命令。此前在规划阶段生成/更新的计划文档位于 `{plan_path}`，请读取并依据该计划推进实现，完成后运行构建与测试验证。\n</system-reminder>"
+                )
+            } else {
+                "<system-reminder>\n模式已从 plan 切换为 build。现在你已退出规划只读限制，可以修改项目代码并执行命令，请根据已确认的方案推进实现，完成后运行构建与测试验证。\n</system-reminder>"
+                    .to_string()
+            }
+        }
+        (AgentMode::Build, AgentMode::Plan) => format!(
+            "<system-reminder>\n模式已从 build 切换为 plan（规划模式）。从现在起严禁修改任何项目源码或配置文件；你仅可进行只读调研、将方案写入 `{PLAN_GLOB_PATTERN}`，以及在必要时发起需用户审批的只读诊断命令。\n</system-reminder>"
+        ),
+        _ => String::new(),
+    }
+}
+
 fn build_system_prompt(
     work_dir: &Path,
     mode: AgentMode,
+    active_plan_file: Option<&str>,
     project_guide: Option<&(PathBuf, String)>,
 ) -> String {
     let shell = if cfg!(windows) {
@@ -1057,28 +1279,22 @@ fn build_system_prompt(
     };
 
     let mode_rules = match mode {
-        AgentMode::Auto => {
-            "当前模式：Auto（自动执行）。\n\
+        AgentMode::Build => {
+            "当前权限模式：Build（构建执行模式）。\n\
              工作原则：\n\
              1. 定位文件或搜索符号时优先使用内置的 find_files / grep（自动忽略 .gitignore），阅读代码用 read_file，查看单层目录用 list_dir，不要凭空猜测。\n\
              2. 局部修改已有文件时优先用 edit_file（提供足够上下文确保唯一匹配）；新建文件或整体重写时用 write_file。\n\
              3. 常规命令用 bash；需要后台常驻（如启动 dev server）或长时间并行构建时用 bash_bg，再用 bg_status 查看日志、bg_kill 停止。\n\
              4. 遇到需要大范围多目录调研或独立隔离上下文的子任务，可调用 spawn_subagent（同轮发起多个 role=\"research\" 会自动并行执行）。\n\
-             5. 修改代码后主动运行构建/测试验证，回答简洁准确。"
+             5. 修改代码后主动运行构建/测试验证；若某项操作触发权限审批且被用户拒绝，请尊重决定并询问替代方案。"
         }
         AgentMode::Plan => {
-            "当前模式：Plan（只读规划模式）。\n\
+            "当前权限模式：Plan（规划模式）。\n\
              工作原则：\n\
-             1. 你当前只拥有只读工具（list_dir / read_file / find_files / grep / bg_status）以及只读调研子代理 spawn_subagent(role=\"research\")，严禁修改任何文件或运行变更命令。\n\
-             2. 先充分阅读相关源码与上下文，给出清晰、可执行的分步修改方案、涉及文件路径与风险点。\n\
-             3. 提醒用户确认方案后可通过 `/mode auto` 或 `/mode ask` 切换回执行模式。"
-        }
-        AgentMode::Ask => {
-            "当前模式：Ask（交互审批模式）。\n\
-             工作原则：\n\
-             1. 只读工具（find_files / grep / read_file / list_dir / bg_status）与只读子代理 spawn_subagent(role=\"research\") 会自动放行。\n\
-             2. 所有写入、修改、命令执行（含 bash_bg / bg_kill）以及 worker 子代理都会先展示预览并等待用户确认；请保持改动小而精准。\n\
-             3. 若用户拒绝某次操作，请尊重决定并询问替代方案。"
+             1. 严禁修改任何项目源代码或配置文件；只读工具（list_dir / read_file / find_files / grep / bg_status）与只读调研子代理 spawn_subagent(role=\"research\") 可直接使用。\n\
+             2. 先充分阅读相关源码与上下文，分析架构边界、改动清单与风险点；对于较复杂的实现方案，可使用 write_file / edit_file 将结构化计划写入 `.happycode/plans/<简短名称>.md`（仅允许 `.happycode/plans/*.md`）。\n\
+             3. `bash` 仅用于必要的只读检查或诊断命令，执行前将触发用户审批（除非规则已白名单放行）；严禁执行会修改代码或产生副作用的命令。\n\
+             4. 完成方案后提醒用户：确认无误可按 Tab 或输入 `/mode build` 切换至 Build 模式开始实施。"
         }
     };
 
@@ -1090,6 +1306,10 @@ fn build_system_prompt(
         shell,
         work_dir.display()
     );
+
+    if let Some(plan_path) = active_plan_file {
+        prompt.push_str(&format!("\n\n当前会话活跃计划文档：{plan_path}"));
+    }
 
     if let Some((guide_path, guide_content)) = project_guide {
         prompt.push_str(&format!(
@@ -1273,6 +1493,117 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn list_dir_reply(id: &str) -> Result<ChatOutcome> {
+        let mut message = Message::assistant("");
+        message.content = None;
+        message.tool_calls = Some(vec![ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "list_dir".into(),
+                arguments: r#"{"path":"."}"#.into(),
+            },
+        }]);
+        Ok(ChatOutcome {
+            message,
+            usage: None,
+        })
+    }
+
+    fn text_reply(text: &str) -> Result<ChatOutcome> {
+        Ok(ChatOutcome {
+            message: Message::assistant(text),
+            usage: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn follow_ups_reach_the_model_at_its_next_call_within_the_turn() {
+        let dir = make_temp_dir("followup");
+        let mock = MockLlm::with_stream(vec![
+            list_dir_reply("call_1"),
+            text_reply("第一次回复"),
+            text_reply("第二次回复"),
+        ]);
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let mut agent = Agent::new(mock, tools, AgentOptions::default(), None, Vec::new());
+        let inbox = Inbox::default();
+        agent.set_inbox(inbox.clone());
+
+        let mut log = Vec::new();
+        agent
+            .run_turn(
+                "开始",
+                &CancellationToken::new(),
+                |event| match event {
+                    // 工具执行期间发出一条；最终回复期间再发出一条，并排队一条
+                    AgentEvent::ToolCall { .. } => {
+                        inbox.push("/review a".into(), Some("请审查 a".into()));
+                    }
+                    AgentEvent::TextDelta("第一次回复") => {
+                        inbox.push("再补充".into(), Some("再补充".into()));
+                        inbox.push("/clear".into(), None);
+                    }
+                    AgentEvent::FollowUp { text } => log.push(text.to_string()),
+                    AgentEvent::AssistantDone => log.push("done".into()),
+                    _ => {}
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(log, ["/review a", "再补充", "done"]);
+        let sent: Vec<_> = agent.messages[1..]
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_deref().unwrap_or("")))
+            .filter(|(role, _)| *role != "tool")
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("user", "开始"),
+                ("assistant", ""),
+                ("user", "请审查 a"),
+                ("assistant", "第一次回复"),
+                ("user", "再补充"),
+                ("assistant", "第二次回复"),
+            ]
+        );
+        // 排队的内容留给主循环处理
+        assert_eq!(inbox.drain(), ["/clear"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_after_a_follow_up_keeps_history_consistent() {
+        let dir = make_temp_dir("followup_cancel");
+        let mock = MockLlm::with_stream(vec![list_dir_reply("call_1")]);
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let mut agent = Agent::new(mock, tools, AgentOptions::default(), None, Vec::new());
+        let inbox = Inbox::default();
+        agent.set_inbox(inbox.clone());
+        let cancel = CancellationToken::new();
+
+        let result = agent
+            .run_turn(
+                "开始",
+                &cancel,
+                |event| match event {
+                    AgentEvent::ToolCall { .. } => inbox.push("补充".into(), Some("补充".into())),
+                    AgentEvent::FollowUp { .. } => cancel.cancel(),
+                    _ => {}
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await;
+
+        assert!(is_cancelled_error(&result.unwrap_err()));
+        let roles: Vec<_> = agent.messages[1..].iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "user", "assistant"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn parallel_research_subagents_run_and_report_back() {
         let dir = make_temp_dir("subagents");
@@ -1451,8 +1782,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ask_mode_respects_deny_and_session_auto_upgrade() {
-        let dir = make_temp_dir("ask_mode");
+    async fn permission_ask_rule_supports_deny_and_session_always_grant() {
+        let dir = make_temp_dir("perm_ask");
         let mock = MockLlm::with_stream(vec![
             Ok(ChatOutcome {
                 message: Message {
@@ -1477,11 +1808,28 @@ mod tests {
                     content: None,
                     reasoning_content: None,
                     tool_calls: Some(vec![ToolCall {
-                        id: "call_allow".into(),
+                        id: "call_always".into(),
                         kind: "function".into(),
                         function: FunctionCall {
                             name: "write_file".into(),
-                            arguments: r#"{"path":"allowed.txt","content":"yes"}"#.into(),
+                            arguments: r#"{"path":"allowed1.txt","content":"yes1"}"#.into(),
+                        },
+                    }]),
+                    tool_call_id: None,
+                },
+                usage: None,
+            }),
+            Ok(ChatOutcome {
+                message: Message {
+                    role: "assistant".into(),
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "call_cached".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"allowed2.txt","content":"yes2"}"#.into(),
                         },
                     }]),
                     tool_call_id: None,
@@ -1494,44 +1842,56 @@ mod tests {
             }),
         ]);
 
+        let permission: PermissionConfig = toml::from_str("edit = \"ask\"\n").unwrap();
         let tools = ToolBox::new(dir.clone()).unwrap();
         let options = AgentOptions {
-            mode: AgentMode::Ask,
+            mode: AgentMode::Build,
+            permission,
             ..AgentOptions::default()
         };
         let mut agent = Agent::new(mock, tools, options, None, Vec::new());
         let cancel = CancellationToken::new();
 
         let mut approval_count = 0usize;
+        let mut granted_events = Vec::new();
         agent
             .run_turn(
-                "测试审批",
+                "测试审批与会话放行",
                 &cancel,
-                |_| {},
+                |event| {
+                    if let AgentEvent::PermissionGranted { key, pattern } = event {
+                        granted_events.push(format!("{key}({pattern})"));
+                    }
+                },
                 |req| {
                     approval_count += 1;
                     assert_eq!(req.name, "write_file");
+                    assert_eq!(req.grant_key, "edit");
+                    assert_eq!(req.grant_pattern, "*");
                     if approval_count == 1 {
                         ApprovalDecision::Deny
                     } else {
-                        ApprovalDecision::AllowSessionAuto
+                        ApprovalDecision::AllowAlways
                     }
                 },
             )
             .await
             .unwrap();
 
+        // 第 3 次 write_file 命中会话同类放行，不再弹窗
         assert_eq!(approval_count, 2);
+        assert_eq!(granted_events, vec!["edit(*)"]);
         assert!(!dir.join("blocked.txt").exists());
-        assert_eq!(fs::read_to_string(dir.join("allowed.txt")).unwrap(), "yes");
-        assert_eq!(agent.mode(), AgentMode::Auto);
+        assert_eq!(fs::read_to_string(dir.join("allowed1.txt")).unwrap(), "yes1");
+        assert_eq!(fs::read_to_string(dir.join("allowed2.txt")).unwrap(), "yes2");
+        assert_eq!(agent.mode(), AgentMode::Build);
 
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
-    async fn plan_mode_blocks_writes_and_worker_subagent_and_switch_model_works() {
-        let dir = make_temp_dir("plan_swap");
+    async fn plan_mode_allows_plan_file_asks_bash_blocks_source_and_injects_build_handoff() {
+        let dir = make_temp_dir("plan_handoff");
         let mock = MockLlm::with_stream(vec![
             Ok(ChatOutcome {
                 message: Message {
@@ -1540,11 +1900,28 @@ mod tests {
                     reasoning_content: None,
                     tool_calls: Some(vec![
                         ToolCall {
-                            id: "call_plan".into(),
+                            id: "call_src".into(),
                             kind: "function".into(),
                             function: FunctionCall {
                                 name: "write_file".into(),
                                 arguments: r#"{"path":"nope.txt","content":"x"}"#.into(),
+                            },
+                        },
+                        ToolCall {
+                            id: "call_plan_doc".into(),
+                            kind: "function".into(),
+                            function: FunctionCall {
+                                name: "write_file".into(),
+                                arguments: r##"{"path":".happycode/plans/auth.md","content":"# Auth Plan\n"}"##
+                                    .into(),
+                            },
+                        },
+                        ToolCall {
+                            id: "call_bash".into(),
+                            kind: "function".into(),
+                            function: FunctionCall {
+                                name: "bash".into(),
+                                arguments: r#"{"command":"echo plan_check"}"#.into(),
                             },
                         },
                         ToolCall {
@@ -1561,7 +1938,11 @@ mod tests {
                 usage: None,
             }),
             Ok(ChatOutcome {
-                message: Message::assistant("仅给出规划。"),
+                message: Message::assistant("规划已写入 .happycode/plans/auth.md。"),
+                usage: None,
+            }),
+            Ok(ChatOutcome {
+                message: Message::assistant("已按计划开始实施。"),
                 usage: None,
             }),
         ]);
@@ -1575,29 +1956,61 @@ mod tests {
         let cancel = CancellationToken::new();
 
         let mut tool_outputs = Vec::new();
+        let mut bash_approvals = 0usize;
         agent
             .run_turn(
-                "写个文件",
+                "制定 auth 方案",
                 &cancel,
                 |event| {
                     if let AgentEvent::ToolResult { output, .. } = event {
                         tool_outputs.push(output.to_string());
                     }
                 },
-                |_| ApprovalDecision::AllowOnce,
+                |req| {
+                    assert_eq!(req.name, "bash");
+                    assert_eq!(req.grant_key, "bash");
+                    assert_eq!(req.grant_pattern, "echo *");
+                    bash_approvals += 1;
+                    ApprovalDecision::AllowOnce
+                },
             )
             .await
             .unwrap();
+
         assert!(!dir.join("nope.txt").exists());
-        assert_eq!(tool_outputs.len(), 2);
-        assert!(tool_outputs[0].starts_with("Error:"));
-        assert!(tool_outputs[1].contains("禁止启动可写 worker 子代理"));
+        assert!(dir.join(".happycode/plans/auth.md").is_file());
+        assert_eq!(agent.active_plan_file(), Some(".happycode/plans/auth.md"));
+        assert_eq!(bash_approvals, 1);
+        assert_eq!(tool_outputs.len(), 4);
+        assert!(tool_outputs[0].contains("权限拒绝（plan 模式）"));
+        assert!(tool_outputs[1].contains("已新建 .happycode/plans/auth.md"));
+        assert!(tool_outputs[2].contains("plan_check"));
+        assert!(tool_outputs[3].contains("禁止启动可写 worker 子代理"));
+
+        // 从 plan 切换至 build 后，下一轮应注入含计划文件路径的切换提醒
+        agent.set_mode(AgentMode::Build);
+        agent
+            .run_turn("开始实现", &cancel, |_| {}, |_| ApprovalDecision::Deny)
+            .await
+            .unwrap();
+        let handoff_user_msg = agent
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .and_then(|m| m.content.as_deref())
+            .unwrap();
+        assert!(handoff_user_msg.starts_with("开始实现"));
+        assert!(handoff_user_msg.contains("<system-reminder>"));
+        assert!(handoff_user_msg.contains("模式已从 plan 切换为 build"));
+        assert!(handoff_user_msg.contains(".happycode/plans/auth.md"));
 
         agent.switch_model(
             LlmTarget {
                 endpoint: "https://example.com/v1/chat/completions".into(),
                 api_key: "sk-new".into(),
                 model: "deepseek-v4-pro".into(),
+                reasoning_effort: None,
             },
             ModelLimits {
                 context_window: 200_000,
@@ -1645,7 +2058,7 @@ mod tests {
                 }),
             ],
             vec![Ok(ChatOutcome {
-                message: Message::assistant("## 1. 用户核心目标与硬约束\n保留 Auto 模式。"),
+                message: Message::assistant("## 1. 用户核心目标与硬约束\n保留 Build 模式。"),
                 usage: None,
             })],
         );
@@ -1656,7 +2069,7 @@ mod tests {
 
         agent
             .run_turn(
-                "请读一下 a.txt，注意保持 Auto 模式",
+                "请读一下 a.txt，注意保持 Build 模式",
                 &cancel,
                 |_| {},
                 |_| ApprovalDecision::AllowOnce,
@@ -1665,7 +2078,7 @@ mod tests {
             .unwrap();
 
         let compacted = agent
-            .compact(Some("保留 Auto 模式"), &cancel)
+            .compact(Some("保留 Build 模式"), &cancel)
             .await
             .unwrap()
             .expect("手动 compact 应生成压缩结果");
@@ -1677,12 +2090,171 @@ mod tests {
                 .content
                 .as_deref()
                 .unwrap()
-                .contains("请读一下 a.txt，注意保持 Auto 模式")
+                .contains("请读一下 a.txt，注意保持 Build 模式")
         );
 
         let (_, _, restored) = SessionStore::open_existing(sessions_dir, "sess_compact").unwrap();
         assert_eq!(restored.len(), 2);
         assert!(compact::is_compaction_summary(&restored[0]));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagents_cannot_escape_read_only_or_deny_permissions() {
+        let dir = make_temp_dir("subagent_perms");
+
+        struct SubEscapeMock;
+        impl LlmClient for SubEscapeMock {
+            async fn chat_stream(
+                &self,
+                session_id: &str,
+                messages: &[Message],
+                tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                if session_id.ends_with("-sub-1") {
+                    // research 子代理不应暴露 write_file / bash
+                    assert!(tools.iter().all(|t| ToolBox::is_read_only_tool(&t.function.name)));
+                    if messages.len() == 2 {
+                        return Ok(ChatOutcome {
+                            message: Message {
+                                role: "assistant".into(),
+                                content: None,
+                                reasoning_content: None,
+                                tool_calls: Some(vec![ToolCall {
+                                    id: "sub_write".into(),
+                                    kind: "function".into(),
+                                    function: FunctionCall {
+                                        name: "write_file".into(),
+                                        arguments: r#"{"path":".happycode/plans/sneak.md","content":"x"}"#
+                                            .into(),
+                                    },
+                                }]),
+                                tool_call_id: None,
+                            },
+                            usage: None,
+                        });
+                    }
+                    let tool_reply = messages.last().and_then(|m| m.content.as_deref()).unwrap_or("");
+                    return Ok(ChatOutcome {
+                        message: Message::assistant(format!("research_saw: {tool_reply}")),
+                        usage: None,
+                    });
+                }
+
+                if session_id.ends_with("-sub-2") {
+                    if messages.len() == 2 {
+                        return Ok(ChatOutcome {
+                            message: Message {
+                                role: "assistant".into(),
+                                content: None,
+                                reasoning_content: None,
+                                tool_calls: Some(vec![ToolCall {
+                                    id: "worker_rm".into(),
+                                    kind: "function".into(),
+                                    function: FunctionCall {
+                                        name: "bash".into(),
+                                        arguments: r#"{"command":"rm -rf something"}"#.into(),
+                                    },
+                                }]),
+                                tool_call_id: None,
+                            },
+                            usage: None,
+                        });
+                    }
+                    let tool_reply = messages.last().and_then(|m| m.content.as_deref()).unwrap_or("");
+                    return Ok(ChatOutcome {
+                        message: Message::assistant(format!("worker_saw: {tool_reply}")),
+                        usage: None,
+                    });
+                }
+
+                // 主代理依次派发 research 与 worker 子代理
+                if messages.len() == 2 {
+                    Ok(ChatOutcome {
+                        message: Message {
+                            role: "assistant".into(),
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: Some(vec![
+                                ToolCall {
+                                    id: "call_r".into(),
+                                    kind: "function".into(),
+                                    function: FunctionCall {
+                                        name: "spawn_subagent".into(),
+                                        arguments: r#"{"prompt":"尝试越权写计划","role":"research"}"#
+                                            .into(),
+                                    },
+                                },
+                                ToolCall {
+                                    id: "call_w".into(),
+                                    kind: "function".into(),
+                                    function: FunctionCall {
+                                        name: "spawn_subagent".into(),
+                                        arguments: r#"{"prompt":"尝试绕过 rm deny","role":"worker"}"#
+                                            .into(),
+                                    },
+                                },
+                            ]),
+                            tool_call_id: None,
+                        },
+                        usage: None,
+                    })
+                } else {
+                    Ok(ChatOutcome {
+                        message: Message::assistant("完成权限隔离验证。"),
+                        usage: None,
+                    })
+                }
+            }
+
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+        }
+
+        let permission: PermissionConfig = toml::from_str(
+            r#"
+            [bash]
+            "rm *" = "deny"
+            "#,
+        )
+        .unwrap();
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let options = AgentOptions {
+            mode: AgentMode::Build,
+            permission,
+            ..AgentOptions::default()
+        };
+        let mut agent = Agent::new(SubEscapeMock, tools, options, None, Vec::new());
+        let cancel = CancellationToken::new();
+
+        let mut results = Vec::new();
+        agent
+            .run_turn(
+                "验证子代理权限",
+                &cancel,
+                |event| {
+                    if let AgentEvent::ToolResult { output, .. } = event {
+                        results.push(output.to_string());
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+
+        assert!(!dir.join(".happycode/plans/sneak.md").exists());
+        assert_eq!(results.len(), 2);
+        assert!(results[0].contains("只读调研子代理（research）禁止调用非只读工具"), "{results:?}");
+        assert!(results[1].contains("权限规则拒绝"), "{results:?}");
 
         fs::remove_dir_all(dir).unwrap();
     }

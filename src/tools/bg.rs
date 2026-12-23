@@ -364,7 +364,7 @@ struct BgKillArgs {
     task_id: String,
 }
 
-/// 生成 `bash_bg` 工具在 Ask 模式下的执行前摘要
+/// 生成 `bash_bg` 工具在触发审批时的执行前摘要
 pub(super) fn preview_bash_bg(arguments_json: &str) -> Option<String> {
     let args: BashBgArgs = serde_json::from_str(arguments_json).ok()?;
     let command = args.command.trim();
@@ -374,7 +374,7 @@ pub(super) fn preview_bash_bg(arguments_json: &str) -> Option<String> {
     Some(format!("后台启动命令：{command}"))
 }
 
-/// 生成 `bg_kill` 工具在 Ask 模式下的执行前摘要
+/// 生成 `bg_kill` 工具在触发审批时的执行前摘要
 pub(super) fn preview_bg_kill(arguments_json: &str) -> Option<String> {
     let args: BgKillArgs = serde_json::from_str(arguments_json).ok()?;
     let task_id = args.task_id.trim();
@@ -382,6 +382,25 @@ pub(super) fn preview_bg_kill(arguments_json: &str) -> Option<String> {
         return None;
     }
     Some(format!("终止后台任务：{task_id}"))
+}
+
+/// 生成 `bg_status` 工具在触发审批时的执行前摘要
+pub(super) fn preview_bg_status(arguments_json: &str) -> Option<String> {
+    let args: BgStatusArgs = if arguments_json.trim().is_empty() {
+        BgStatusArgs {
+            task_id: None,
+            tail_lines: None,
+        }
+    } else {
+        serde_json::from_str(arguments_json).ok()?
+    };
+    let target = args
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+    Some(format!("查询后台任务：{target}"))
 }
 
 impl ToolBox {

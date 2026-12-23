@@ -1,28 +1,53 @@
 mod agent;
 mod commands;
 mod compact;
+mod composer;
 mod config;
+mod inbox;
+mod input;
 mod llm;
 mod logging;
+mod models;
+mod permission;
+mod screen;
 mod session;
+mod status;
+mod style;
 mod tools;
 mod ui;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
+use std::pin::pin;
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentEvent, AgentOptions};
-use crate::commands::CommandRegistry;
-use crate::config::{CliOverrides, Config, DEFAULT_CONTEXT_WINDOW};
-use crate::llm::{LlmTarget, ModelLimits, OpenAiClient, is_cancelled_error};
+use crate::commands::{BUILTINS, CommandRegistry};
+use crate::composer::Draft;
+use crate::config::{CliOverrides, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_EFFORT};
+use crate::inbox::{Inbox, SendMode};
+use crate::input::{InputBox, MenuItem};
+use crate::llm::{LlmClient, LlmTarget, ModelLimits, OpenAiClient, is_cancelled_error};
+use crate::models::{EffortSource, EffortSupport, ModelCatalog, REASONING_EFFORTS};
+use crate::permission::{AgentMode, ApprovalDecision, PLAN_GLOB_PATTERN};
+use crate::screen::{KEY_POLL, Screen, TICK};
 use crate::session::{SessionStore, default_sessions_dir, generate_session_id};
-use crate::tools::{AgentMode, ToolBox};
-use crate::ui::{ApprovalDecision, StreamRenderer, WelcomeInfo};
+use crate::status::StatusInfo;
+use crate::style::{format_tokens, shorten_home};
+use crate::tools::ToolBox;
+use crate::ui::{Notice, StreamRenderer, WelcomeInfo};
+
+/// 接口没有声明容量时的兜底值
+const DEFAULT_LIMITS: ModelLimits = ModelLimits {
+    context_window: DEFAULT_CONTEXT_WINDOW,
+    max_output: None,
+};
+/// 尚未查询过模型目录
+static NO_CATALOG: ModelCatalog = ModelCatalog::EMPTY;
 
 /// 极简 Rust 命令行 Coding Agent（全局命令 `hac`）
 #[derive(Parser, Debug)]
@@ -32,9 +57,9 @@ struct Cli {
     #[arg(short = 'p', long)]
     prompt: Option<String>,
 
-    /// 工作模式：auto（默认自动执行）、plan（只读规划）、ask（写入与命令前审批）
-    #[arg(long, default_value = "auto")]
-    mode: String,
+    /// 权限模式：build（默认构建执行）、plan（规划模式：源码禁写、可写 .happycode/plans/*.md、bash 需审批）
+    #[arg(long)]
+    mode: Option<String>,
 
     /// 指定配置文件路径（覆盖默认 config.toml 与 ~/.happycode/config.toml）
     #[arg(short = 'c', long)]
@@ -57,45 +82,60 @@ struct Cli {
 async fn main() {
     let _log_guard = logging::init_file_logging();
     if let Err(err) = run(_log_guard.as_ref().map(|g| g.log_dir.clone())).await {
-        eprintln!("\n[错误] {err:#}");
+        eprintln!("\n错误：{err:#}");
         std::process::exit(1);
     }
 }
 
 async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     let cli = Cli::parse();
-    let initial_mode = AgentMode::parse(&cli.mode).ok_or_else(|| {
-        anyhow::anyhow!(
-            "无效的工作模式 `{}`，可选值：auto、plan、ask",
-            cli.mode
-        )
-    })?;
+    let cli_mode = match cli.mode.as_deref() {
+        Some(raw) => Some(AgentMode::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!("无效的权限模式 `{raw}`，可选值：build、plan")
+        })?),
+        None => None,
+    };
 
     let overrides = CliOverrides {
         config: cli.config,
         model: cli.model,
         base_url: cli.base_url,
+        mode: cli_mode,
     };
 
-    let config = Config::load(&overrides)?;
+    let mut config = Config::load(&overrides)?;
+    let initial_mode = config.mode;
     let client = OpenAiClient::new(&config)?;
     let tools = ToolBox::new(config.work_dir.clone())?;
     let commands = CommandRegistry::load(tools.root());
     let sessions_dir = default_sessions_dir();
 
     // 优先使用显式配置窗口，否则从接口 `/models` 自动探测（含最大输出预留），失败退回默认 128k
+    let mut catalog = None;
     let model_limits = match config.context_window {
         Some(w) => ModelLimits {
             context_window: w,
             max_output: None,
         },
-        None => client.fetch_model_limits().await.unwrap_or(ModelLimits {
-            context_window: DEFAULT_CONTEXT_WINDOW,
-            max_output: None,
-        }),
+        None => {
+            let target = client.active_target();
+            let fetched = client.fetch_models(&target).await.unwrap_or_default();
+            catalog
+                .insert(fetched)
+                .limits(&config.model)
+                .unwrap_or(DEFAULT_LIMITS)
+        }
     };
-    let context_window = model_limits.context_window;
-
+    // 接口明确说明不支持的思考等级不发送，以免每次请求都报错
+    let mut effort_notice = None;
+    if let (Some(effort), Some(catalog)) = (&config.reasoning_effort, &catalog) {
+        let support = EffortSupport::resolve(catalog, &config.model);
+        if support.source == EffortSource::Endpoint && !support.allows(effort) {
+            effort_notice = Some(unsupported_effort_text(&config.model, effort));
+            client.set_reasoning_effort(None);
+            config.reasoning_effort = None;
+        }
+    }
     let (store, restored_messages, resumed_notice) = match cli.resume.as_deref() {
         Some("latest") => {
             match SessionStore::find_latest_session_id(&sessions_dir, Some(tools.root()))? {
@@ -145,6 +185,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     let options = AgentOptions {
         model_limits,
         mode: initial_mode,
+        permission: config.permission.clone(),
         project_guide: config.project_guide.clone(),
         session_id: Some(store.session_id().to_string()),
     };
@@ -156,15 +197,17 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     if let Some(prompt_arg) = cli.prompt {
         let mut agent = Agent::new(client, tools, options, Some(store), restored_messages);
         let full_prompt = compose_headless_prompt(&prompt_arg, &commands)?;
+        if let Some(text) = effort_notice {
+            eprintln!("{}", ui::format_notice(use_color, Notice::Warn, &text));
+        }
         return run_headless(&mut agent, &full_prompt, use_color).await;
     }
 
+    let screen = Screen::new(use_color);
+    let notice = |kind, text: &str| ui::print_notice(use_color, kind, text);
     ui::print_welcome(
         &WelcomeInfo {
             version: env!("CARGO_PKG_VERSION"),
-            model: &active_model_label,
-            context_window,
-            mode: initial_mode,
             work_dir: &work_dir,
             session_id: store.session_id(),
             config_path: config.config_path.as_deref(),
@@ -173,21 +216,58 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             custom_command_count: commands.list().len(),
             log_dir: log_dir.as_deref(),
         },
+        screen.cols(),
         use_color,
     );
 
+    if let Some(text) = effort_notice {
+        notice(Notice::Warn, &text);
+    }
+
     let mut current_model = active_model_label;
+    // 当前模型在配置中的名称（预设别名或模型 ID）与接口地址
+    let mut current_name = config.model_name.clone();
+    let mut current_base_url = config.base_url.clone();
     let mut agent = Agent::new(client, tools, options, Some(store), restored_messages);
-    let mut rl = DefaultEditor::new()?;
+    let mut current_effort = config.reasoning_effort.clone();
+    let mut send_mode = config.send_mode;
+    let mut input_box = InputBox::new(Vec::new(), agent.mode(), use_color)?;
+    // 运行期间发出的内容：可立刻送达的由 Agent 取走，其余在两轮之间按顺序处理
+    let inbox = screen.inbox();
+    agent.set_inbox(inbox.clone());
+    let mut draft = Draft::default();
 
     loop {
-        let input = match rl.readline(ui::format_prompt(agent.mode())) {
-            Ok(line) => line,
-            Err(ReadlineError::Interrupted) => {
-                println!("^C");
-                continue;
+        let support =
+            EffortSupport::resolve(catalog.as_ref().unwrap_or(&NO_CATALOG), &current_model);
+        let effort_options = effort_items(&support, current_effort.as_deref());
+        input_box.set_menu(menu_items(&commands, send_mode, &effort_options));
+
+        let mut status = StatusInfo {
+            model: current_model.clone(),
+            reasoning_effort: current_effort.clone(),
+            used_tokens: agent.estimated_context_tokens(),
+            context_window: agent.context_window(),
+            mode: agent.mode(),
+            work_dir: work_dir.clone(),
+        };
+        let queued = inbox.pop_front();
+        let from_queue = queued.is_some();
+        let input = match queued.map_or_else(
+            || input_box.read_line(&status, &std::mem::take(&mut draft)),
+            Ok,
+        ) {
+            Ok(line) if from_queue => {
+                println!("\n{}", ui::format_user_input(use_color, &line));
+                line
             }
-            Err(ReadlineError::Eof) => {
+            Ok(line) => {
+                // 输入期间可能通过 Tab / Shift+Tab 切换了模式，立刻同步给 Agent 与底栏状态
+                agent.set_mode(input_box.mode());
+                status.mode = agent.mode();
+                line
+            }
+            Err(ReadlineError::Eof | ReadlineError::Interrupted) => {
                 println!("再见！");
                 break;
             }
@@ -198,7 +278,10 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let _ = rl.add_history_entry(trimmed);
+        // 运行期间发出的内容在发出时已记入历史
+        if !from_queue {
+            input_box.add_history(trimmed);
+        }
 
         if matches!(trimmed, "/exit" | "/quit" | "exit" | "quit") {
             println!("再见！");
@@ -211,32 +294,34 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                 SessionStore::create(sessions_dir.clone(), new_id, &work_dir, &current_model)?;
             let shown_id = new_store.session_id().to_string();
             agent.clear_history(Some(new_store));
-            println!("(已开启新会话：{shown_id})\n");
+            notice(Notice::Done, &format!("已开启新会话 {shown_id}"));
             continue;
         }
 
         if trimmed == "/sessions" {
             let list = SessionStore::list_sessions(&sessions_dir, Some(&work_dir), 10)?;
             if list.is_empty() {
-                println!("(当前目录暂无已保存会话；发送第一条消息后将自动写入 ~/.happycode/sessions/)\n");
+                notice(Notice::Info, "当前目录还没有历史会话，发送第一条消息后会自动保存");
             } else {
-                println!("当前目录最近会话（使用 `hac --resume <ID>` 恢复）：");
-                for item in list {
-                    let mark = if item.session_id == agent.session_id() {
-                        "*"
-                    } else {
-                        " "
-                    };
-                    let preview = if item.preview.is_empty() {
-                        "(暂无对话)".to_string()
-                    } else {
-                        item.preview
-                    };
-                    println!(
-                        " {mark} {}  [{} 条消息]  {}",
-                        item.session_id, item.message_count, preview
-                    );
-                }
+                ui::print_section(use_color, "最近会话，用 hac --resume <ID> 恢复");
+                let rows: Vec<_> = list
+                    .into_iter()
+                    .map(|item| {
+                        let current = if item.session_id == agent.session_id() {
+                            "当前 · "
+                        } else {
+                            ""
+                        };
+                        let preview = if item.preview.is_empty() {
+                            "暂无对话"
+                        } else {
+                            &item.preview
+                        };
+                        let desc = format!("{current}{} 条 · {preview}", item.message_count);
+                        (item.session_id, desc)
+                    })
+                    .collect();
+                ui::print_rows(use_color, screen.cols(), &rows);
                 println!();
             }
             continue;
@@ -245,19 +330,21 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         if trimmed == "/commands" {
             let list = commands.list();
             if list.is_empty() {
-                println!(
-                    "(尚未发现自定义命令；可在 `.happycode/commands/<名称>.md` 或 `~/.happycode/commands/<名称>.md` 新建模板，支持 `$ARGUMENTS` 占位符)\n"
+                notice(
+                    Notice::Info,
+                    "还没有自定义命令，可新建 .happycode/commands/<名称>.md（支持 $ARGUMENTS 占位符）",
                 );
             } else {
-                println!("可用自定义快捷命令：");
-                for cmd in list {
-                    println!(
-                        "  /{:<14} {}  ({})",
-                        cmd.name,
-                        cmd.description,
-                        ui::shorten_home(&cmd.source_path)
-                    );
-                }
+                ui::print_section(use_color, "自定义命令");
+                let rows: Vec<_> = list
+                    .into_iter()
+                    .map(|cmd| {
+                        let desc =
+                            format!("{} · {}", cmd.description, shorten_home(&cmd.source_path));
+                        (format!("/{}", cmd.name), desc)
+                    })
+                    .collect();
+                ui::print_rows(use_color, screen.cols(), &rows);
                 println!();
             }
             continue;
@@ -266,15 +353,49 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         if trimmed == "/mode" || trimmed.starts_with("/mode ") {
             let arg = trimmed.strip_prefix("/mode").unwrap_or("").trim();
             if arg.is_empty() {
-                println!(
-                    "当前工作模式：{}（可选：`/mode auto` 自动执行 | `/mode plan` 只读规划 | `/mode ask` 写入与命令前审批）\n",
-                    agent.mode().as_str()
+                ui::print_section(
+                    use_color,
+                    &format!("权限模式，当前 {}（输入时按 Tab / Shift+Tab 也可切换）", agent.mode().as_str()),
                 );
+                let mode_rows = [
+                    (
+                        "/mode build".to_string(),
+                        "构建执行（默认放行读写与命令，受 config.toml 规则约束）".to_string(),
+                    ),
+                    (
+                        "/mode plan".to_string(),
+                        format!("规划模式（源码禁写，可写 {PLAN_GLOB_PATTERN}，bash 需审批）"),
+                    ),
+                ];
+                ui::print_rows(use_color, screen.cols(), &mode_rows);
+
+                ui::print_section(use_color, "当前模式权限策略");
+                ui::print_rows(use_color, screen.cols(), &agent.describe_permissions());
+
+                if let Some(plan_file) = agent.active_plan_file() {
+                    ui::print_section(use_color, "当前活跃计划文档");
+                    ui::print_rows(
+                        use_color,
+                        screen.cols(),
+                        &[(plan_file.to_string(), "切换至 build 模式时自动提醒执行".to_string())],
+                    );
+                }
+
+                let grants = agent.session_grants();
+                if !grants.is_empty() {
+                    ui::print_section(use_color, "本会话动态放行");
+                    let rows: Vec<_> = grants
+                        .into_iter()
+                        .map(|g| (g.key.clone(), g.pattern.clone()))
+                        .collect();
+                    ui::print_rows(use_color, screen.cols(), &rows);
+                }
+                println!();
             } else if let Some(next_mode) = AgentMode::parse(arg) {
                 agent.set_mode(next_mode);
-                println!("已切换工作模式为：{}\n", next_mode.as_str());
+                notice(Notice::Done, &format!("已切换为 {} 模式", next_mode.as_str()));
             } else {
-                println!("未知模式 `{arg}`，可选值：auto、plan、ask\n");
+                notice(Notice::Fail, &format!("未知权限模式 {arg}，可选 build、plan"));
             }
             continue;
         }
@@ -282,94 +403,228 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         if trimmed == "/model" || trimmed.starts_with("/model ") {
             let arg = trimmed.strip_prefix("/model").unwrap_or("").trim();
             if arg.is_empty() {
-                println!(
-                    "当前模型：{current_model}（窗口预算 {}）",
-                    ui::format_tokens(agent.context_window())
-                );
+                ui::print_section(use_color, &format!("模型，当前 {current_model}"));
                 if config.models.is_empty() {
-                    println!(
-                        "未在 config.toml 配置 `[models.*]` 预设；可直接输入 `/model <模型名>` 临时切换。\n"
-                    );
+                    println!("  /model <模型名> 可临时切换；在 config.toml 添加 [models.*] 可保存预设");
                 } else {
-                    println!("已配置模型预设（使用 `/model <别名或模型名>` 热切换）：");
-                    for (alias, profile) in &config.models {
-                        println!(
-                            "  {:<12} -> {}  (窗口 {})",
-                            alias,
-                            profile.model,
-                            ui::format_tokens(profile.context_window)
-                        );
-                    }
-                    println!();
+                    let rows: Vec<_> = config
+                        .models
+                        .iter()
+                        .map(|(alias, profile)| {
+                            let window = format_tokens(profile.context_window);
+                            let desc = format!("{} · 上下文 {window}", profile.model);
+                            (format!("/model {alias}"), desc)
+                        })
+                        .collect();
+                    ui::print_rows(use_color, screen.cols(), &rows);
                 }
+                println!();
             } else {
                 let profile = config.resolve_model(arg);
-                let target = LlmTarget {
+                let mut target = LlmTarget {
                     endpoint: profile.chat_completions_url(),
                     api_key: profile.api_key.clone(),
                     model: profile.model.clone(),
+                    reasoning_effort: None,
                 };
-                agent.switch_model(
-                    target,
-                    ModelLimits {
-                        context_window: profile.context_window,
+                if profile.base_url != current_base_url {
+                    catalog = None;
+                }
+                let catalog = load_catalog(&mut catalog, agent.client(), &target).await;
+
+                // 新模型不支持原来的思考等级时改用接口默认值，不改动已保存的等级
+                let support = EffortSupport::resolve(catalog, &profile.model);
+                let (effort, unsupported) = match profile.reasoning_effort.clone() {
+                    Some(effort) if !support.allows(&effort) => (None, Some(effort)),
+                    effort => (effort, None),
+                };
+                target.reasoning_effort = effort.clone();
+                let limits = match config.window_for(arg) {
+                    Some(context_window) => ModelLimits {
+                        context_window,
                         max_output: None,
                     },
-                );
+                    None => catalog.limits(&profile.model).unwrap_or(DEFAULT_LIMITS),
+                };
+                agent.switch_model(target, limits);
                 current_model = profile.model.clone();
-                println!(
-                    "已热切换模型为：{}（接口 {}，窗口预算 {}，保留当前会话历史）\n",
-                    profile.model,
-                    profile.base_url,
-                    ui::format_tokens(profile.context_window)
+                current_name = arg.to_string();
+                current_base_url = profile.base_url.clone();
+                current_effort = effort;
+
+                // 接口没有列出的模型多半是笔误，保存后会影响下次启动
+                let listed = config.models.contains_key(arg)
+                    || catalog.is_empty()
+                    || catalog.contains(&profile.model);
+                let switched = format!("已切换为 {}（{}）", profile.model, profile.base_url);
+                if !listed {
+                    notice(
+                        Notice::Warn,
+                        &format!("{switched}，但接口的模型列表里没有它，仅本次有效"),
+                    );
+                } else {
+                    match config.save_model(arg, &profile) {
+                        Ok(Some(path)) => notice(
+                            Notice::Done,
+                            &format!("{switched}，已保存到 {}", shorten_home(&path)),
+                        ),
+                        Ok(None) => notice(
+                            Notice::Done,
+                            &format!("{switched}，它不在默认接口上，仅本次有效"),
+                        ),
+                        Err(err) => notice(
+                            Notice::Warn,
+                            &format!("{switched}，但保存失败，仅本次有效：{err:#}"),
+                        ),
+                    }
+                }
+                if let Some(effort) = unsupported {
+                    notice(Notice::Warn, &unsupported_effort_text(&profile.model, &effort));
+                }
+            }
+            continue;
+        }
+
+        if trimmed == "/effort" || trimmed.starts_with("/effort ") {
+            let arg = trimmed
+                .strip_prefix("/effort")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let target = agent.client().active_target();
+            let catalog = load_catalog(&mut catalog, agent.client(), &target).await;
+            let support = EffortSupport::resolve(catalog, &current_model);
+
+            if support.levels.is_empty() {
+                notice(Notice::Info, &format!("{current_model} 没有可调的思考等级"));
+            } else if arg.is_empty() {
+                if support.source == EffortSource::Unknown {
+                    notice(
+                        Notice::Info,
+                        &format!("接口没有说明 {current_model} 支持哪些思考等级，以下是常见取值"),
+                    );
+                }
+                if draft.is_empty() && input_box.can_show_menu() {
+                    // 直接打开选项菜单
+                    draft = Draft::from("/effort ".to_string());
+                } else {
+                    ui::print_section(use_color, &format!("{current_model} 的思考等级"));
+                    let rows: Vec<_> = effort_items(&support, current_effort.as_deref())
+                        .into_iter()
+                        .map(|item| (item.command, item.summary))
+                        .collect();
+                    ui::print_rows(use_color, screen.cols(), &rows);
+                    println!();
+                }
+            } else if arg == DEFAULT_EFFORT || support.allows(&arg) {
+                current_effort = (arg != DEFAULT_EFFORT).then_some(arg);
+                agent.set_reasoning_effort(current_effort.clone());
+                let label = current_effort.as_deref().unwrap_or("接口默认");
+                match config.save_effort(&current_name, current_effort.clone()) {
+                    Ok(path) => notice(
+                        Notice::Done,
+                        &format!("思考等级已设为 {label}，已保存到 {}", shorten_home(&path)),
+                    ),
+                    Err(err) => notice(
+                        Notice::Warn,
+                        &format!("思考等级已设为 {label}，但保存失败，仅本次有效：{err:#}"),
+                    ),
+                }
+            } else {
+                notice(
+                    Notice::Fail,
+                    &format!(
+                        "{current_model} 不支持 {arg}，可选 {}、{DEFAULT_EFFORT}",
+                        support.levels.join("、")
+                    ),
                 );
             }
             continue;
         }
 
+        if trimmed == "/config" || trimmed.starts_with("/config ") {
+            let arg = trimmed.strip_prefix("/config").unwrap_or("").trim();
+            let choice = arg.strip_prefix("send ").and_then(SendMode::parse);
+            if let Some(mode) = choice {
+                send_mode = mode;
+                let label = send_mode.label();
+                match config.save_send_mode(send_mode) {
+                    Ok(path) => notice(
+                        Notice::Done,
+                        &format!("运行时发送方式已设为{label}，已保存到 {}", shorten_home(&path)),
+                    ),
+                    Err(err) => notice(
+                        Notice::Warn,
+                        &format!("运行时发送方式已设为{label}，仅本次有效：{err:#}"),
+                    ),
+                }
+            } else if !arg.is_empty() {
+                notice(
+                    Notice::Fail,
+                    &format!("未知设置 {arg}，可选 send now（立刻发出）、send queue（排队）"),
+                );
+            } else if draft.is_empty() && input_box.can_show_menu() {
+                // 直接打开选项菜单
+                draft = Draft::from("/config ".to_string());
+            } else {
+                ui::print_section(use_color, "运行时发送方式");
+                let rows: Vec<_> = send_mode_items(send_mode)
+                    .into_iter()
+                    .map(|item| (item.command, item.summary))
+                    .collect();
+                ui::print_rows(use_color, screen.cols(), &rows);
+                println!();
+            }
+            continue;
+        }
+
         if trimmed == "/help" {
-            print_help(&agent, &current_model, &commands);
+            print_help(use_color, screen.cols(), &commands);
             continue;
         }
 
         if trimmed == "/compact" || trimmed.starts_with("/compact ") {
             let focus = trimmed.strip_prefix("/compact").unwrap_or("").trim();
             let focus_opt = if focus.is_empty() { None } else { Some(focus) };
-            println!("\n… 正在压缩上下文（按 Ctrl+C 可取消）");
-
             let cancel = CancellationToken::new();
             let sig_task = spawn_ctrl_c_watcher(cancel.clone());
-            let res = agent.compact(focus_opt, &cancel).await;
+            let live = screen.begin(status, "正在压缩上下文", std::mem::take(&mut draft));
+            let res = with_live(&screen, agent.compact(focus_opt, &cancel), |line| {
+                accept_line(&mut input_box, &inbox, line, send_mode, &commands);
+            })
+            .await;
+            draft = live.finish();
             sig_task.abort();
 
             match res {
-                Ok(Some(info)) => {
-                    println!(
-                        "[压缩完成] 已摘要 {} 条旧消息，保留 {} 条近期消息；估算上下文 {} -> {}（已读 {} / 已改 {} 文件）\n",
+                Ok(Some(info)) => notice(
+                    Notice::Done,
+                    &format!(
+                        "上下文已压缩 {} → {}：摘要 {} 条旧消息，保留 {} 条（涉及读取 {} / 修改 {} 个文件）",
+                        format_tokens(info.before_tokens),
+                        format_tokens(info.after_tokens),
                         info.summarized_count,
                         info.kept_count,
-                        ui::format_tokens(info.before_tokens),
-                        ui::format_tokens(info.after_tokens),
                         info.read_files.len(),
                         info.modified_files.len(),
-                    );
-                }
-                Ok(None) => {
-                    println!("(当前对话较短，暂无可压缩的历史内容)\n");
-                }
+                    ),
+                ),
+                Ok(None) => notice(Notice::Info, "对话还很短，没有可压缩的内容"),
                 Err(err) if is_cancelled_error(&err) => {
-                    println!("[已取消压缩，原对话历史保持不变]\n");
+                    notice(Notice::Warn, "已取消压缩，对话历史不变");
                 }
-                Err(err) => {
-                    eprintln!("[压缩失败] {err:#}（原对话历史保持不变）\n");
-                }
+                Err(err) => notice(Notice::Fail, &format!("压缩失败，对话历史不变：{err:#}")),
             }
             continue;
         }
 
         // 检查是否命中 `.happycode/commands/*.md` 自定义快捷命令
         let prompt_to_send = if let Some(expanded) = expand_if_custom_command(trimmed, &commands) {
-            println!("  (已展开自定义命令 `{}`)", trimmed.split_whitespace().next().unwrap_or(trimmed));
+            let name = trimmed.split_whitespace().next().unwrap_or(trimmed);
+            println!(
+                "{}",
+                ui::format_notice(use_color, Notice::Info, &format!("已展开自定义命令 {name}"))
+            );
             expanded
         } else {
             trimmed.to_string()
@@ -377,30 +632,176 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
 
         let cancel = CancellationToken::new();
         let sig_task = spawn_ctrl_c_watcher(cancel.clone());
-        let mut renderer = StreamRenderer::new(use_color, false);
+        let live = screen.begin(status, "思考中", std::mem::take(&mut draft));
+        let mut renderer = StreamRenderer::new(screen.clone(), use_color, false);
 
-        let turn_res = agent
-            .run_turn(
+        let turn_res = with_live(
+            &screen,
+            agent.run_turn(
                 &prompt_to_send,
                 &cancel,
                 |event| dispatch_event(&mut renderer, event),
-                |req| ui::prompt_approval(req.name, req.preview),
-            )
-            .await;
+                |req| {
+                    ui::prompt_approval(
+                        &mut screen.clone(),
+                        use_color,
+                        req.name,
+                        req.preview,
+                        req.grant_key,
+                        req.grant_pattern,
+                        || cancel.is_cancelled(),
+                    )
+                },
+            ),
+            |line| {
+                accept_line(&mut input_box, &inbox, line, send_mode, &commands);
+            },
+        )
+        .await;
 
         sig_task.abort();
         renderer.finish_if_open();
+        draft = live.finish();
 
         if let Err(err) = turn_res {
+            // 中断或失败后由用户决定下一步，未处理的内容放回输入框
+            draft = draft.restore(inbox.drain());
+            println!();
             if is_cancelled_error(&err) || cancel.is_cancelled() {
-                println!("\n[已中断当前执行，对话历史已保持一致]\n");
+                notice(Notice::Warn, "已中断，对话历史保持一致");
             } else {
-                eprintln!("\n[本轮失败] {err:#}\n");
+                notice(Notice::Fail, &format!("本轮失败：{err:#}"));
             }
         }
     }
 
     Ok(())
+}
+
+/// 等待任务完成，期间响应键盘输入，并持续推进底栏的转圈与耗时
+async fn with_live<T>(
+    screen: &Screen,
+    task: impl Future<Output = T>,
+    mut on_submit: impl FnMut(String),
+) -> T {
+    let mut task = pin!(task);
+    let mut frames = tokio::time::interval(TICK);
+    let mut keys = tokio::time::interval(KEY_POLL);
+    // 等待审批等长时间占用之后，不补发积压的刷新
+    frames.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    keys.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut task => return output,
+            _ = keys.tick() => screen.poll_input(&mut on_submit),
+            _ = frames.tick() => screen.tick(),
+        }
+    }
+}
+
+/// 收下运行期间发出的一行
+fn accept_line(
+    input_box: &mut InputBox,
+    inbox: &Inbox,
+    line: String,
+    send_mode: SendMode,
+    commands: &CommandRegistry,
+) {
+    input_box.add_history(&line);
+    let prompt = deliverable_prompt(&line, send_mode, commands);
+    inbox.push(line, prompt);
+}
+
+/// 取得 `target` 所在接口的模型目录，每个接口只查询一次；查询失败时为空目录
+async fn load_catalog<'a>(
+    catalog: &'a mut Option<ModelCatalog>,
+    client: &OpenAiClient,
+    target: &LlmTarget,
+) -> &'a ModelCatalog {
+    if catalog.is_none() {
+        *catalog = Some(client.fetch_models(target).await.unwrap_or_default());
+    }
+    catalog.as_ref().unwrap_or(&NO_CATALOG)
+}
+
+fn unsupported_effort_text(model: &str, effort: &str) -> String {
+    format!("{model} 不支持思考等级 {effort}，本次改用接口默认值")
+}
+
+/// `/effort` 的选项：当前模型支持的等级，加上「由接口决定」
+fn effort_items(support: &EffortSupport, current: Option<&str>) -> Vec<MenuItem> {
+    if support.levels.is_empty() {
+        return Vec::new();
+    }
+    let describe = |level: &str| {
+        REASONING_EFFORTS
+            .iter()
+            .find(|(name, _)| *name == level)
+            .map_or("", |(_, summary)| *summary)
+    };
+    support
+        .levels
+        .iter()
+        .map(|level| (level.as_str(), describe(level), current == Some(level.as_str())))
+        .chain([(DEFAULT_EFFORT, "由接口决定", current.is_none())])
+        .map(|(level, summary, current)| MenuItem {
+            command: format!("/effort {level}"),
+            summary: format!("{summary}{}", if current { "（当前）" } else { "" }),
+            current,
+        })
+        .collect()
+}
+
+/// 运行期间发出的一行能否直接送达模型：内置命令须在两轮之间执行，其余取决于发送方式
+fn deliverable_prompt(line: &str, mode: SendMode, commands: &CommandRegistry) -> Option<String> {
+    let first = line.split_whitespace().next().unwrap_or(line);
+    let is_local = matches!(line, "exit" | "quit" | "/quit")
+        || first
+            .strip_prefix('/')
+            .is_some_and(|name| BUILTINS.iter().any(|builtin| builtin.name == name));
+    (mode == SendMode::Now && !is_local)
+        .then(|| expand_if_custom_command(line, commands).unwrap_or_else(|| line.to_string()))
+}
+
+fn send_mode_items(current: SendMode) -> Vec<MenuItem> {
+    SendMode::ALL
+        .into_iter()
+        .map(|mode| {
+            let mark = if mode == current { "（当前）" } else { "" };
+            MenuItem {
+                command: format!("/config send {}", mode.as_str()),
+                summary: format!("运行时{}{mark}：{}", mode.label(), mode.summary()),
+                current: mode == current,
+            }
+        })
+        .collect()
+}
+
+/// `/` 菜单的候选：内置命令在前，自定义命令在后（与内置同名的不会被执行，故不列出），
+/// 最后是 `/effort` 与 `/config` 的选项
+fn menu_items(
+    commands: &CommandRegistry,
+    send_mode: SendMode,
+    effort_options: &[MenuItem],
+) -> Vec<MenuItem> {
+    let custom = commands
+        .list()
+        .into_iter()
+        .filter(|cmd| BUILTINS.iter().all(|builtin| builtin.name != cmd.name))
+        .map(|cmd| (cmd.name.as_str(), cmd.description.as_str()));
+    BUILTINS
+        .iter()
+        .map(|builtin| (builtin.name, builtin.summary))
+        .chain(custom)
+        .map(|(name, summary)| MenuItem {
+            command: format!("/{name}"),
+            summary: summary.to_string(),
+            current: false,
+        })
+        .chain(effort_options.iter().cloned())
+        .chain(send_mode_items(send_mode))
+        .collect()
 }
 
 /// 组装无头 `-p` 模式的输入：支持展开自定义命令以及拼接管道 stdin
@@ -436,7 +837,7 @@ async fn run_headless(
 ) -> Result<()> {
     let cancel = CancellationToken::new();
     let sig_task = spawn_ctrl_c_watcher(cancel.clone());
-    let mut renderer = StreamRenderer::new(use_color, true);
+    let mut renderer = StreamRenderer::new(Screen::new(use_color), use_color, true);
 
     let res = agent
         .run_turn(
@@ -444,7 +845,7 @@ async fn run_headless(
             &cancel,
             |event| dispatch_event(&mut renderer, event),
             |_| {
-                // 无头模式无法交互确认：若用户显式传了 `--mode ask` 则保守拒绝
+                // 无头模式无法交互确认：命中 `ask` 权限规则时保守拒绝
                 ApprovalDecision::Deny
             },
         )
@@ -504,40 +905,80 @@ fn dispatch_event(renderer: &mut StreamRenderer, event: AgentEvent<'_>) {
             line_count,
             char_count,
         } => renderer.on_paste_archived(path, line_count, char_count),
-        AgentEvent::ModeChanged(mode) => renderer.on_mode_changed(mode),
-        AgentEvent::AwaitingApproval => renderer.finish_if_open(),
+        AgentEvent::PermissionGranted { key, pattern } => {
+            renderer.on_permission_granted(key, pattern);
+        }
+        AgentEvent::AwaitingApproval => renderer.on_awaiting_approval(),
+        AgentEvent::FollowUp { text } => renderer.on_follow_up(text),
         AgentEvent::AssistantDone => renderer.on_assistant_done(),
     }
 }
 
-fn print_help(agent: &Agent<OpenAiClient>, current_model: &str, commands: &CommandRegistry) {
-    println!("内置命令：");
-    println!("  /mode [auto|plan|ask]  查看或切换工作模式（当前：{}）", agent.mode().as_str());
-    println!("  /model [别名|模型名]    查看预设或热切换模型（当前：{current_model}）");
-    println!("  /compact [重点]        手动压缩上下文（保留用户意图原话与文件追踪）");
-    println!("  /sessions              查看当前目录历史会话");
-    println!("  /commands              查看 `.happycode/commands/*.md` 自定义快捷命令");
-    println!("  /clear                 清空上下文并开启新会话");
-    println!("  /exit                  退出程序");
-    println!("启动参数：");
-    println!("  hac -p \"任务\"          无头单次执行（支持管道输入，例如 `git diff | hac -p \"review\"`）");
-    println!("  hac --mode plan        以只读规划模式启动（可选 auto / plan / ask）");
-    println!("  hac --resume [ID]      恢复最近或指定历史会话");
-    println!("  hac -m <模型> -c <配置> 临时覆盖模型或配置文件");
-    println!("内置工具：list_dir / read_file / find_files / grep / write_file / edit_file / bash / bash_bg / bg_status / bg_kill / spawn_subagent");
+fn print_help(use_color: bool, cols: usize, commands: &CommandRegistry) {
+    let rows = |items: &[(&str, &str)]| -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(name, desc)| (name.to_string(), desc.to_string()))
+            .collect()
+    };
+
+    ui::print_section(use_color, "命令");
+    let builtins: Vec<_> = BUILTINS
+        .iter()
+        .map(|cmd| {
+            let usage = format!("/{} {}", cmd.name, cmd.args);
+            (usage.trim_end().to_string(), cmd.summary.to_string())
+        })
+        .collect();
+    ui::print_rows(use_color, cols, &builtins);
+
     if !commands.is_empty() {
-        let names: Vec<String> = commands
+        ui::print_section(use_color, "自定义命令");
+        let custom: Vec<_> = commands
             .list()
             .into_iter()
-            .map(|c| format!("/{}", c.name))
+            .map(|cmd| (format!("/{}", cmd.name), cmd.description.clone()))
             .collect();
-        println!("已加载自定义命令：{}", names.join("  "));
+        ui::print_rows(use_color, cols, &custom);
     }
-    println!(
-        "当前估算上下文：{} / {}\n",
-        ui::format_tokens(agent.estimated_context_tokens()),
-        ui::format_tokens(agent.context_window())
+
+    ui::print_section(use_color, "按键");
+    ui::print_rows(
+        use_color,
+        cols,
+        &rows(&[
+            ("Tab / Shift+Tab", "在 build 与 plan 权限模式间切换（菜单打开时 Tab 补全命令）"),
+            ("/", "打开命令菜单，↑↓ 选择，Tab 补全，回车执行"),
+            ("运行时输入", "回车立刻发出或排队，用 /config 切换；空行按 ↑ 撤回最近一条"),
+            ("Ctrl+C", "运行时中断当前轮；输入时清空，连按两次退出"),
+            ("Ctrl+D", "退出"),
+        ]),
     );
+
+    ui::print_section(use_color, "内置工具");
+    ui::print_rows(
+        use_color,
+        cols,
+        &rows(&[
+            ("只读", "list_dir  read_file  find_files  grep  bg_status"),
+            ("写入与命令", "write_file  edit_file  bash  bash_bg  bg_kill"),
+            ("子代理", "spawn_subagent"),
+        ]),
+    );
+
+    ui::print_section(use_color, "启动参数");
+    ui::print_rows(
+        use_color,
+        cols,
+        &rows(&[
+            ("hac -p <任务>", "执行一次后退出，可接管道输入"),
+            ("hac --mode <模式>", "以 build / plan 权限模式启动"),
+            ("hac --resume [ID]", "恢复最近或指定会话"),
+            ("hac -m <模型>", "指定模型或预设"),
+            ("hac -c <配置>", "指定配置文件"),
+        ]),
+    );
+    println!();
 }
 
 fn spawn_ctrl_c_watcher(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
@@ -546,4 +987,35 @@ fn spawn_ctrl_c_watcher(cancel: CancellationToken) -> tokio::task::JoinHandle<()
             cancel.cancel();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_menu_lists_only_supported_levels() {
+        let support = EffortSupport::resolve(&NO_CATALOG, "deepseek-flash-v4.1");
+        let items = effort_items(&support, Some("high"));
+        let commands: Vec<_> = items.iter().map(|item| item.command.as_str()).collect();
+        assert_eq!(commands, ["/effort low", "/effort high", "/effort max", "/effort default"]);
+        let current: Vec<_> = items.iter().map(|item| item.current).collect();
+        assert_eq!(current, [false, true, false, false]);
+
+        assert!(effort_items(&support, None)[3].current);
+        let fixed = EffortSupport::resolve(&NO_CATALOG, "mimo-v2.6-pro");
+        assert!(effort_items(&fixed, None).is_empty());
+    }
+
+    #[test]
+    fn only_messages_for_the_model_are_deliverable_mid_turn() {
+        let commands = CommandRegistry::default();
+        let now = |line| deliverable_prompt(line, SendMode::Now, &commands);
+        assert_eq!(now("顺便更新 README").as_deref(), Some("顺便更新 README"));
+        assert_eq!(now("/usr/bin 是什么").as_deref(), Some("/usr/bin 是什么"));
+        for local in ["/clear", "/mode plan", "/config send queue", "exit", "/quit"] {
+            assert_eq!(now(local), None, "{local}");
+        }
+        assert_eq!(deliverable_prompt("顺便", SendMode::Queue, &commands), None);
+    }
 }

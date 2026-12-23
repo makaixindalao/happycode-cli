@@ -2,29 +2,68 @@ use serde_json::Value;
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::time::Instant;
+use unicode_width::UnicodeWidthStr;
 
 use crate::llm::Usage;
-use crate::tools::AgentMode;
+use crate::permission::ApprovalDecision;
+use crate::screen::Screen;
+use crate::style::{
+    ACCENT, ACCENT_STRONG, CODE, DANGER, MUTED, PROMPT, RESET, STRONG, SUCCESS, WARNING, fit,
+    format_elapsed, format_tokens, pad, paint, shorten_home, strip_control,
+};
 
-/// Ask 模式下工具执行的审批决定
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalDecision {
-    AllowOnce,
-    AllowSessionAuto,
-    Deny,
-}
+/// 工具输出在终端里最多预览的行数（完整输出仍原样返回给模型）
+const PREVIEW_LINES: usize = 8;
 
 /// 自动探测当前 stdout 是否启用终端 ANSI 配色（尊重 `NO_COLOR` 与非 TTY 重定向）
 pub fn should_use_color() -> bool {
     io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none()
 }
 
-/// 欢迎面板渲染数据
+/// 命令反馈与运行提示的语气；每种都有独立符号，不依赖颜色区分
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    Info,
+    Done,
+    Warn,
+    Fail,
+}
+
+pub fn format_notice(use_color: bool, kind: Notice, text: &str) -> String {
+    let (role, mark) = match kind {
+        Notice::Info => (MUTED, "·"),
+        Notice::Done => (SUCCESS, "✓"),
+        Notice::Warn => (WARNING, "!"),
+        Notice::Fail => (DANGER, "✗"),
+    };
+    format!("  {} {text}", paint(use_color, role, mark))
+}
+
+/// 打印一条命令反馈，并与后续内容隔开一行
+pub fn print_notice(use_color: bool, kind: Notice, text: &str) {
+    println!("{}\n", format_notice(use_color, kind, text));
+}
+
+/// 打印两列对齐的清单；放不下时截断说明列，避免折行破坏对齐
+pub fn print_rows(use_color: bool, cols: usize, rows: &[(String, String)]) {
+    let name_cols = rows.iter().map(|(name, _)| name.width()).max().unwrap_or(0);
+    for (name, desc) in rows {
+        println!(
+            "  {}  {}",
+            paint(use_color, STRONG, &pad(name, name_cols)),
+            fit(desc, cols.saturating_sub(name_cols + 5))
+        );
+    }
+}
+
+pub fn print_section(use_color: bool, title: &str) {
+    println!("\n  {}", paint(use_color, MUTED, title));
+}
+
+/// 欢迎面板渲染数据（模型、上下文与模式由状态栏常驻展示，此处不重复）
 pub struct WelcomeInfo<'a> {
     pub version: &'a str,
-    pub model: &'a str,
-    pub context_window: u64,
-    pub mode: AgentMode,
     pub work_dir: &'a Path,
     pub session_id: &'a str,
     pub config_path: Option<&'a Path>,
@@ -34,173 +73,162 @@ pub struct WelcomeInfo<'a> {
     pub log_dir: Option<&'a Path>,
 }
 
-/// 打印极简、克制、高扫读效率的欢迎顶栏（Operate 模式：无冗余边框噪音，状态一眼可见）
-pub fn print_welcome(info: &WelcomeInfo<'_>, use_color: bool) {
-    let brand = style_if(use_color, "\x1b[1;36m", "hac");
-    let ver = style_if(use_color, "\x1b[2m", &format!("v{}", info.version));
-    let sep = style_if(use_color, "\x1b[2m", "·");
-    let model = style_if(use_color, "\x1b[1m", info.model);
-    let win = style_if(
-        use_color,
-        "\x1b[2m",
-        &format!("({})", format_tokens(info.context_window)),
+/// 打印欢迎面板：品牌一行、环境信息对齐成列、最后给出上手提示
+pub fn print_welcome(info: &WelcomeInfo<'_>, cols: usize, use_color: bool) {
+    println!(
+        "\n  {} {}\n",
+        paint(use_color, ACCENT_STRONG, "hac"),
+        paint(use_color, MUTED, &format!("v{}", info.version))
     );
-    let mode_badge = format_mode_badge(info.mode, use_color);
 
-    println!();
-    println!(" {brand} {ver}  {sep}  {model} {win}  {sep}  {mode_badge}");
-
-    let dir_short = shorten_home(info.work_dir);
-    let meta_line = format!(
-        "{dir_short}  ·  会话 {}  ·  /help 查看命令  ·  Ctrl+C 中断当前轮",
-        info.session_id
-    );
-    println!(" {}", style_if(use_color, "\x1b[2m", &meta_line));
-
-    let mut extras = Vec::new();
-    if let Some(cfg) = info.config_path {
-        extras.push(format!("配置 {}", shorten_home(cfg)));
-    }
+    let mut rows = vec![
+        ("目录", shorten_home(info.work_dir)),
+        ("会话", info.session_id.to_string()),
+    ];
     if let Some(guide) = info.guide_path {
-        extras.push(format!("规范 {}", shorten_home(guide)));
+        rows.push(("规范", shorten_home(guide)));
     }
     if info.custom_command_count > 0 {
-        extras.push(format!("自定义命令 {} 个", info.custom_command_count));
+        rows.push(("命令", format!("{} 个自定义命令", info.custom_command_count)));
+    }
+    if let Some(config) = info.config_path {
+        rows.push(("配置", shorten_home(config)));
     }
     if let Some(logs) = info.log_dir {
-        extras.push(format!("日志 {}", shorten_home(logs)));
+        rows.push(("日志", shorten_home(logs)));
     }
-    if !extras.is_empty() {
-        println!(" {}", style_if(use_color, "\x1b[2m", &extras.join("  ·  ")));
+    for (label, value) in rows {
+        println!(
+            "  {}  {}",
+            paint(use_color, MUTED, label),
+            fit(&value, cols.saturating_sub(9))
+        );
     }
 
+    let tip = "输入 / 选择命令 · Tab 切换 build/plan · Ctrl+C 中断当前轮，连按两次退出";
+    println!(
+        "\n  {}\n",
+        paint(use_color, MUTED, &fit(tip, cols.saturating_sub(3)))
+    );
     if let Some(resumed) = info.resumed_notice {
-        println!(" {}", style_if(use_color, "\x1b[32m", resumed));
-    }
-
-    let rule = "────────────────────────────────────────────────────────────────";
-    println!(" {}\n", style_if(use_color, "\x1b[2m", rule));
-}
-
-/// 生成动态输入提示符（纯文本确保 rustyline 跨终端光标宽度 100% 精确，模式状态一眼可辨）
-pub fn format_prompt(mode: AgentMode) -> &'static str {
-    match mode {
-        AgentMode::Auto => "hac › ",
-        AgentMode::Plan => "hac [plan] › ",
-        AgentMode::Ask => "hac [ask] › ",
+        print_notice(use_color, Notice::Done, resumed);
     }
 }
 
-/// 渲染语义化模式徽标
-pub fn format_mode_badge(mode: AgentMode, use_color: bool) -> String {
-    match mode {
-        AgentMode::Auto => style_if(use_color, "\x1b[36m", "auto"),
-        AgentMode::Plan => style_if(use_color, "\x1b[1;33m", "plan · 只读"),
-        AgentMode::Ask => style_if(use_color, "\x1b[33m", "ask · 审批"),
-    }
-}
-
-/// 将用户主目录前缀折叠为 `~`，降低长路径视觉噪音
-pub fn shorten_home(path: &Path) -> String {
-    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
-        let home_path = Path::new(&home);
-        if let Ok(rel) = path.strip_prefix(home_path) {
-            if rel.as_os_str().is_empty() {
-                return "~".to_string();
-            }
-            return format!("~/{}", rel.display());
-        }
-    }
-    path.display().to_string()
+/// 不经输入框、直接写进正文的用户提问，外观与输入框提交后一致
+pub fn format_user_input(use_color: bool, text: &str) -> String {
+    let mark = paint(use_color, ACCENT_STRONG, PROMPT);
+    let lines: Vec<_> = strip_control(text)
+        .lines()
+        .map(|line| paint(use_color, STRONG, line))
+        .collect();
+    format!("{mark}{}", lines.join("\n  "))
 }
 
 /// 解析用户在终端审批提示下输入的决策
-pub fn parse_approval_input(input: &str) -> ApprovalDecision {
+///
+/// 不是有效回答时返回 `None`：用户可能正在输入别的内容时恰好弹出审批
+pub fn parse_approval_input(input: &str) -> Option<ApprovalDecision> {
     match input.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => ApprovalDecision::AllowOnce,
-        "a" | "auto" => ApprovalDecision::AllowSessionAuto,
-        _ => ApprovalDecision::Deny,
+        "y" | "yes" => Some(ApprovalDecision::AllowOnce),
+        "a" | "always" => Some(ApprovalDecision::AllowAlways),
+        "" | "n" | "no" => Some(ApprovalDecision::Deny),
+        _ => None,
     }
 }
 
-/// 在 Ask 模式下向终端展示待执行工具的清晰预览并等待用户确认
-pub fn prompt_approval(tool_name: &str, preview: &str) -> ApprovalDecision {
-    let use_color = should_use_color();
-    let top_rule = format!("── 审批确认 · {tool_name} ──────────────────────────────────");
-    let bot_rule = "──────────────────────────────────────────────────────────";
-
-    println!();
-    println!(" {}", style_if(use_color, "\x1b[33m", &top_rule));
-    if tool_name == "edit_file" || tool_name == "write_file" {
-        print_diff_colored_with(preview, use_color);
+/// 触发 `ask` 权限规则时展示待执行内容，并在底栏里等待用户确认（中断或输入结束视为拒绝）
+pub fn prompt_approval(
+    screen: &mut Screen,
+    use_color: bool,
+    tool_name: &str,
+    preview: &str,
+    grant_key: &str,
+    grant_pattern: &str,
+    cancelled: impl Fn() -> bool,
+) -> ApprovalDecision {
+    let is_diff = matches!(tool_name, "edit_file" | "write_file");
+    let preview = strip_control(preview);
+    if is_diff {
+        for line in diff_body(preview.lines(), use_color) {
+            let _ = writeln!(screen, "    {line}");
+        }
     } else {
         for line in preview.lines() {
-            println!("   {}", style_if(use_color, "\x1b[36m", line));
+            let _ = writeln!(screen, "    {line}");
         }
     }
-    println!(" {}", style_if(use_color, "\x1b[2m", bot_rule));
 
-    let prompt_text = " 允许执行？[y] 允许一次  [a] 切为 Auto  [n] 拒绝 (默认 n) › ";
-    print!("{}", style_if(use_color, "\x1b[33m", prompt_text));
-    let _ = io::stdout().flush();
-
-    let mut input = String::new();
-    match io::stdin().read_line(&mut input) {
-        Ok(0) | Err(_) => ApprovalDecision::Deny,
-        Ok(_) => parse_approval_input(&input),
+    let question = format!("允许执行 {tool_name}？");
+    let grant_label = format!("{grant_key}({})", fit(grant_pattern, 28));
+    let full = format!(" y 允许一次 · a 本会话放行 {grant_label} · n 拒绝（默认） ");
+    let medium = " y 允许一次 · a 本会话同类放行 · n 拒绝（默认） ";
+    let short = " y / a 放行 / n ";
+    // 预留提示符与几列输入空间，避免用户键入时折行
+    let cols = screen.cols();
+    let options = if cols >= question.width() + full.width() + 8 {
+        full.as_str()
+    } else if cols >= question.width() + medium.width() + 8 {
+        medium
+    } else {
+        short
+    };
+    let prompt = format!(
+        "{}{}{}",
+        paint(use_color, WARNING, "❯ "),
+        paint(use_color, STRONG, &question),
+        paint(use_color, MUTED, options)
+    );
+    loop {
+        let Some(answer) = screen.ask(&prompt, &cancelled) else {
+            return ApprovalDecision::Deny;
+        };
+        match parse_approval_input(&answer) {
+            Some(decision) => return decision,
+            // 误入的文字放回输入行，重新提问
+            None if screen.keep_typed(&answer) => {}
+            None => return ApprovalDecision::Deny,
+        }
     }
+}
+
+/// 逐行渲染 diff；开头的 `---` / `+++` 文件名与调用标题重复，略去
+fn diff_body<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    use_color: bool,
+) -> impl Iterator<Item = String> {
+    lines
+        .enumerate()
+        .filter(|(at, line)| *at > 1 || !(line.starts_with("--- ") || line.starts_with("+++ ")))
+        .map(move |(_, line)| {
+            if use_color {
+                colorize_diff_line(line)
+            } else {
+                line.to_string()
+            }
+        })
 }
 
 /// 为 Unified Diff 单行附加终端 ANSI 配色
 pub fn colorize_diff_line(line: &str) -> String {
-    if line.starts_with("--- ") || line.starts_with("+++ ") {
-        format!("\x1b[1m{line}\x1b[0m")
+    let role = if line.starts_with("--- ") || line.starts_with("+++ ") {
+        STRONG
     } else if line.starts_with("@@") {
-        format!("\x1b[36m{line}\x1b[0m")
+        MUTED
     } else if line.starts_with('+') {
-        format!("\x1b[32m{line}\x1b[0m")
+        SUCCESS
     } else if line.starts_with('-') {
-        format!("\x1b[31m{line}\x1b[0m")
+        DANGER
     } else {
-        line.to_string()
-    }
-}
-
-fn print_diff_colored_with(diff: &str, use_color: bool) {
-    for line in diff.lines() {
-        if use_color {
-            println!("     {}", colorize_diff_line(line));
-        } else {
-            println!("     {line}");
-        }
-    }
-}
-
-/// 将 Token 数量格式化为紧凑可读字符串（如 `1.2k`、`1.50M`）
-pub fn format_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.2}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
-/// 将文本压缩为单行并在 UTF-8 字符边界处安全截断
-pub fn compact_inline(text: &str, max_bytes: usize) -> String {
-    let single_line = text.replace('\n', "\\n");
-    if single_line.len() <= max_bytes {
-        return single_line;
-    }
-    let cut = single_line.floor_char_boundary(max_bytes);
-    format!("{}...", &single_line[..cut])
+        return line.to_string();
+    };
+    paint(true, role, line)
 }
 
 /// 将工具 JSON 参数提炼为高扫读性的一行摘要（避免原始 JSON 噪音）
 pub fn summarize_tool_args(name: &str, arguments_json: &str) -> String {
     let Ok(val) = serde_json::from_str::<Value>(arguments_json) else {
-        return compact_inline(arguments_json, 100);
+        return fit(arguments_json, 100);
     };
 
     match name {
@@ -238,7 +266,7 @@ pub fn summarize_tool_args(name: &str, arguments_json: &str) -> String {
                 _ => format!("\"{pat}\""),
             }
         }
-        "bash" | "bash_bg" => compact_inline(
+        "bash" | "bash_bg" => fit(
             val.get("command").and_then(Value::as_str).unwrap_or(""),
             110,
         ),
@@ -259,36 +287,25 @@ pub fn summarize_tool_args(name: &str, arguments_json: &str) -> String {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("research");
-            let prompt_preview = compact_inline(
+            let prompt_preview = fit(
                 val.get("prompt").and_then(Value::as_str).unwrap_or(""),
                 90,
             );
             format!("[{role}] {prompt_preview}")
         }
-        _ => compact_inline(arguments_json, 100),
+        _ => fit(arguments_json, 100),
     }
 }
 
 /// 生成工具输出的精简终端预览摘要（完整输出仍原样返回给模型）
 pub fn preview_output(output: &str) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    if lines.is_empty() {
+    let mut lines = output.lines();
+    let Some(first) = lines.next() else {
         return "(空)".to_string();
-    }
-
-    let first = compact_inline(lines[0].trim(), 80);
-    if lines.len() == 1 {
-        first
-    } else {
-        format!("共 {} 行 · {first}", lines.len())
-    }
-}
-
-fn style_if(use_color: bool, ansi: &str, text: &str) -> String {
-    if use_color {
-        format!("{ansi}{text}\x1b[0m")
-    } else {
-        text.to_string()
+    };
+    match lines.count() {
+        0 => first.trim().to_string(),
+        rest => format!("共 {} 行 · {}", rest + 1, first.trim()),
     }
 }
 
@@ -304,37 +321,68 @@ enum LineState {
     CodeLine,
 }
 
+/// 正文区的内容分组：同组紧邻，异组之间空一行
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Reasoning,
+    Text,
+    Tools,
+    Notice,
+    User,
+}
+
 /// 【交互层】流式终端渲染器：
-/// - 交互模式：克制单主色 + 自适应深浅终端 `dim` + 流式 Markdown 高亮 + 红绿 Unified Diff
+/// - 交互模式：图标占第 0 列、内容从第 2 列起的统一网格，配合常驻底栏展示当前动作
 /// - 无头 `-p` 模式：正文纯净输出到 `stdout`，轻量步骤状态输出到 `stderr`，天然适配管道重定向
 pub struct StreamRenderer {
+    out: Screen,
     use_color: bool,
     headless: bool,
-    in_reasoning: bool,
-    in_text: bool,
+    last_block: Option<Block>,
+    /// 正在流式输出的段落（仅 `Reasoning` / `Text`）
+    open: Option<Block>,
+    /// 尚未写出的换行：段落结尾多余的空行会被丢弃，使组间距保持一致
+    held_newlines: usize,
+    started: Instant,
+    steps: usize,
+    output_tokens: u64,
+    last_usage: Option<Usage>,
+    /// 审批时已展示过完整 diff，结果里不再重复
+    diff_previewed: bool,
+    /// 暂存的子代理调用摘要：正常启动时由子代理事件给出标题，仅在未能启动时才需要补上
+    pending_spawn: Option<String>,
+    active_subagents: usize,
     in_code_block: bool,
     in_inline_code: bool,
     in_heading: bool,
+    in_bold: bool,
+    /// 已读到但尚未判定含义的连续 `*` 个数
+    stars: usize,
     line_state: LineState,
     line_buf: String,
 }
 
-impl Default for StreamRenderer {
-    fn default() -> Self {
-        Self::new(should_use_color(), false)
-    }
-}
-
 impl StreamRenderer {
-    pub fn new(use_color: bool, headless: bool) -> Self {
+    pub fn new(out: Screen, use_color: bool, headless: bool) -> Self {
         Self {
+            out,
             use_color,
             headless,
-            in_reasoning: false,
-            in_text: false,
+            last_block: None,
+            open: None,
+            held_newlines: 0,
+            started: Instant::now(),
+            steps: 0,
+            output_tokens: 0,
+            last_usage: None,
+            diff_previewed: false,
+            pending_spawn: None,
+            active_subagents: 0,
             in_code_block: false,
             in_inline_code: false,
             in_heading: false,
+            in_bold: false,
+            stars: 0,
             line_state: LineState::LineStart,
             line_buf: String::new(),
         }
@@ -355,86 +403,96 @@ impl StreamRenderer {
 
     /// 冲刷尚未输出的行首缓冲并关闭任何未闭合的 Markdown ANSI 样式
     pub fn finish_markdown(&mut self, out: &mut impl Write) {
-        if !self.line_buf.is_empty() {
-            if self.use_color && self.in_code_block {
-                let _ = write!(out, "\x1b[36m{}\x1b[0m", self.line_buf);
-            } else {
-                let _ = out.write_all(self.line_buf.as_bytes());
-            }
-            self.line_buf.clear();
-        }
+        let _ = out.write_all(self.line_buf.as_bytes());
+        self.line_buf.clear();
+        self.resolve_stars(' ', out);
         if self.use_color && self.has_open_ansi() {
-            let _ = out.write_all(b"\x1b[0m");
+            let _ = out.write_all(RESET.as_bytes());
         }
         let _ = out.flush();
         self.in_code_block = false;
         self.in_inline_code = false;
         self.in_heading = false;
+        self.in_bold = false;
         self.line_state = LineState::LineStart;
     }
 
     pub fn on_thinking(&mut self, step: usize) {
         self.close_streams();
+        self.steps = step;
         if self.headless {
             if step > 1 {
                 eprintln!("[step {step}]");
             }
             return;
         }
-        if step == 1 {
-            println!("\n{}", style_if(self.use_color, "\x1b[2m", "… 思考中"));
+        let label = if step == 1 {
+            "思考中".to_string()
         } else {
-            println!(
-                "{}",
-                style_if(self.use_color, "\x1b[2m", &format!("… 第 {step} 步"))
-            );
+            format!("思考中 · 第 {step} 步")
+        };
+        self.out.set_activity(&label);
+        // 没有底栏可用时，仍留一行文字说明正在等待模型
+        if !self.out.is_live() {
+            self.line(Block::Notice, &format_notice(self.use_color, Notice::Info, &label));
         }
+        let _ = self.out.flush();
     }
 
     pub fn on_reasoning_delta(&mut self, chunk: &str) {
-        if chunk.is_empty() || self.headless {
+        if self.headless {
             return;
         }
-        if self.in_text {
-            {
-                let mut stdout = io::stdout().lock();
-                self.finish_markdown(&mut stdout);
-            }
-            println!();
-            self.in_text = false;
-        }
-        if !self.in_reasoning {
-            if self.use_color {
-                print!("\x1b[2m[推理] ");
-            } else {
-                print!("[推理] ");
-            }
-            self.in_reasoning = true;
-        }
-        print!("{chunk}");
-        let _ = io::stdout().flush();
+        self.push_prose(Block::Reasoning, chunk);
     }
 
     pub fn on_text_delta(&mut self, chunk: &str) {
-        if chunk.is_empty() {
+        if self.headless {
+            if !chunk.is_empty() {
+                self.open = Some(Block::Text);
+                let mut out = self.out.clone();
+                self.render_markdown_chunk(chunk, &mut out);
+            }
             return;
         }
-        if self.in_reasoning {
-            if self.use_color {
-                println!("\x1b[0m");
+        self.push_prose(Block::Text, chunk);
+    }
+
+    /// 流式写出一段推理或正文；首尾换行被吸收，段落间距统一由 `start_block` 负责
+    fn push_prose(&mut self, block: Block, chunk: &str) {
+        let clean = strip_control(chunk);
+        let mut text = clean.as_str();
+        if self.open != Some(block) {
+            text = text.trim_start_matches('\n');
+            if text.is_empty() {
+                return;
+            }
+            self.close_streams();
+            self.start_block(block);
+            self.open = Some(block);
+            if block == Block::Reasoning {
+                let label = paint(self.use_color, MUTED, "▹ 思考  ");
+                let _ = write!(self.out, "{label}");
+                self.out.set_activity(&format!("思考中 · 第 {} 步", self.steps.max(1)));
             } else {
-                println!();
+                self.out.set_activity("正在回复");
             }
-            self.in_reasoning = false;
         }
-        if !self.in_text {
-            if !self.headless {
-                println!();
-            }
-            self.in_text = true;
+
+        let body = text.trim_end_matches('\n');
+        if body.is_empty() {
+            self.held_newlines += text.len();
+            return;
         }
-        let mut stdout = io::stdout().lock();
-        self.render_markdown_chunk(chunk, &mut stdout);
+        let ready = format!("{}{body}", "\n".repeat(self.held_newlines));
+        self.held_newlines = text.len() - body.len();
+        let mut out = self.out.clone();
+        if block == Block::Reasoning {
+            let _ = write!(out, "{}", paint(self.use_color, MUTED, &ready));
+            let _ = out.flush();
+        } else {
+            self.render_markdown_chunk(&ready, &mut out);
+        }
     }
 
     pub fn on_tool_call(&mut self, name: &str, arguments: &str) {
@@ -444,14 +502,30 @@ impl StreamRenderer {
             eprintln!("▸ {name}  {summary}");
             return;
         }
-        let arrow = style_if(self.use_color, "\x1b[36m", "▸");
-        let tool = style_if(self.use_color, "\x1b[1m", name);
-        let arg = style_if(self.use_color, "\x1b[2m", &summary);
-        println!("  {arrow} {tool}  {arg}");
+        self.out.set_activity(&format!("正在执行 {name}"));
+        if name == "spawn_subagent" {
+            self.pending_spawn = Some(summary);
+        } else {
+            self.action(name, &summary);
+        }
+        let _ = self.out.flush();
+    }
+
+    fn show_pending_spawn(&mut self) {
+        if let Some(summary) = self.pending_spawn.take() {
+            self.action("spawn_subagent", &summary);
+        }
+    }
+
+    pub fn on_awaiting_approval(&mut self) {
+        self.close_streams();
+        self.show_pending_spawn();
+        self.diff_previewed = true;
     }
 
     pub fn on_tool_result(&mut self, name: &str, output: &str) {
         self.close_streams();
+        let diff_previewed = std::mem::take(&mut self.diff_previewed);
         if self.headless {
             if output.starts_with("Error:") {
                 eprintln!("  └ {output}");
@@ -459,112 +533,87 @@ impl StreamRenderer {
             return;
         }
 
-        let connector = style_if(self.use_color, "\x1b[2m", "└");
-        if output.starts_with("Error:") {
-            println!("  {connector} {}", style_if(self.use_color, "\x1b[31m", output));
+        self.show_pending_spawn();
+        let output = strip_control(output);
+        let mut lines = output.lines();
+        if let Some(error) = output.strip_prefix("Error:") {
+            // 错误完整显示，不按宽度截断
+            let connector = paint(self.use_color, MUTED, "└");
+            for (at, text) in error.trim().lines().enumerate() {
+                let line = if at == 0 {
+                    let text = paint(self.use_color, DANGER, &format!("✗ {text}"));
+                    format!("  {connector} {text}")
+                } else {
+                    format!("    {}", paint(self.use_color, DANGER, text))
+                };
+                self.line(Block::Tools, &line);
+            }
+            let _ = self.out.flush();
             return;
         }
 
         match name {
             "edit_file" => {
-                let mut lines = output.lines();
-                if let Some(first) = lines.next() {
-                    println!("  {connector} {}", style_if(self.use_color, "\x1b[32m", first));
-                }
-                let rest: Vec<&str> = lines.collect();
-                if !rest.is_empty() {
-                    print_diff_colored_with(&rest.join("\n"), self.use_color);
+                let first = lines.next().unwrap_or("已修改").trim_end_matches('：');
+                self.outcome(SUCCESS, &format!("✓ {first}"));
+                if !diff_previewed {
+                    for line in diff_body(lines, self.use_color) {
+                        self.line(Block::Tools, &format!("    {line}"));
+                    }
                 }
             }
             "bash" => {
-                let lines: Vec<&str> = output.lines().collect();
-                if let Some(first) = lines.first() {
-                    let badge = if *first == "exit_code: 0" {
-                        style_if(self.use_color, "\x1b[32m", "✓ exit 0")
-                    } else {
-                        style_if(self.use_color, "\x1b[31m", &format!("✗ {first}"))
-                    };
-                    println!("  {connector} {badge}");
+                let first = lines.next().unwrap_or("");
+                let code = first.strip_prefix("exit_code: ").unwrap_or(first);
+                if code == "0" {
+                    self.outcome(SUCCESS, "✓ exit 0");
+                } else {
+                    self.outcome(DANGER, &format!("✗ exit {code}"));
                 }
-                let body = &lines[1.min(lines.len())..];
-                for line in body.iter().take(8) {
-                    println!("     {}", style_if(self.use_color, "\x1b[2m", line));
-                }
-                if body.len() > 8 {
-                    let fold = format!("… 其余 {} 行已折叠", body.len() - 8);
-                    println!("     {}", style_if(self.use_color, "\x1b[2m", &fold));
-                }
+                self.preview(lines.collect());
             }
-            "grep" | "find_files" => {
-                let lines: Vec<&str> = output.lines().collect();
-                let header = format!("命中 {} 行", lines.len());
-                println!("  {connector} {}", style_if(self.use_color, "\x1b[2m", &header));
-                for line in lines.iter().take(8) {
-                    println!("     {}", style_if(self.use_color, "\x1b[2m", line));
-                }
-                if lines.len() > 8 {
-                    let fold = format!("… 其余 {} 行已折叠", lines.len() - 8);
-                    println!("     {}", style_if(self.use_color, "\x1b[2m", &fold));
-                }
+            "grep" | "find_files" if !output.starts_with("未找到") => {
+                let lines: Vec<&str> = lines.collect();
+                self.outcome(MUTED, &format!("命中 {} 行", lines.len()));
+                self.preview(lines);
             }
             "bg_status" => {
-                let lines: Vec<&str> = output.lines().collect();
-                if let Some((first, rest)) = lines.split_first() {
-                    println!("  {connector} {}", style_if(self.use_color, "\x1b[2m", first));
-                    for line in rest.iter().take(9) {
-                        println!("     {}", style_if(self.use_color, "\x1b[2m", line));
-                    }
-                    if rest.len() > 9 {
-                        let fold = format!("… 其余 {} 行已折叠", rest.len() - 9);
-                        println!("     {}", style_if(self.use_color, "\x1b[2m", &fold));
-                    }
-                } else {
-                    println!("  {connector} {}", style_if(self.use_color, "\x1b[2m", "(空)"));
-                }
+                self.outcome(MUTED, lines.next().unwrap_or("(空)"));
+                self.preview(lines.collect());
             }
             "spawn_subagent" => {
-                let summary = if output.lines().count() > 1 {
-                    let first = output
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .map(|l| compact_inline(l, 80))
-                        .unwrap_or_else(|| "(空)".to_string());
-                    let char_count = output.chars().count();
-                    format!("{first} · 共 {char_count} 字符")
-                } else {
-                    preview_output(output)
-                };
-                println!(
-                    "  {connector} {}",
-                    style_if(self.use_color, "\x1b[2m", &summary)
+                let first = lines.map(str::trim).find(|l| !l.is_empty());
+                let summary = format!(
+                    "共 {} 字符 · {}",
+                    output.chars().count(),
+                    first.unwrap_or("(空)")
                 );
+                self.outcome(MUTED, &summary);
             }
-            _ => {
-                println!(
-                    "  {connector} {}",
-                    style_if(self.use_color, "\x1b[2m", &preview_output(output))
-                );
-            }
+            _ => self.outcome(MUTED, &preview_output(&output)),
         }
+        let _ = self.out.flush();
     }
 
     /// 渲染子代理启动事件
     pub fn on_subagent_start(&mut self, id: usize, role: &str, prompt: &str) {
         self.close_streams();
-        let prompt_preview = compact_inline(prompt, 90);
         if self.headless {
-            eprintln!("  ▸ [subagent #{id} · {role}] {prompt_preview}");
+            eprintln!("  ▸ [subagent #{id} · {role}] {}", fit(prompt, 90));
             return;
         }
-        let arrow = style_if(self.use_color, "\x1b[36m", "▸");
-        let badge = style_if(
-            self.use_color,
-            "\x1b[1m",
-            &format!("[子代理 #{id} · {role}]"),
-        );
-        let desc = style_if(self.use_color, "\x1b[2m", &prompt_preview);
-        println!("  {arrow} {badge}  {desc}");
+        self.pending_spawn = None;
+        self.active_subagents += 1;
+        self.show_subagent_activity();
+        self.action(&format!("子代理 #{id} · {role}"), prompt);
+        let _ = self.out.flush();
+    }
+
+    fn show_subagent_activity(&self) {
+        if self.active_subagents > 0 {
+            let activity = format!("{} 个子代理工作中", self.active_subagents);
+            self.out.set_activity(&activity);
+        }
     }
 
     /// 渲染子代理单步工具调用进度
@@ -575,8 +624,13 @@ impl StreamRenderer {
             eprintln!("    · [#{id}] {tool_name} {summary}");
             return;
         }
-        let line = format!("    · [#{id}] {tool_name}  {summary}");
-        println!("{}", style_if(self.use_color, "\x1b[2m", &line));
+        let text = fit(
+            &format!("· #{id} {tool_name}  {summary}"),
+            self.out.cols().saturating_sub(5),
+        );
+        let line = format!("    {}", paint(self.use_color, MUTED, &text));
+        self.line(Block::Tools, &line);
+        let _ = self.out.flush();
     }
 
     /// 渲染子代理结束状态与耗时摘要
@@ -589,74 +643,38 @@ impl StreamRenderer {
         ok: bool,
     ) {
         self.close_streams();
-        let secs = format!("{:.1}s", elapsed_ms as f64 / 1000.0);
         if self.headless {
+            let secs = format!("{:.1}s", elapsed_ms as f64 / 1000.0);
             let status = if ok { "ok" } else { "failed" };
             eprintln!("  └ [subagent #{id} · {role}] {status} ({steps} steps · {secs})");
             return;
         }
-        let connector = style_if(self.use_color, "\x1b[2m", "└");
-        let (mark, state_label) = if ok {
-            (style_if(self.use_color, "\x1b[32m", "✓"), "完成")
+        let (color, mark) = if ok {
+            (SUCCESS, "✓ 完成")
         } else {
-            (style_if(self.use_color, "\x1b[31m", "✗"), "失败")
+            (DANGER, "✗ 失败")
         };
-        let meta = style_if(
-            self.use_color,
-            "\x1b[2m",
-            &format!("[子代理 #{id} · {role}] {state_label}（{steps} 步 · {secs}）"),
-        );
-        println!("  {connector} {mark} {meta}");
+        self.active_subagents = self.active_subagents.saturating_sub(1);
+        self.show_subagent_activity();
+        let elapsed = format_elapsed(elapsed_ms);
+        self.outcome(color, &format!("{mark} #{id} · {steps} 步 · {elapsed}"));
+        let _ = self.out.flush();
     }
 
     pub fn on_usage(&mut self, usage: &Usage, context_window: u64) {
-        self.close_streams();
-        if self.headless {
-            return;
-        }
-        let pct = usage
-            .prompt_tokens
-            .saturating_mul(100)
-            .checked_div(context_window)
-            .unwrap_or(0);
-
-        let text = if usage.cached_tokens > 0 {
-            format!(
-                "  tokens {}/{} ({pct}%) · cached {} · out {}",
-                format_tokens(usage.prompt_tokens),
-                format_tokens(context_window),
-                format_tokens(usage.cached_tokens),
-                format_tokens(usage.completion_tokens),
-            )
-        } else {
-            format!(
-                "  tokens {}/{} ({pct}%) · out {}",
-                format_tokens(usage.prompt_tokens),
-                format_tokens(context_window),
-                format_tokens(usage.completion_tokens),
-            )
-        };
-
-        let ansi = if pct >= 80 {
-            "\x1b[31m"
-        } else if pct >= 60 {
-            "\x1b[33m"
-        } else {
-            "\x1b[2m"
-        };
-        println!("{}", style_if(self.use_color, ansi, &text));
+        self.output_tokens += usage.completion_tokens;
+        self.last_usage = Some(usage.clone());
+        self.out.update_status(|status| {
+            status.used_tokens = usage.prompt_tokens;
+            status.context_window = context_window;
+        });
     }
 
     pub fn on_auto_pruned(&mut self, pruned_count: usize, saved_chars: usize) {
-        self.close_streams();
-        let msg = format!(
-            "  [自动瘦身] 已折叠 {pruned_count} 条早期大工具输出（节省约 {saved_chars} 字符）"
+        self.notice(
+            Notice::Info,
+            &format!("已折叠 {pruned_count} 条早期工具输出，节省约 {saved_chars} 字符"),
         );
-        if self.headless {
-            eprintln!("{msg}");
-        } else {
-            println!("{}", style_if(self.use_color, "\x1b[2m", &msg));
-        }
     }
 
     pub fn on_auto_compacted(
@@ -666,112 +684,177 @@ impl StreamRenderer {
         summarized_count: usize,
         kept_count: usize,
     ) {
-        self.close_streams();
-        let msg = format!(
-            "  [自动压缩] 已摘要 {summarized_count} 条旧消息、保留 {kept_count} 条近期消息（{} -> {}）",
-            format_tokens(before_tokens),
-            format_tokens(after_tokens),
+        self.out
+            .update_status(|status| status.used_tokens = after_tokens);
+        self.notice(
+            Notice::Warn,
+            &format!(
+                "上下文已自动压缩 {} → {}：摘要 {summarized_count} 条旧消息，保留 {kept_count} 条",
+                format_tokens(before_tokens),
+                format_tokens(after_tokens),
+            ),
         );
-        if self.headless {
-            eprintln!("{msg}");
-        } else {
-            println!("{}", style_if(self.use_color, "\x1b[33m", &msg));
-        }
     }
 
     pub fn on_paste_archived(&mut self, path: &Path, line_count: usize, char_count: usize) {
-        self.close_streams();
-        let msg = format!(
-            "  [大粘贴已归档] {line_count} 行 / {char_count} 字符 -> {}",
-            shorten_home(path)
+        self.notice(
+            Notice::Info,
+            &format!(
+                "大段粘贴已归档（{line_count} 行 / {char_count} 字符）{}",
+                shorten_home(path)
+            ),
         );
-        if self.headless {
-            eprintln!("{msg}");
-        } else {
-            println!("{}", style_if(self.use_color, "\x1b[2m", &msg));
+    }
+
+    pub fn on_permission_granted(&mut self, key: &str, pattern: &str) {
+        if !self.headless {
+            let text = format!("本会话已放行 {key}({pattern})");
+            let line = format_notice(self.use_color, Notice::Done, &text);
+            self.line(Block::Tools, &line);
+            let _ = self.out.flush();
         }
     }
 
-    pub fn on_mode_changed(&mut self, mode: AgentMode) {
+    /// 用户在本轮进行中发出的内容，写在模型看到它的位置
+    pub fn on_follow_up(&mut self, text: &str) {
         self.close_streams();
         if !self.headless {
-            println!(
-                "  {}",
-                style_if(
-                    self.use_color,
-                    "\x1b[36m",
-                    &format!("[模式切换] 当前已切换为 {}", mode.as_str())
-                )
-            );
+            let line = format_user_input(self.use_color, text);
+            self.line(Block::User, &line);
+            let _ = self.out.flush();
         }
     }
 
+    /// 本轮正常结束：用一行汇总代替逐步的用量输出
     pub fn on_assistant_done(&mut self) {
         self.close_streams();
-        if !self.headless {
-            println!();
+        if self.headless {
+            return;
         }
+        let elapsed = format_elapsed(self.started.elapsed().as_millis() as u64);
+        let mut parts = vec![format!("{} 步", self.steps), elapsed];
+        if let Some(usage) = &self.last_usage {
+            parts.push(format!("输入 {}", format_tokens(usage.prompt_tokens)));
+            if usage.cached_tokens > 0 {
+                parts.push(format!("缓存 {}", format_tokens(usage.cached_tokens)));
+            }
+            parts.push(format!("输出 {}", format_tokens(self.output_tokens)));
+        }
+        let summary = format!("  {}", paint(self.use_color, MUTED, &parts.join(" · ")));
+        self.start_block(Block::Notice);
+        let _ = writeln!(self.out, "{summary}\n");
+        let _ = self.out.flush();
     }
 
     pub fn finish_if_open(&mut self) {
         self.close_streams();
     }
 
+    /// 与上一组内容不同类时空一行
+    fn start_block(&mut self, block: Block) {
+        if self.last_block != Some(block) {
+            let _ = writeln!(self.out);
+            self.last_block = Some(block);
+        }
+    }
+
+    fn line(&mut self, block: Block, text: &str) {
+        self.start_block(block);
+        let _ = writeln!(self.out, "{text}");
+    }
+
+    fn notice(&mut self, kind: Notice, text: &str) {
+        self.close_streams();
+        let line = format_notice(self.use_color, kind, text);
+        if self.headless {
+            eprintln!("{line}");
+        } else {
+            self.line(Block::Notice, &line);
+            let _ = self.out.flush();
+        }
+    }
+
+    /// `▸ 名称  参数`：一次工具或子代理调用的标题行
+    fn action(&mut self, name: &str, detail: &str) {
+        let room = self.out.cols().saturating_sub(name.width() + 5);
+        let line = format!(
+            "{} {}  {}",
+            paint(self.use_color, ACCENT, "▸"),
+            paint(self.use_color, STRONG, name),
+            paint(self.use_color, MUTED, &fit(detail, room))
+        );
+        self.line(Block::Tools, &line);
+    }
+
+    /// `  └ 结果`：隶属于上一条调用的结果行
+    fn outcome(&mut self, role: &str, text: &str) {
+        let text = fit(text, self.out.cols().saturating_sub(5));
+        let line = format!(
+            "  {} {}",
+            paint(self.use_color, MUTED, "└"),
+            paint(self.use_color, role, &text)
+        );
+        self.line(Block::Tools, &line);
+    }
+
+    /// 弱化显示前若干行输出，其余折叠
+    fn preview(&mut self, lines: Vec<&str>) {
+        let room = self.out.cols().saturating_sub(5);
+        let folded = lines.len().saturating_sub(PREVIEW_LINES);
+        for line in lines.iter().take(PREVIEW_LINES) {
+            let line = format!("    {}", paint(self.use_color, MUTED, &fit(line, room)));
+            self.line(Block::Tools, &line);
+        }
+        if folded > 0 {
+            let text = format!("… 其余 {folded} 行已折叠");
+            let line = format!("    {}", paint(self.use_color, MUTED, &text));
+            self.line(Block::Tools, &line);
+        }
+    }
+
     fn close_streams(&mut self) {
-        if self.in_reasoning {
-            if self.use_color {
-                println!("\x1b[0m");
-            } else {
-                println!();
-            }
-            self.in_reasoning = false;
+        self.held_newlines = 0;
+        let Some(block) = self.open.take() else {
+            return;
+        };
+        let mut out = self.out.clone();
+        if block == Block::Text {
+            self.finish_markdown(&mut out);
         }
-        if self.in_text {
-            {
-                let mut stdout = io::stdout().lock();
-                self.finish_markdown(&mut stdout);
-            }
-            println!();
-            self.in_text = false;
-        }
+        let _ = writeln!(out);
+        let _ = out.flush();
     }
 
     fn has_open_ansi(&self) -> bool {
         self.in_heading
             || self.in_inline_code
-            || matches!(
-                self.line_state,
-                LineState::OpenFenceLine | LineState::CodeLine
-            )
+            || self.in_bold
+            || self.line_state == LineState::OpenFenceLine
     }
 
     fn push_markdown_char(&mut self, ch: char, out: &mut impl Write) {
         match self.line_state {
             LineState::LineStart => self.push_line_start_char(ch, out),
             LineState::Body => self.push_body_char(ch, out),
-            LineState::HeadingLine => {
+            // 标题整行已加粗，其中的 `**` 不再重复标记
+            LineState::HeadingLine if ch == '*' => self.stars += 1,
+            LineState::HeadingLine | LineState::OpenFenceLine => {
+                if self.stars == 2 {
+                    self.stars = 0;
+                }
+                self.resolve_stars(' ', out);
                 if ch == '\n' {
-                    let _ = out.write_all(b"\x1b[0m\n");
+                    let _ = writeln!(out, "{RESET}");
                     self.in_heading = false;
                     self.line_state = LineState::LineStart;
                 } else {
                     let _ = write!(out, "{ch}");
                 }
             }
-            LineState::OpenFenceLine | LineState::CodeLine => {
+            LineState::CodeLine | LineState::ClosingFenceRest => {
+                let _ = write!(out, "{ch}");
                 if ch == '\n' {
-                    let _ = out.write_all(b"\x1b[0m\n");
                     self.line_state = LineState::LineStart;
-                } else {
-                    let _ = write!(out, "{ch}");
-                }
-            }
-            LineState::ClosingFenceRest => {
-                if ch == '\n' {
-                    let _ = out.write_all(b"\n");
-                    self.line_state = LineState::LineStart;
-                } else {
-                    let _ = write!(out, "{ch}");
                 }
             }
         }
@@ -785,19 +868,14 @@ impl StreamRenderer {
                     self.line_buf.clear();
                     self.in_code_block = false;
                     self.line_state = LineState::ClosingFenceRest;
-                    let _ = out.write_all(b"\x1b[2m```\x1b[0m");
-                }
-            } else if ch == '\n' {
-                if !self.line_buf.is_empty() {
-                    let _ = writeln!(out, "\x1b[36m{}\x1b[0m", self.line_buf);
-                    self.line_buf.clear();
-                } else {
-                    let _ = out.write_all(b"\n");
+                    let _ = write!(out, "{MUTED}```{RESET}");
                 }
             } else {
-                let _ = write!(out, "\x1b[36m{}{ch}", self.line_buf);
+                let _ = write!(out, "{}{ch}", self.line_buf);
                 self.line_buf.clear();
-                self.line_state = LineState::CodeLine;
+                if ch != '\n' {
+                    self.line_state = LineState::CodeLine;
+                }
             }
             return;
         }
@@ -805,25 +883,19 @@ impl StreamRenderer {
         if self.line_buf.is_empty() {
             match ch {
                 '#' | '`' => self.line_buf.push(ch),
-                '\n' => {
-                    let _ = out.write_all(b"\n");
-                }
                 _ => {
-                    let _ = write!(out, "{ch}");
                     self.line_state = LineState::Body;
+                    self.push_body_char(ch, out);
                 }
             }
         } else if self.line_buf.starts_with('#') {
             if ch == '#' && self.line_buf.len() < 6 {
                 self.line_buf.push('#');
             } else if ch == ' ' {
-                let _ = write!(out, "\x1b[1;36m{} ", self.line_buf);
+                let _ = write!(out, "{STRONG}{} ", self.line_buf);
                 self.line_buf.clear();
                 self.in_heading = true;
                 self.line_state = LineState::HeadingLine;
-            } else if ch == '\n' {
-                let _ = writeln!(out, "{}", self.line_buf);
-                self.line_buf.clear();
             } else {
                 let _ = out.write_all(self.line_buf.as_bytes());
                 self.line_buf.clear();
@@ -836,7 +908,7 @@ impl StreamRenderer {
                 self.line_buf.clear();
                 self.in_code_block = true;
                 self.line_state = LineState::OpenFenceLine;
-                let _ = out.write_all(b"\x1b[2m```");
+                let _ = write!(out, "{MUTED}```");
             }
         } else if ch == '\n' {
             let _ = writeln!(out, "{}", self.line_buf);
@@ -845,7 +917,7 @@ impl StreamRenderer {
             self.line_buf.clear();
             self.in_inline_code = true;
             self.line_state = LineState::Body;
-            let _ = write!(out, "\x1b[33m`{ch}");
+            let _ = write!(out, "{CODE}`{ch}");
         } else {
             let _ = write!(out, "{}{ch}", self.line_buf);
             self.line_buf.clear();
@@ -854,27 +926,52 @@ impl StreamRenderer {
     }
 
     fn push_body_char(&mut self, ch: char, out: &mut impl Write) {
+        if ch == '*' && !self.in_inline_code {
+            self.stars += 1;
+            return;
+        }
+        self.resolve_stars(ch, out);
         match ch {
             '\n' => {
-                if self.in_inline_code {
-                    let _ = out.write_all(b"\x1b[0m\n");
+                if self.in_inline_code || self.in_bold {
+                    let _ = out.write_all(RESET.as_bytes());
                     self.in_inline_code = false;
-                } else {
-                    let _ = out.write_all(b"\n");
+                    self.in_bold = false;
                 }
+                let _ = out.write_all(b"\n");
                 self.line_state = LineState::LineStart;
             }
-            '`' => {
-                if self.in_inline_code {
-                    let _ = out.write_all(b"`\x1b[0m");
-                    self.in_inline_code = false;
-                } else {
-                    let _ = out.write_all(b"\x1b[33m`");
-                    self.in_inline_code = true;
+            '`' if self.in_inline_code => {
+                let _ = write!(out, "`{RESET}");
+                self.in_inline_code = false;
+                if self.in_bold {
+                    let _ = out.write_all(STRONG.as_bytes());
                 }
+            }
+            '`' => {
+                let _ = write!(out, "{CODE}`");
+                self.in_inline_code = true;
             }
             _ => {
                 let _ = write!(out, "{ch}");
+            }
+        }
+    }
+
+    /// 恰好两个 `*` 时切换加粗：开启要求后面紧跟文字，因此 `2 ** 3` 之类的写法保持原样
+    fn resolve_stars(&mut self, next: char, out: &mut impl Write) {
+        match std::mem::take(&mut self.stars) {
+            0 => {}
+            2 if self.in_bold => {
+                self.in_bold = false;
+                let _ = out.write_all(RESET.as_bytes());
+            }
+            2 if !next.is_whitespace() => {
+                self.in_bold = true;
+                let _ = out.write_all(STRONG.as_bytes());
+            }
+            count => {
+                let _ = out.write_all("*".repeat(count).as_bytes());
             }
         }
     }
@@ -896,7 +993,7 @@ mod tests {
         );
         assert_eq!(
             colorize_diff_line("@@ -1,3 +1,4 @@"),
-            "\x1b[36m@@ -1,3 +1,4 @@\x1b[0m"
+            "\x1b[2m@@ -1,3 +1,4 @@\x1b[0m"
         );
         assert_eq!(
             colorize_diff_line("+let added = true;"),
@@ -911,18 +1008,13 @@ mod tests {
 
     #[test]
     fn parse_approval_input_recognizes_decisions() {
-        assert_eq!(parse_approval_input("y"), ApprovalDecision::AllowOnce);
-        assert_eq!(parse_approval_input("YES"), ApprovalDecision::AllowOnce);
-        assert_eq!(
-            parse_approval_input("a"),
-            ApprovalDecision::AllowSessionAuto
-        );
-        assert_eq!(
-            parse_approval_input("auto"),
-            ApprovalDecision::AllowSessionAuto
-        );
-        assert_eq!(parse_approval_input("n"), ApprovalDecision::Deny);
-        assert_eq!(parse_approval_input(""), ApprovalDecision::Deny);
+        assert_eq!(parse_approval_input("y"), Some(ApprovalDecision::AllowOnce));
+        assert_eq!(parse_approval_input("YES"), Some(ApprovalDecision::AllowOnce));
+        assert_eq!(parse_approval_input("a"), Some(ApprovalDecision::AllowAlways));
+        assert_eq!(parse_approval_input("ALWAYS"), Some(ApprovalDecision::AllowAlways));
+        assert_eq!(parse_approval_input("n"), Some(ApprovalDecision::Deny));
+        assert_eq!(parse_approval_input(""), Some(ApprovalDecision::Deny));
+        assert_eq!(parse_approval_input("顺便看下测试"), None);
     }
 
     #[test]
@@ -974,7 +1066,7 @@ mod tests {
             "fn main() {}\n```",
         ];
 
-        let mut colored = StreamRenderer::new(true, false);
+        let mut colored = StreamRenderer::new(Screen::new(true), true, false);
         let mut out = Vec::new();
         for chunk in chunks {
             colored.render_markdown_chunk(chunk, &mut out);
@@ -983,15 +1075,15 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             concat!(
-                "\x1b[1;36m# Title\x1b[0m\n",
-                "Run \x1b[33m`cargo test`\x1b[0m.\n",
+                "\x1b[1m# Title\x1b[0m\n",
+                "Run \x1b[36m`cargo test`\x1b[0m.\n",
                 "\x1b[2m```rust\x1b[0m\n",
-                "\x1b[36mfn main() {}\x1b[0m\n",
+                "fn main() {}\n",
                 "\x1b[2m```\x1b[0m",
             )
         );
 
-        let mut plain = StreamRenderer::new(false, true);
+        let mut plain = StreamRenderer::new(Screen::new(false), false, true);
         let mut plain_out = Vec::new();
         for chunk in chunks {
             plain.render_markdown_chunk(chunk, &mut plain_out);
@@ -1003,13 +1095,38 @@ mod tests {
         );
     }
 
+    fn render(chunks: &[&str]) -> String {
+        let mut renderer = StreamRenderer::new(Screen::new(true), true, false);
+        let mut out = Vec::new();
+        for chunk in chunks {
+            renderer.render_markdown_chunk(chunk, &mut out);
+        }
+        renderer.finish_markdown(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
-    fn formatting_helpers_and_prompts_work() {
-        assert_eq!(format_tokens(42), "42");
-        assert_eq!(format_tokens(1_500), "1.5k");
-        assert_eq!(format_tokens(1_250_000), "1.25M");
-        assert_eq!(format_prompt(AgentMode::Auto), "hac › ");
-        assert_eq!(format_prompt(AgentMode::Plan), "hac [plan] › ");
-        assert_eq!(format_prompt(AgentMode::Ask), "hac [ask] › ");
+    fn markdown_bold_survives_chunk_boundaries_and_nesting() {
+        assert_eq!(render(&["**结", "论*", "*：好"]), "\x1b[1m结论\x1b[0m：好");
+        assert_eq!(
+            render(&["**用 `x` 吧**。"]),
+            "\x1b[1m用 \x1b[36m`x`\x1b[0m\x1b[1m 吧\x1b[0m。"
+        );
+        // 列表符号、乘方与未闭合标记保持原样或在行尾收束
+        assert_eq!(render(&["* 项\n2 ** 3 * 4"]), "* 项\n2 ** 3 * 4");
+        assert_eq!(render(&["**未闭合\n下一行"]), "\x1b[1m未闭合\x1b[0m\n下一行");
+        assert_eq!(render(&["结尾**"]), "结尾**");
+        assert_eq!(render(&["**结尾**"]), "\x1b[1m结尾\x1b[0m");
+        assert_eq!(render(&["## **标题**\n"]), "\x1b[1m## 标题\x1b[0m\n");
+    }
+
+    #[test]
+    fn notices_carry_a_distinct_mark_without_color() {
+        let marks: Vec<String> = [Notice::Info, Notice::Done, Notice::Warn, Notice::Fail]
+            .map(|kind| format_notice(false, kind, "x"))
+            .to_vec();
+        assert_eq!(marks, ["  · x", "  ✓ x", "  ! x", "  ✗ x"]);
+        assert_eq!(preview_output(""), "(空)");
+        assert_eq!(preview_output("a\nb"), "共 2 行 · a");
     }
 }
