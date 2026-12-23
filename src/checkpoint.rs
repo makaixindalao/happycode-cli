@@ -110,11 +110,61 @@ struct FileVersion {
     dev_ino: (u64, u64),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ProtectedPaths {
+    /// 整个工作目录在打点时被祖先 `.gitignore` 排除，回滚到此快照时禁止推断为空目录
+    #[serde(default)]
+    work_dir_excluded: bool,
+    /// 受保护的精确相对路径（绝不读取写入 Blob，回滚到此快照时不删除）
+    #[serde(default)]
+    files: BTreeSet<String>,
+    /// 受保护的相对目录前缀（其下整棵子树均不受管，绝不读取写入 Blob，回滚到此快照时不删除）
+    #[serde(default)]
+    dirs: BTreeSet<String>,
+}
+
+impl ProtectedPaths {
+    fn is_empty(&self) -> bool {
+        !self.work_dir_excluded && self.files.is_empty() && self.dirs.is_empty()
+    }
+
+    fn contains_rel(&self, rel_key: &str) -> bool {
+        if self.work_dir_excluded || self.files.contains(rel_key) {
+            return true;
+        }
+        self.dirs
+            .iter()
+            .any(|dir| matches_dir_prefix(rel_key, dir))
+    }
+
+    fn contains_dir_prefix(&self, dir_rel: &str) -> bool {
+        if self.work_dir_excluded {
+            return true;
+        }
+        self.dirs
+            .iter()
+            .any(|dir| matches_dir_prefix(dir_rel, dir))
+    }
+}
+
+fn matches_dir_prefix(rel_key: &str, dir_prefix: &str) -> bool {
+    rel_key == dir_prefix
+        || rel_key
+            .strip_prefix(dir_prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+struct RewindScanContext<'a> {
+    target: &'a CheckpointRecord,
+    target_ignore_rules: &'a IgnoreRules,
+    target_protected: &'a ProtectedPaths,
+}
+
 struct ScanOutput {
     files: BTreeMap<String, FileEntryState>,
     versions: HashMap<String, FileVersion>,
-    /// PreRewind 时命中当前 `.gitignore` 而未读取/未写入 Blob 的目标快照路径
-    protected_paths: BTreeSet<String>,
+    /// 打点时被 `.gitignore` 排除或继承的受保护路径/目录（仅元数据，绝不含文件内容）
+    protected_paths: ProtectedPaths,
     next_cache: HashMap<PathBuf, StatCacheEntry>,
     ignore_rules: IgnoreRules,
     cache_hits: usize,
@@ -348,12 +398,24 @@ impl CheckpointStore {
             }
         };
 
-        // 1. 先执行 PreRewind 安全快照（对 target.files 中当前被忽略路径仅记受保护元数据，绝不读取写入 Blob）
+        // 1. 先加载目标快照的受保护路径与忽略规则，避免撤销回滚时 PreRewind 读取或持久化受保护忽略文件
+        let target_protected = load_protected_paths(&self.store_dir, &target.id)?;
+        let repo_root = find_git_repo_root(&self.work_dir);
+        let base_root = repo_root.as_deref().unwrap_or(&self.work_dir);
+        let target_ignore_rules =
+            build_target_ignore_rules(&self.work_dir, &self.blobs_dir, &target, base_root)?;
+
+        // 2. 执行 PreRewind 安全快照（对受保护及新增忽略路径仅记元数据，绝不读取内容写入 Blob）
+        let rewind_ctx = RewindScanContext {
+            target: &target,
+            target_ignore_rules: &target_ignore_rules,
+            target_protected: &target_protected,
+        };
         let (safety_summary, scan) = self.capture_inner(
             CheckpointTrigger::PreRewind,
             format!("回滚至 {} 前的自动保护快照", target.id),
             target.message_index,
-            Some(&target.files),
+            Some(&rewind_ctx),
         )?;
 
         #[cfg(test)]
@@ -361,9 +423,13 @@ impl CheckpointStore {
             hook(&self.work_dir);
         }
 
-        // 2. 构建完整回滚计划，在删除或修改任何文件前校验全部 Blob 哈希、路径冲突与当前版本
-        let (to_delete, to_restore, removable_dirs, unchanged_count) =
-            self.build_rewind_plan(&target, &scan)?;
+        // 3. 构建完整回滚计划，在删除或修改任何文件前校验全部 Blob 哈希、路径冲突与当前版本
+        let (to_delete, to_restore, removable_dirs, unchanged_count) = self.build_rewind_plan(
+            &target,
+            &scan,
+            &target_protected,
+            &target_ignore_rules,
+        )?;
 
         // 3. 删除目标快照之后在受管范围内新建的文件（执行前逐个核对版本防外部并发覆盖）
         let mut deleted_files = Vec::new();
@@ -444,14 +510,14 @@ impl CheckpointStore {
         trigger: CheckpointTrigger,
         label: String,
         message_index: usize,
-        ensure_target_files: Option<&BTreeMap<String, FileEntryState>>,
+        rewind_ctx: Option<&RewindScanContext<'_>>,
     ) -> Result<(CheckpointSummary, ScanOutput)> {
         let scan = scan_workspace(
             &self.work_dir,
             &self.store_dir,
             &self.blobs_dir,
             &self.stat_cache,
-            ensure_target_files,
+            rewind_ctx,
         )?;
 
         let created_at_secs = now_unix_secs();
@@ -509,16 +575,14 @@ impl CheckpointStore {
         &self,
         target: &CheckpointRecord,
         scan: &ScanOutput,
+        target_protected: &ProtectedPaths,
+        target_ignore_rules: &IgnoreRules,
     ) -> Result<(
         Vec<(String, PathBuf, FileVersion)>,
         Vec<(String, PathBuf, RestoreSpec)>,
         BTreeSet<PathBuf>,
         usize,
     )> {
-        let target_protected = load_protected_paths(&self.store_dir, &target.id)?;
-        let target_ignore_rules =
-            build_target_ignore_rules(&self.work_dir, &self.blobs_dir, target, &scan.ignore_rules.base_root)?;
-
         let mut to_delete = Vec::new();
         let mut planned_deletes = BTreeSet::new();
 
@@ -526,7 +590,7 @@ impl CheckpointStore {
             if !matches!(cur_state, FileEntryState::Present { .. }) {
                 continue;
             }
-            if target.files.contains_key(rel_key) || target_protected.contains(rel_key) {
+            if target.files.contains_key(rel_key) || target_protected.contains_rel(rel_key) {
                 continue;
             }
             let abs_path = join_safe_rel_path(&self.work_dir, rel_key)?;
@@ -690,7 +754,7 @@ fn scan_workspace(
     store_dir: &Path,
     blobs_dir: &Path,
     stat_cache: &HashMap<PathBuf, StatCacheEntry>,
-    ensure_target_files: Option<&BTreeMap<String, FileEntryState>>,
+    rewind_ctx: Option<&RewindScanContext<'_>>,
 ) -> Result<ScanOutput> {
     let repo_root = find_git_repo_root(work_dir);
     let in_git_repo = repo_root.is_some();
@@ -698,7 +762,12 @@ fn scan_workspace(
 
     let mut files = BTreeMap::new();
     let mut versions = HashMap::new();
-    let mut protected_paths = BTreeSet::new();
+    let mut protected_paths = rewind_ctx
+        .map(|ctx| ctx.target_protected.clone())
+        .unwrap_or_default();
+    if ignore_rules.work_dir_ignored {
+        protected_paths.work_dir_excluded = true;
+    }
     let mut next_cache = HashMap::with_capacity(stat_cache.len());
     let mut cache_hits = 0usize;
     let mut hashed_files = 0usize;
@@ -707,9 +776,11 @@ fn scan_workspace(
         .starts_with(work_dir)
         .then(|| store_dir.to_path_buf());
     let filter_skip_store = skip_store_dir.clone();
+    let filter_work_dir = work_dir.to_path_buf();
+    let filter_protected = protected_paths.clone();
 
-    // 若 work_dir 自身或上级目录已被祖先 .gitignore 排除，直接跳过受管遍历，避免收录被忽略目录内容
-    if !ignore_rules.work_dir_ignored {
+    // 若 work_dir 自身或上级目录已被祖先 .gitignore 排除（或继承了目标快照的排除标记），直接跳过受管遍历
+    if !ignore_rules.work_dir_ignored && !protected_paths.work_dir_excluded {
         let mut walker = WalkBuilder::new(work_dir);
         walker
             // 保留普通隐藏配置（如 .gitignore、.github/、.env.example），.git 与密钥另行拦截
@@ -734,6 +805,17 @@ fn scan_workspace(
                     && entry.path() == skip.as_path()
                 {
                     return false;
+                }
+                if let Ok(rel_raw) = entry.path().strip_prefix(&filter_work_dir)
+                    && let Ok(rel_key) = normalize_rel_path(rel_raw)
+                {
+                    if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                        if filter_protected.contains_dir_prefix(&rel_key) {
+                            return false;
+                        }
+                    } else if filter_protected.contains_rel(&rel_key) {
+                        return false;
+                    }
                 }
                 true
             });
@@ -768,6 +850,9 @@ fn scan_workspace(
                     continue;
                 }
             };
+            if protected_paths.contains_rel(&rel_key) {
+                continue;
+            }
 
             let metadata = entry.metadata().with_context(|| {
                 format!("读取文件元数据失败，已中止快照: {}", abs_path.display())
@@ -797,10 +882,12 @@ fn scan_workspace(
         }
     }
 
-    // 针对 PreRewind：先判定忽略状态，对当前被忽略的目标路径仅记录受保护元数据，绝不读取内容写入 Blob
-    if let Some(target_files) = ensure_target_files {
-        for (rel_key, target_state) in target_files {
-            if files.contains_key(rel_key) {
+    // 针对 PreRewind：先判定条目真实类型与忽略状态，仅记录受保护路径/目录子树元数据，绝不读取内容写入 Blob
+    if let Some(ctx) = rewind_ctx
+        && !protected_paths.work_dir_excluded
+    {
+        for (rel_key, target_state) in &ctx.target.files {
+            if files.contains_key(rel_key) || protected_paths.contains_rel(rel_key) {
                 continue;
             }
             if !matches!(target_state, FileEntryState::Present { .. }) {
@@ -814,9 +901,6 @@ fn scan_workspace(
             {
                 continue;
             }
-            if !ignore_rules.is_ignored(&abs_path, false) {
-                continue;
-            }
             // 若父路径已变成普通文件/符号链接或不存在，该子路径当前不存在，无需标记保护
             if !matches!(
                 inspect_target_parent_state(work_dir, rel_key, None),
@@ -825,8 +909,15 @@ fn scan_workspace(
                 continue;
             }
             match fs::symlink_metadata(&abs_path) {
-                Ok(_) => {
-                    protected_paths.insert(rel_key.clone());
+                Ok(meta) => {
+                    let is_dir = meta.file_type().is_dir();
+                    if ignore_rules.is_ignored(&abs_path, is_dir) {
+                        if is_dir {
+                            protected_paths.dirs.insert(rel_key.clone());
+                        } else {
+                            protected_paths.files.insert(rel_key.clone());
+                        }
+                    }
                 }
                 Err(err)
                     if matches!(
@@ -840,6 +931,17 @@ fn scan_workspace(
                 }
             }
         }
+
+        // 若 .gitignore 相对目标快照发生变化，轻量遍历元数据以保护回滚前新建且被当前规则忽略的文件/目录
+        if gitignore_files_changed(ctx.target, &files) {
+            collect_newly_unignored_protected_paths(
+                work_dir,
+                skip_store_dir.as_deref(),
+                &ignore_rules,
+                ctx.target_ignore_rules,
+                &mut protected_paths,
+            )?;
+        }
     }
 
     Ok(ScanOutput {
@@ -851,6 +953,76 @@ fn scan_workspace(
         cache_hits,
         hashed_files,
     })
+}
+
+fn gitignore_files_changed(
+    target: &CheckpointRecord,
+    current_files: &BTreeMap<String, FileEntryState>,
+) -> bool {
+    let is_gi = |k: &str| k == ".gitignore" || k.ends_with("/.gitignore");
+    let target_gis = target.files.iter().filter(|(k, _)| is_gi(k));
+    let current_gis = current_files.iter().filter(|(k, _)| is_gi(k));
+    !target_gis.eq(current_gis)
+}
+
+fn collect_newly_unignored_protected_paths(
+    work_dir: &Path,
+    skip_store_dir: Option<&Path>,
+    current_ignore_rules: &IgnoreRules,
+    target_ignore_rules: &IgnoreRules,
+    protected_paths: &mut ProtectedPaths,
+) -> Result<()> {
+    let mut stack = vec![work_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry_res in
+            fs::read_dir(&dir).with_context(|| format!("遍历受保护忽略项失败: {}", dir.display()))?
+        {
+            let entry = entry_res
+                .with_context(|| format!("读取受保护忽略项目录条目失败: {}", dir.display()))?;
+            let path = entry.path();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if skip_store_dir == Some(path.as_path()) {
+                continue;
+            }
+            let ft = entry
+                .file_type()
+                .with_context(|| format!("读取条目类型失败: {}", path.display()))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let rel_raw = path
+                .strip_prefix(work_dir)
+                .with_context(|| format!("受保护项路径越界: {}", path.display()))?;
+            let Ok(rel_key) = normalize_rel_path(rel_raw) else {
+                continue;
+            };
+            if ft.is_dir() {
+                if protected_paths.contains_dir_prefix(&rel_key) {
+                    continue;
+                }
+                if current_ignore_rules.is_ignored(&path, true) {
+                    if !target_ignore_rules.is_ignored(&path, true) {
+                        protected_paths.dirs.insert(rel_key);
+                    }
+                    // 剪枝：不进入当前已被忽略的目录内部
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() {
+                if is_secret_file(&path) || protected_paths.contains_rel(&rel_key) {
+                    continue;
+                }
+                if current_ignore_rules.is_ignored(&path, false)
+                    && !target_ignore_rules.is_ignored(&path, false)
+                {
+                    protected_paths.files.insert(rel_key);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn snapshot_single_file(
@@ -1028,7 +1200,7 @@ fn protected_paths_file(store_dir: &Path, id: &str) -> Result<PathBuf> {
 fn save_protected_paths(
     store_dir: &Path,
     id: &str,
-    protected: &BTreeSet<String>,
+    protected: &ProtectedPaths,
 ) -> Result<bool> {
     if protected.is_empty() {
         return Ok(false);
@@ -1064,12 +1236,12 @@ fn save_protected_paths(
     Ok(true)
 }
 
-fn load_protected_paths(store_dir: &Path, id: &str) -> Result<BTreeSet<String>> {
+fn load_protected_paths(store_dir: &Path, id: &str) -> Result<ProtectedPaths> {
     let path = protected_paths_file(store_dir, id)?;
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .with_context(|| format!("解析受保护路径清单失败: {}", path.display())),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ProtectedPaths::default()),
         Err(err) => {
             Err(err).with_context(|| format!("读取受保护路径清单失败: {}", path.display()))
         }
@@ -2428,7 +2600,22 @@ mod tests {
         store.rewind_files(&cp1.id).unwrap();
         assert_eq!(fs::read_to_string(sub.join("added.txt")).unwrap(), "keep-me");
 
-        // 上级目录被忽略时同样生效
+        // 解除仓库根的忽略规则后再回滚到 cp1：仍不得将排除状态下捕获的空快照误判为空目录而删除原有文件
+        fs::write(repo.join(".gitignore"), "").unwrap();
+        store.rewind_files(&cp1.id).unwrap();
+        assert_eq!(
+            fs::read_to_string(sub.join("inside.txt")).unwrap(),
+            "SHOULD_NOT_BE_STORED_123"
+        );
+        assert_eq!(fs::read_to_string(sub.join("added.txt")).unwrap(), "keep-me");
+        let dumped_after_unignore = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_unignore
+                .windows(b"SHOULD_NOT_BE_STORED_123".len())
+                .any(|w| w == b"SHOULD_NOT_BE_STORED_123")
+        );
+
+        // 恢复忽略规则验证上级目录被忽略时同样生效
         fs::write(repo.join(".gitignore"), "packages/\n").unwrap();
         let cp2 = store
             .capture(CheckpointTrigger::Manual, "ignored-parent", 1)
@@ -2504,6 +2691,13 @@ mod tests {
 
         // 通过 PreRewind 撤销回滚：.gitignore 与 other.txt 回到回滚前，data.txt 与大文件无损保留不被误删
         store.rewind_files(&safety_id).unwrap();
+        let dumped_after_undo = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_undo
+                .windows(b"PRIVATE_IGNORED_SECRET_8899".len())
+                .any(|w| w == b"PRIVATE_IGNORED_SECRET_8899"),
+            "撤销回滚的 PreRewind 同样不得读取或持久化受保护忽略文件的私密内容"
+        );
         assert_eq!(
             fs::read_to_string(work.join(".gitignore")).unwrap(),
             "*.log\ndata.txt\nbig_later.txt\n"
@@ -2520,6 +2714,91 @@ mod tests {
             fs::read_to_string(work.join("other.txt")).unwrap(),
             "other-v2\n"
         );
+    }
+
+    #[test]
+    fn ignored_dir_rule_and_new_ignored_files_survive_rewind_and_undo_without_leaking() {
+        let root = TestDir::new("ignored_dir_and_new");
+        let work = root.path().join("ws");
+        let store_dir = root.path().join("store");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(work.join("entry"), "was-file\n").unwrap();
+        fs::write(work.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let mut store = CheckpointStore::open(work.clone(), store_dir.clone()).unwrap();
+        let cp1 = store
+            .capture(CheckpointTrigger::Manual, "cp1", 0)
+            .unwrap();
+
+        // 1. 将目标文件换成带目录专用忽略规则 entry/ 的目录，同时新建被忽略的 local.json 与 dist/
+        fs::remove_file(work.join("entry")).unwrap();
+        fs::create_dir_all(work.join("entry")).unwrap();
+        fs::write(work.join("entry/keep.txt"), "ENTRY_DIR_SECRET_1122").unwrap();
+        fs::write(work.join("local.json"), "LOCAL_JSON_SECRET_3344").unwrap();
+        fs::create_dir_all(work.join("dist")).unwrap();
+        fs::write(work.join("dist/bundle.js"), "DIST_SECRET_5566").unwrap();
+        fs::write(work.join(".gitignore"), "*.log\nentry/\nlocal.json\ndist/\n").unwrap();
+        fs::write(work.join("main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+
+        // 首次回滚：恢复旧 .gitignore 与 main.rs，但不覆盖也不读取上述忽略目录和文件
+        let report = store.rewind_files(&cp1.id).unwrap();
+        let safety_id = report.safety_checkpoint_id.unwrap();
+        assert_eq!(fs::read_to_string(work.join(".gitignore")).unwrap(), "*.log\n");
+        assert_eq!(fs::read_to_string(work.join("main.rs")).unwrap(), "fn main() {}\n");
+        assert_eq!(
+            fs::read_to_string(work.join("entry/keep.txt")).unwrap(),
+            "ENTRY_DIR_SECRET_1122"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("local.json")).unwrap(),
+            "LOCAL_JSON_SECRET_3344"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("dist/bundle.js")).unwrap(),
+            "DIST_SECRET_5566"
+        );
+
+        let dumped_after_rewind = collect_store_contents(&store_dir);
+        for secret in [
+            b"ENTRY_DIR_SECRET_1122".as_slice(),
+            b"LOCAL_JSON_SECRET_3344".as_slice(),
+            b"DIST_SECRET_5566".as_slice(),
+        ] {
+            assert!(!dumped_after_rewind.windows(secret.len()).any(|w| w == secret));
+        }
+
+        // 撤销回滚：即使当前磁盘 .gitignore 已不含上述规则，也不得读取或删除这些受保护文件/目录子树
+        store.rewind_files(&safety_id).unwrap();
+        assert_eq!(
+            fs::read_to_string(work.join(".gitignore")).unwrap(),
+            "*.log\nentry/\nlocal.json\ndist/\n"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("main.rs")).unwrap(),
+            "fn main() { let _ = 1; }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("entry/keep.txt")).unwrap(),
+            "ENTRY_DIR_SECRET_1122"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("local.json")).unwrap(),
+            "LOCAL_JSON_SECRET_3344"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("dist/bundle.js")).unwrap(),
+            "DIST_SECRET_5566"
+        );
+
+        let dumped_after_undo = collect_store_contents(&store_dir);
+        for secret in [
+            b"ENTRY_DIR_SECRET_1122".as_slice(),
+            b"LOCAL_JSON_SECRET_3344".as_slice(),
+            b"DIST_SECRET_5566".as_slice(),
+        ] {
+            assert!(!dumped_after_undo.windows(secret.len()).any(|w| w == secret));
+        }
     }
 
     #[test]
