@@ -267,10 +267,11 @@ impl IgnoreRules {
         Ok(())
     }
 
-    /// 为被保护目录剪枝跳过的精确路径补加载祖先目录中的 `.gitignore`（遇到已被忽略的祖先即停止）
-    fn record_ancestors_within(&mut self, work_dir: &Path, abs_path: &Path) -> Result<()> {
+    /// 为被保护目录剪枝跳过的精确路径补加载祖先目录中的 `.gitignore`；
+    /// 若任意祖先目录已被忽略则返回 `true`（禁止后代通过 `!file` 反向规则重新纳管）
+    fn record_ancestors_within(&mut self, work_dir: &Path, abs_path: &Path) -> Result<bool> {
         let Ok(rel) = abs_path.strip_prefix(work_dir) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut cur = work_dir.to_path_buf();
         let mut comps = rel.components().peekable();
@@ -280,11 +281,11 @@ impl IgnoreRules {
             }
             cur.push(comp.as_os_str());
             if self.is_ignored(&cur, true) {
-                break;
+                return Ok(true);
             }
             self.record_dir(&cur)?;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn insert_matcher(&mut self, dir: PathBuf, gi: Gitignore) {
@@ -298,11 +299,35 @@ impl IgnoreRules {
         self.is_ignored_raw(abs_path, is_dir)
     }
 
+    /// 按 Git 自顶向下目录剪枝语义匹配路径：祖先目录一旦被忽略，后代不得通过反向规则重新纳管
     fn is_ignored_raw(&self, abs_path: &Path, is_dir: bool) -> bool {
+        if abs_path == self.base_root {
+            return false;
+        }
+        if let Ok(rel) = abs_path.strip_prefix(&self.base_root) {
+            let mut cur = self.base_root.clone();
+            let mut comps = rel.components().peekable();
+            while let Some(comp) = comps.next() {
+                if comps.peek().is_none() {
+                    break;
+                }
+                cur.push(comp.as_os_str());
+                if self.match_entry_only(&cur, true) {
+                    return true;
+                }
+            }
+        }
+        self.match_entry_only(abs_path, is_dir)
+    }
+
+    fn match_entry_only(&self, abs_path: &Path, is_dir: bool) -> bool {
+        if abs_path == self.base_root {
+            return false;
+        }
         let mut cur = abs_path.parent();
         while let Some(dir) = cur {
             if let Some(gi) = self.matchers.get(dir) {
-                match gi.matched_path_or_any_parents(abs_path, is_dir) {
+                match gi.matched(abs_path, is_dir) {
                     ignore::Match::Ignore(_) => return true,
                     ignore::Match::Whitelist(_) => return false,
                     ignore::Match::None => {}
@@ -976,11 +1001,11 @@ fn scan_workspace(
             ) {
                 continue;
             }
-            ignore_rules.record_ancestors_within(work_dir, &abs_path)?;
+            let ancestor_ignored = ignore_rules.record_ancestors_within(work_dir, &abs_path)?;
             match fs::symlink_metadata(&abs_path) {
                 Ok(meta) => {
                     let is_dir = meta.file_type().is_dir();
-                    if ignore_rules.is_ignored(&abs_path, is_dir) {
+                    if ancestor_ignored || ignore_rules.is_ignored(&abs_path, is_dir) {
                         if !protected_paths.contains_rel(rel_key) {
                             if is_dir {
                                 protected_paths.dirs.insert(rel_key.clone());
@@ -1034,8 +1059,9 @@ fn scan_workspace(
             ) {
                 continue;
             }
-            ignore_rules.record_ancestors_within(work_dir, &abs_path)?;
-            if ignore_rules.is_ignored(&abs_path, false) {
+            if ignore_rules.record_ancestors_within(work_dir, &abs_path)?
+                || ignore_rules.is_ignored(&abs_path, false)
+            {
                 continue;
             }
             let metadata = match fs::symlink_metadata(&abs_path) {
@@ -3035,6 +3061,32 @@ mod tests {
                 .any(|w| w == b"REBUILT_IGNORED_SECRET_9900")
         );
         fs::remove_file(work.join("dist/.gitignore")).unwrap();
+        fs::remove_file(work.join("dist/a.js")).unwrap();
+        fs::write(work.join(".gitignore"), "dist/\n").unwrap();
+
+        // ISS-030：祖先目录 dist/ 已被忽略时，!dist/a.js 反向规则不得绕过剪枝（覆盖 recreated_files 与 target.files 两条精确补扫分支）
+        fs::write(work.join(".gitignore"), "dist/\n!dist/a.js\n").unwrap();
+        fs::write(work.join("dist/a.js"), "NEGATED_IGNORED_SECRET_1234").unwrap();
+        let negated_reuse_report = store.rewind_files(&safety_id).unwrap();
+        assert!(!negated_reuse_report.deleted_files.contains(&"dist/a.js".to_string()));
+        assert!(!negated_reuse_report.restored_files.contains(&"dist/a.js".to_string()));
+        assert_eq!(
+            fs::read_to_string(work.join("dist/a.js")).unwrap(),
+            "NEGATED_IGNORED_SECRET_1234"
+        );
+        let negated_s2_report = store.rewind_files(&safety_2_id).unwrap();
+        assert!(!negated_s2_report.deleted_files.contains(&"dist/a.js".to_string()));
+        assert!(!negated_s2_report.restored_files.contains(&"dist/a.js".to_string()));
+        assert_eq!(
+            fs::read_to_string(work.join("dist/a.js")).unwrap(),
+            "NEGATED_IGNORED_SECRET_1234"
+        );
+        let dumped_after_negated = collect_store_contents(&store_dir);
+        assert!(
+            !dumped_after_negated
+                .windows(b"NEGATED_IGNORED_SECRET_1234".len())
+                .any(|w| w == b"NEGATED_IGNORED_SECRET_1234")
+        );
         fs::remove_file(work.join("dist/a.js")).unwrap();
         fs::write(work.join(".gitignore"), "dist/\n").unwrap();
 
