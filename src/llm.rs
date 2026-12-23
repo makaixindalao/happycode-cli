@@ -61,6 +61,7 @@ pub fn is_context_length_exceeded(err: &anyhow::Error) -> bool {
 }
 
 /// LLM 请求重试前向调用方发出的状态通知
+#[allow(dead_code)] // 由后续编排层/交互层单元读取展示
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryNotice<'a> {
     pub attempt: u32,
@@ -364,9 +365,123 @@ fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_timeout() || err.is_body() || err.is_request()
 }
 
-fn is_context_length_body(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    const UNAMBIGUOUS_PATTERNS: &[&str] = &[
+#[derive(Debug, Default)]
+struct ErrorPayloadMeta {
+    codes: Vec<String>,
+    message: Option<String>,
+}
+
+fn extract_error_meta(body: &str) -> ErrorPayloadMeta {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return ErrorPayloadMeta::default();
+    };
+    let mut codes = Vec::new();
+    let mut push_field = |obj: &serde_json::Map<String, Value>, key: &str| {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                codes.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    };
+
+    let message = if let Some(err_obj) = val.get("error").and_then(Value::as_object) {
+        push_field(err_obj, "code");
+        push_field(err_obj, "type");
+        err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase())
+    } else if let Some(err_str) = val.get("error").and_then(Value::as_str) {
+        Some(err_str.to_ascii_lowercase())
+    } else if let Some(root_obj) = val.as_object() {
+        push_field(root_obj, "code");
+        push_field(root_obj, "type");
+        root_obj
+            .get("message")
+            .or_else(|| root_obj.get("detail"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase())
+    } else {
+        None
+    };
+
+    ErrorPayloadMeta { codes, message }
+}
+
+fn is_rate_limit_text(lower: &str) -> bool {
+    lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("tokens per min")
+        || lower.contains("tokens per sec")
+        || lower.contains("requests per min")
+        || lower.contains("per minute")
+        || lower.contains("per second")
+        || lower.contains("too many requests")
+}
+
+/// 统一判断错误响应是否属于上下文超限：
+/// 1. 优先判定明确的结构化错误码/类型（限流等非上下文错误码先排除，明确超限错误码跨所有非 2xx 生效）；
+/// 2. 在模糊文案匹配前先排除限流/TPM 描述，避免误触发压缩续跑；
+/// 3. 自由文本仅在常见上下文超限状态码（400/413/422）或无状态码的 SSE error 载荷下生效。
+fn is_context_length_error(status: Option<reqwest::StatusCode>, body: &str) -> bool {
+    let meta = extract_error_meta(body);
+
+    const NON_CONTEXT_CODES: &[&str] = &[
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "rate_limited",
+        "too_many_requests",
+        "quota_exceeded",
+        "insufficient_quota",
+        "authentication_error",
+        "invalid_api_key",
+        "overloaded_error",
+    ];
+    if meta
+        .codes
+        .iter()
+        .any(|c| NON_CONTEXT_CODES.contains(&c.as_str()))
+    {
+        return false;
+    }
+
+    const CONTEXT_LENGTH_CODES: &[&str] = &[
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "model_context_window_exceeded",
+        "prompt_too_long",
+        "input_too_long",
+        "context_too_long",
+    ];
+    if meta
+        .codes
+        .iter()
+        .any(|c| CONTEXT_LENGTH_CODES.contains(&c.as_str()))
+    {
+        return true;
+    }
+
+    if let Some(status) = status
+        && !matches!(status.as_u16(), 400 | 413 | 422)
+    {
+        return false;
+    }
+
+    let lower_body;
+    let text = match meta.message.as_deref() {
+        Some(msg) => msg,
+        None => {
+            lower_body = body.to_ascii_lowercase();
+            &lower_body
+        }
+    };
+
+    if is_rate_limit_text(text) {
+        return false;
+    }
+
+    const CONTEXT_LENGTH_PATTERNS: &[&str] = &[
         "context_length_exceeded",
         "context_window_exceeded",
         "context length exceeded",
@@ -381,34 +496,23 @@ fn is_context_length_body(body: &str) -> bool {
         "exceeds the maximum number of tokens",
         "exceeds the context",
         "reduce the length of the messages",
+        "too many tokens",
     ];
-    if UNAMBIGUOUS_PATTERNS.iter().any(|p| lower.contains(p)) {
-        return true;
-    }
-
-    // 避免网关在 400/422 中携带 TPM 限流文案（如 "too many tokens per minute"）时误判为上下文超限
-    let is_rate_limit = lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("tokens per min")
-        || lower.contains("tokens per sec");
-    !is_rate_limit && lower.contains("too many tokens")
-}
-
-fn is_context_length_status_and_body(status: reqwest::StatusCode, body: &str) -> bool {
-    matches!(status.as_u16(), 400 | 413 | 422) && is_context_length_body(body)
+    CONTEXT_LENGTH_PATTERNS.iter().any(|p| text.contains(p))
 }
 
 fn classify_http_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
     let message = format!("LLM 接口返回错误 ({status}): {body}");
-    if is_context_length_status_and_body(status, body) {
+    if is_context_length_error(Some(status), body) {
         ContextLengthExceeded(message).into()
     } else {
         anyhow!(message)
     }
 }
 
-fn error_from_stream_message(message: String) -> anyhow::Error {
-    if is_context_length_body(&message) {
+fn error_from_stream_payload(payload: &str) -> anyhow::Error {
+    let message = format!("LLM 流式接口返回错误: {payload}");
+    if is_context_length_error(None, payload) {
         ContextLengthExceeded(message).into()
     } else {
         anyhow!(message)
@@ -860,6 +964,8 @@ struct StreamChunk {
 struct StreamChoice {
     #[serde(default)]
     delta: Option<StreamDeltaPayload>,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -909,6 +1015,7 @@ struct SseAccumulator {
     reasoning_content: String,
     tool_calls: BTreeMap<usize, PartialToolCall>,
     usage: Option<Usage>,
+    saw_finish_reason: bool,
 }
 
 impl SseAccumulator {
@@ -930,12 +1037,19 @@ impl SseAccumulator {
             .with_context(|| format!("解析 LLM SSE 分片 JSON 失败，原始分片：{trimmed}"))?;
 
         if let Some(err) = chunk.error {
-            return Err(error_from_stream_message(format!(
-                "LLM 流式接口返回错误: {err}"
-            )));
+            let raw = err.to_string();
+            return Err(error_from_stream_payload(&raw));
         }
 
-        if let Some(delta) = chunk.choices.into_iter().next().and_then(|c| c.delta) {
+        if let Some(choice) = chunk.choices.into_iter().next() {
+            if choice
+                .finish_reason
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                self.saw_finish_reason = true;
+            }
+            if let Some(delta) = choice.delta {
             if let Some(reasoning) = delta
                 .reasoning_content
                 .as_deref()
@@ -972,6 +1086,7 @@ impl SseAccumulator {
                     }
                 }
             }
+            }
         }
 
         if let Some(raw_usage) = chunk.usage.filter(RawUsage::has_any_field) {
@@ -979,13 +1094,6 @@ impl SseAccumulator {
         }
 
         Ok(false)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.content.is_empty()
-            && self.reasoning_content.is_empty()
-            && self.tool_calls.is_empty()
-            && self.usage.is_none()
     }
 
     fn finish(self) -> ChatOutcome {
@@ -1310,16 +1418,49 @@ impl OpenAiClient {
         );
 
         if !status.is_success() {
-            if is_retryable_status(status) {
-                let retry_after =
-                    extract_retry_after(response.headers(), self.retry_policy.max_retry_after);
-                let body = match read_text_cancellable(response, cancel).await {
-                    Ok(text) => text,
-                    Err(err) if is_cancelled_error(&err) => {
-                        return Err(AttemptError::Fatal(err));
-                    }
-                    Err(_) => String::new(),
-                };
+            let retryable_status = is_retryable_status(status);
+            let retry_after = if retryable_status {
+                extract_retry_after(response.headers(), self.retry_policy.max_retry_after)
+            } else {
+                None
+            };
+            let body = match read_text_cancellable(response, cancel).await {
+                Ok(text) => text,
+                Err(err) if is_cancelled_error(&err) => {
+                    return Err(AttemptError::Fatal(err));
+                }
+                Err(err) if retryable_status => {
+                    tracing::warn!(
+                        session_id,
+                        model = %target.model,
+                        endpoint = %target.endpoint,
+                        status = status.as_u16(),
+                        elapsed_ms = elapsed_millis(started_at),
+                        error = %err,
+                        "读取可重试非成功响应体失败，按状态码继续重试"
+                    );
+                    return Err(AttemptError::Retryable {
+                        err: anyhow!("LLM 接口返回错误 ({status}): 读取响应体失败"),
+                        reason: retry_reason_for_status(status),
+                        retry_after,
+                    });
+                }
+                Err(err) => return Err(AttemptError::Fatal(err)),
+            };
+
+            let classified = classify_http_error(status, &body);
+            if is_context_length_exceeded(&classified) {
+                tracing::warn!(
+                    session_id,
+                    model = %target.model,
+                    endpoint = %target.endpoint,
+                    status = status.as_u16(),
+                    elapsed_ms = elapsed_millis(started_at),
+                    "LLM 流式接口返回上下文超限错误"
+                );
+                return Err(AttemptError::Fatal(classified));
+            }
+            if retryable_status {
                 tracing::warn!(
                     session_id,
                     model = %target.model,
@@ -1329,15 +1470,12 @@ impl OpenAiClient {
                     "LLM 流式接口返回可重试状态"
                 );
                 return Err(AttemptError::Retryable {
-                    err: anyhow!("LLM 接口返回错误 ({status}): {body}"),
+                    err: classified,
                     reason: retry_reason_for_status(status),
                     retry_after,
                 });
             }
 
-            let body = read_text_cancellable(response, cancel)
-                .await
-                .map_err(AttemptError::Fatal)?;
             tracing::warn!(
                 session_id,
                 model = %target.model,
@@ -1346,7 +1484,7 @@ impl OpenAiClient {
                 elapsed_ms = elapsed_millis(started_at),
                 "LLM 流式接口返回非成功状态"
             );
-            return Err(AttemptError::Fatal(classify_http_error(status, &body)));
+            return Err(AttemptError::Fatal(classified));
         }
 
         // 兜底兼容：若服务端忽略 stream=true 直接返回 application/json，按普通响应解析并补发回调
@@ -1484,10 +1622,7 @@ impl OpenAiClient {
                     elapsed_ms = elapsed_millis(started_at),
                     "LLM SSE 事件流返回 error 事件"
                 );
-                return Err(AttemptError::Fatal(error_from_stream_message(format!(
-                    "LLM 流式接口返回错误: {}",
-                    event.data
-                ))));
+                return Err(AttemptError::Fatal(error_from_stream_payload(&event.data)));
             }
             if accumulator
                 .push_data(&event.data, &mut tracking_delta)
@@ -1498,12 +1633,17 @@ impl OpenAiClient {
             }
         }
 
-        if !saw_done && !emitted_any_delta && accumulator.is_empty() {
-            return Err(AttemptError::Retryable {
-                err: anyhow!("LLM 流式响应在输出任何内容前断开"),
-                reason: "空流断开".to_string(),
-                retry_after: None,
-            });
+        if !saw_done && !accumulator.saw_finish_reason {
+            let err = anyhow!("LLM 流式响应在收到结束标记前断开");
+            return if !emitted_any_delta {
+                Err(AttemptError::Retryable {
+                    err,
+                    reason: "流式未完整结束".to_string(),
+                    retry_after: None,
+                })
+            } else {
+                Err(AttemptError::Fatal(err))
+            };
         }
 
         let outcome = accumulator.finish();
@@ -2191,6 +2331,18 @@ mod tests {
                 reqwest::StatusCode::BAD_REQUEST,
                 r#"{"error":{"message":"Too many tokens in request payload"}}"#,
             ),
+            (
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":{"code":"context_length_exceeded","message":"prompt exceeded limit"}}"#,
+            ),
+            (
+                reqwest::StatusCode::BAD_GATEWAY,
+                r#"{"error":{"code":"context_window_exceeded","message":"upstream rejected"}}"#,
+            ),
+            (
+                reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+                r#"{"error":{"type":"prompt_too_long","message":"too long"}}"#,
+            ),
         ];
 
         for (status, body) in positive_cases {
@@ -2214,6 +2366,18 @@ mod tests {
             ),
             (
                 reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"Token limit exceeded for tokens per minute"}}"#,
+            ),
+            (
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"Token limit exceeded for tokens per minute"}}"#,
+            ),
+            (
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"context window TPM limit reached"}}"#,
+            ),
+            (
+                reqwest::StatusCode::BAD_REQUEST,
                 r#"{"error":{"message":"invalid parameter: temperature"}}"#,
             ),
             (
@@ -2233,6 +2397,13 @@ mod tests {
                 "不应误判为上下文超限: status={status}, body={body}"
             );
         }
+
+        assert!(is_context_length_exceeded(&error_from_stream_payload(
+            r#"{"code":"context_length_exceeded","message":"too long"}"#
+        )));
+        assert!(!is_context_length_exceeded(&error_from_stream_payload(
+            r#"{"code":"rate_limit_exceeded","message":"Token limit exceeded for tokens per minute"}"#
+        )));
     }
 
     #[test]
@@ -2589,6 +2760,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_stream_handles_incomplete_eof_for_tool_calls_usage_and_finish_reason() {
+        let cancel = CancellationToken::new();
+
+        // 1. 仅收到部分 tool_calls 片段后正常 EOF（无 finish_reason / [DONE]）-> 重试成功
+        let (base_url, server) = serve_sequence(vec![
+            MockHttpAction::Full {
+                status: "200 OK",
+                headers: vec![("Content-Type", "text/event-stream")],
+                body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n".to_string(),
+            },
+            sse_text_response("重试完成"),
+        ]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(3));
+        let mut retries = 0usize;
+        let outcome = client
+            .chat_stream_for(
+                "sess-eof-tool",
+                None,
+                &[Message::user("hi")],
+                &[],
+                &cancel,
+                &mut |_| {},
+                &mut |_| retries += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("重试完成"));
+        assert!(outcome.message.tool_calls.is_none());
+        assert_eq!(retries, 1);
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        // 2. 仅收到 usage 分片后正常 EOF（无 finish_reason / [DONE]）-> 重试成功
+        let (base_url, server) = serve_sequence(vec![
+            MockHttpAction::Full {
+                status: "200 OK",
+                headers: vec![("Content-Type", "text/event-stream")],
+                body: "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}}\n\n".to_string(),
+            },
+            sse_text_response("usage重试完成"),
+        ]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(3));
+        let mut retries = 0usize;
+        let outcome = client
+            .chat_stream_for(
+                "sess-eof-usage",
+                None,
+                &[Message::user("hi")],
+                &[],
+                &cancel,
+                &mut |_| {},
+                &mut |_| retries += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("usage重试完成"));
+        assert_eq!(retries, 1);
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        // 3. 已输出正文增量但正常 EOF 且缺少 finish_reason / [DONE] -> 返回错误且不重放
+        let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"截断\"}}]}\n\n"
+                .to_string(),
+        }]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(3));
+        let mut emitted = String::new();
+        let mut retries = 0usize;
+        let err = client
+            .chat_stream_for(
+                "sess-eof-after-delta",
+                None,
+                &[Message::user("hi")],
+                &[],
+                &cancel,
+                &mut |d| {
+                    if let StreamDelta::Text(s) = d {
+                        emitted.push_str(s);
+                    }
+                },
+                &mut |_| retries += 1,
+            )
+            .await
+            .unwrap_err();
+        assert!(!is_cancelled_error(&err));
+        assert_eq!(emitted, "截断");
+        assert_eq!(retries, 0);
+        assert_eq!(server.join().unwrap().len(), 1);
+
+        // 4. 收到 finish_reason 后省略 [DONE] 正常 EOF -> 兼容并直接返回成功
+        let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n".to_string(),
+        }]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(3));
+        let mut retries = 0usize;
+        let outcome = client
+            .chat_stream_for(
+                "sess-eof-finish-reason",
+                None,
+                &[Message::user("hi")],
+                &[],
+                &cancel,
+                &mut |_| {},
+                &mut |_| retries += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retries, 0);
+        let calls = outcome.message.tool_calls.expect("应返回完整工具调用");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "read_file");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn chat_stream_cancels_immediately_during_retry_backoff() {
         let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
             status: "429 Too Many Requests",
@@ -2641,6 +2930,32 @@ mod tests {
         let err = client
             .chat_stream_for(
                 "sess-ctx",
+                None,
+                &[Message::user("very long")],
+                &[],
+                &cancel,
+                &mut |_| {},
+                &mut |_| retries += 1,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(is_context_length_exceeded(&err));
+        assert_eq!(retries, 0);
+        assert_eq!(server.join().unwrap().len(), 1);
+
+        // HTTP 500 携带明确结构化上下文超限错误码时也应直接返回，不得无效重试
+        let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
+            status: "500 Internal Server Error",
+            headers: vec![("Content-Type", "application/json")],
+            body: r#"{"error":{"code":"context_length_exceeded","message":"prompt too long"}}"#
+                .to_string(),
+        }]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(4));
+        let mut retries = 0usize;
+        let err = client
+            .chat_stream_for(
+                "sess-ctx-500",
                 None,
                 &[Message::user("very long")],
                 &[],
