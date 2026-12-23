@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -52,7 +52,66 @@ pub struct McpManager {
     config: Arc<FileMcpConfig>,
     work_dir: Arc<PathBuf>,
     request_timeout: Duration,
+    lifecycle: Arc<RwLock<()>>,
+    shutdown: Arc<std::sync::Mutex<ShutdownState>>,
     state: Arc<Mutex<McpState>>,
+}
+
+struct ShutdownState {
+    active: usize,
+    cancel: CancellationToken,
+}
+
+impl Default for ShutdownState {
+    fn default() -> Self {
+        Self {
+            active: 0,
+            cancel: CancellationToken::new(),
+        }
+    }
+}
+
+struct ShutdownGuard {
+    state: Arc<std::sync::Mutex<ShutdownState>>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 {
+            st.cancel = CancellationToken::new();
+        }
+    }
+}
+
+struct CancelPair<'a> {
+    caller: &'a CancellationToken,
+    shutdown: &'a CancellationToken,
+}
+
+impl CancelPair<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.caller.is_cancelled() || self.shutdown.is_cancelled()
+    }
+
+    fn reason(&self) -> &'static str {
+        if self.shutdown.is_cancelled() {
+            "MCP 管理器正在关闭，请求已中断"
+        } else {
+            "MCP 请求已取消"
+        }
+    }
+
+    async fn cancelled(&self) {
+        tokio::select! {
+            _ = self.caller.cancelled() => {}
+            _ = self.shutdown.cancelled() => {}
+        }
+    }
 }
 
 impl fmt::Debug for McpManager {
@@ -98,10 +157,10 @@ impl ServerConn {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
-        cancel: &CancellationToken,
+        cancel: &CancelPair<'_>,
     ) -> std::result::Result<Value, RpcError> {
         if cancel.is_cancelled() {
-            return Err(RpcError::Transport(anyhow!("MCP 请求已取消")));
+            return Err(RpcError::Transport(anyhow!("{}", cancel.reason())));
         }
 
         let id = self.alloc_id();
@@ -125,8 +184,9 @@ impl ServerConn {
             biased;
             _ = cancel.cancelled() => {
                 Err(RpcError::Transport(anyhow!(
-                    "MCP 请求 `{}`.{method} 已被取消",
-                    self.server_name
+                    "MCP 请求 `{}`.{method} 已中断：{}",
+                    self.server_name,
+                    cancel.reason()
                 )))
             }
             _ = tokio::time::sleep(timeout) => {
@@ -145,10 +205,14 @@ impl ServerConn {
         method: &str,
         params: Option<Value>,
         timeout: Duration,
-        cancel: &CancellationToken,
+        cancel: &CancelPair<'_>,
     ) -> Result<()> {
         if cancel.is_cancelled() {
-            bail!("MCP 通知 `{}`.{method} 已被取消", self.server_name);
+            bail!(
+                "MCP 通知 `{}`.{method} 已中断：{}",
+                self.server_name,
+                cancel.reason()
+            );
         }
 
         let mut payload = json!({
@@ -162,7 +226,11 @@ impl ServerConn {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                bail!("MCP 通知 `{}`.{method} 已被取消", self.server_name);
+                bail!(
+                    "MCP 通知 `{}`.{method} 已中断：{}",
+                    self.server_name,
+                    cancel.reason()
+                );
             }
             _ = tokio::time::sleep(timeout) => {
                 bail!(
@@ -197,14 +265,15 @@ impl ServerConn {
         &mut self,
         expected_id: u64,
     ) -> std::result::Result<Value, RpcError> {
-        let stdout = self.stdout.as_mut().ok_or_else(|| {
-            RpcError::Transport(anyhow!("MCP 服务器 `{}` 的 stdout 已关闭", self.server_name))
-        })?;
-
         loop {
-            let line = read_line_capped(stdout, MAX_RPC_LINE_BYTES)
-                .await
-                .map_err(RpcError::Transport)?;
+            let line = {
+                let stdout = self.stdout.as_mut().ok_or_else(|| {
+                    RpcError::Transport(anyhow!("MCP 服务器 `{}` 的 stdout 已关闭", self.server_name))
+                })?;
+                read_line_capped(stdout, MAX_RPC_LINE_BYTES)
+                    .await
+                    .map_err(RpcError::Transport)?
+            };
             let Some(raw_line) = line else {
                 return Err(RpcError::Transport(anyhow!(
                     "MCP 服务器 `{}` 意外退出或关闭了 stdout",
@@ -217,8 +286,16 @@ impl ServerConn {
                 continue;
             }
 
-            let msg: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
+            let msg: Value = match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    tracing::warn!(
+                        target: "mcp",
+                        server = %self.server_name,
+                        "忽略非对象 JSON stdout 行"
+                    );
+                    continue;
+                }
                 Err(err) => {
                     tracing::warn!(
                         target: "mcp",
@@ -229,15 +306,22 @@ impl ServerConn {
                 }
             };
 
-            // 仅匹配不含 method 字段且 id 与当前请求一致的响应；其余通知或服务端请求均忽略
+            // 区分无 id 的主动通知与带 id 的服务端请求；带 id 的请求必须回复避免双方死等超时
             if msg.get("method").is_some() {
                 let method = msg.get("method").and_then(Value::as_str);
-                tracing::debug!(
-                    target: "mcp",
-                    server = %self.server_name,
-                    ?method,
-                    "忽略 MCP 服务端主动通知或请求"
-                );
+                if let Some(req_id) = msg.get("id").filter(|v| !v.is_null()) {
+                    let reply = build_server_request_reply(&msg, req_id, method);
+                    self.write_json_line(&reply)
+                        .await
+                        .map_err(RpcError::Transport)?;
+                } else {
+                    tracing::debug!(
+                        target: "mcp",
+                        server = %self.server_name,
+                        ?method,
+                        "忽略 MCP 服务端主动通知"
+                    );
+                }
                 continue;
             }
 
@@ -251,6 +335,13 @@ impl ServerConn {
                     "忽略不匹配的 MCP 响应"
                 );
                 continue;
+            }
+
+            if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                return Err(RpcError::Transport(anyhow!(
+                    "MCP 服务器 `{}` 响应缺少或包含无效的 jsonrpc 版本（期望 \"2.0\"）",
+                    self.server_name
+                )));
             }
 
             if let Some(err_obj) = msg.get("error").filter(|v| !v.is_null()) {
@@ -274,7 +365,7 @@ impl ServerConn {
     async fn fetch_tools_list(
         &mut self,
         timeout: Duration,
-        cancel: &CancellationToken,
+        cancel: &CancelPair<'_>,
     ) -> std::result::Result<Vec<McpToolSchema>, RpcError> {
         let mut schemas = Vec::new();
         let mut cursor: Option<String> = None;
@@ -287,6 +378,7 @@ impl ServerConn {
                 .get("tools")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
+                    self.cached_tools = None;
                     RpcError::Protocol(anyhow!(
                         "MCP 服务器 `{}` 的 tools/list 响应缺少 tools 数组",
                         self.server_name
@@ -300,6 +392,7 @@ impl ServerConn {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
+                        self.cached_tools = None;
                         RpcError::Protocol(anyhow!(
                             "MCP 服务器 `{}` 的 tools/list 包含缺少 name 的工具项",
                             self.server_name
@@ -323,22 +416,48 @@ impl ServerConn {
                 });
             }
 
-            let next_cursor = result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match next_cursor {
-                Some(next) if seen_cursors.insert(next.to_string()) => {
-                    cursor = Some(next.to_string());
+            let next_cursor = match result.get("nextCursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
                 }
-                _ => break,
+                Some(_) => {
+                    self.cached_tools = None;
+                    return Err(RpcError::Protocol(anyhow!(
+                        "MCP 服务器 `{}` 的 tools/list nextCursor 必须是字符串",
+                        self.server_name
+                    )));
+                }
+            };
+            match next_cursor {
+                None => {
+                    self.cached_tools = Some(schemas.clone());
+                    self.last_used = Instant::now();
+                    return Ok(schemas);
+                }
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        self.cached_tools = None;
+                        return Err(RpcError::Protocol(anyhow!(
+                            "MCP 服务器 `{}` 的 tools/list 出现重复游标 `{next}`，目录不完整",
+                            self.server_name
+                        )));
+                    }
+                    cursor = Some(next);
+                }
             }
         }
 
-        self.cached_tools = Some(schemas.clone());
-        self.last_used = Instant::now();
-        Ok(schemas)
+        self.cached_tools = None;
+        Err(RpcError::Protocol(anyhow!(
+            "MCP 服务器 `{}` 的 tools/list 分页超过上限（{MAX_LIST_PAGES} 页），目录不完整",
+            self.server_name
+        )))
     }
 
     async fn shutdown(mut self) {
@@ -363,18 +482,20 @@ impl Drop for ServerConn {
 struct ServerProcess {
     child: Child,
     pid: Option<u32>,
-    reaped: bool,
+    child_reaped: bool,
+    group_cleaned: bool,
 }
 
 impl ServerProcess {
     fn is_alive(&mut self) -> bool {
-        if self.reaped {
+        if self.child_reaped {
             return false;
         }
         match self.child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) => {
-                self.reaped = true;
+                // 仅标记直属组长已回收；group_cleaned 保持 false，以便后续 shutdown/Drop 清理残余进程组
+                self.child_reaped = true;
                 false
             }
             Err(_) => false,
@@ -382,45 +503,65 @@ impl ServerProcess {
     }
 
     async fn terminate(&mut self) {
-        if self.reaped {
-            return;
-        }
-        if let Ok(Some(_)) = self.child.try_wait() {
-            self.reaped = true;
-            return;
+        if let Some(pid) = self.pid
+            && !self.group_cleaned
+        {
+            if !self.child_reaped {
+                signal_process_group_async(pid, false).await;
+                if matches!(
+                    tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, self.child.wait()).await,
+                    Ok(Ok(_))
+                ) {
+                    self.child_reaped = true;
+                }
+            }
+            // 无论组长是响应 TERM 退出、崩溃退出还是超时未退，均继续核验并强制清理仍存活的进程组后代
+            #[cfg(unix)]
+            if process_group_alive_async(pid).await {
+                signal_process_group_async(pid, true).await;
+            }
+            #[cfg(windows)]
+            if !self.child_reaped {
+                signal_process_group_async(pid, true).await;
+            }
+            self.group_cleaned = true;
         }
 
-        if let Some(pid) = self.pid {
-            signal_process_group_async(pid, false).await;
+        if !self.child_reaped {
+            let _ = self.child.kill().await;
             if matches!(
-                tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, self.child.wait()).await,
+                tokio::time::timeout(KILL_WAIT_TIMEOUT, self.child.wait()).await,
                 Ok(Ok(_))
             ) {
-                self.reaped = true;
-                return;
+                self.child_reaped = true;
             }
-            signal_process_group_async(pid, true).await;
         }
-
-        let _ = self.child.kill().await;
-        let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, self.child.wait()).await;
-        self.reaped = true;
     }
 }
 
 impl Drop for ServerProcess {
     fn drop(&mut self) {
-        if self.reaped {
-            return;
+        if !self.child_reaped
+            && let Ok(Some(_)) = self.child.try_wait()
+        {
+            self.child_reaped = true;
         }
-        if let Ok(Some(_)) = self.child.try_wait() {
-            self.reaped = true;
-            return;
+        if let Some(pid) = self.pid
+            && !self.group_cleaned
+        {
+            #[cfg(unix)]
+            if process_group_alive_sync(pid) {
+                kill_process_group_sync(pid);
+            }
+            #[cfg(windows)]
+            if !self.child_reaped {
+                kill_process_group_sync(pid);
+            }
+            self.group_cleaned = true;
         }
-        if let Some(pid) = self.pid {
-            kill_process_group_sync(pid);
+        if !self.child_reaped {
+            let _ = self.child.start_kill();
         }
-        let _ = self.child.start_kill();
     }
 }
 
@@ -446,6 +587,8 @@ impl McpManager {
             config: Arc::new(config),
             work_dir: Arc::new(work_dir),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            lifecycle: Arc::new(RwLock::new(())),
+            shutdown: Arc::new(std::sync::Mutex::new(ShutdownState::default())),
             state: Arc::new(Mutex::new(McpState::default())),
         }
     }
@@ -554,14 +697,21 @@ impl McpManager {
     ) -> Result<Vec<McpToolBrief>> {
         let server = server.trim();
         let cfg = self.lookup_server(server)?;
-        if cancel.is_cancelled() {
-            bail!("MCP 请求已取消");
-        }
+        let (_life, shutdown_cancel) = self.begin_rpc(cancel).await?;
+        let cancel_pair = CancelPair {
+            caller: cancel,
+            shutdown: &shutdown_cancel,
+        };
 
         let slot = self.slot_for(server).await;
-        let mut guard = lock_slot_cancellable(&slot, cancel).await?;
-        let conn = self.ensure_connected(&mut guard, server, cfg, cancel).await?;
-        match conn.fetch_tools_list(self.request_timeout, cancel).await {
+        let mut guard = lock_slot_cancellable(&slot, &cancel_pair).await?;
+        let conn = self
+            .ensure_connected(&mut guard, server, cfg, &cancel_pair)
+            .await?;
+        match conn
+            .fetch_tools_list(self.request_timeout, &cancel_pair)
+            .await
+        {
             Ok(schemas) => Ok(schemas
                 .into_iter()
                 .map(|s| McpToolBrief {
@@ -596,16 +746,22 @@ impl McpManager {
             bail!("tool 不能为空");
         }
         let cfg = self.lookup_server(server)?;
-        if cancel.is_cancelled() {
-            bail!("MCP 请求已取消");
-        }
+        let (_life, shutdown_cancel) = self.begin_rpc(cancel).await?;
+        let cancel_pair = CancelPair {
+            caller: cancel,
+            shutdown: &shutdown_cancel,
+        };
 
         let slot = self.slot_for(server).await;
-        let mut guard = lock_slot_cancellable(&slot, cancel).await?;
-        let conn = self.ensure_connected(&mut guard, server, cfg, cancel).await?;
+        let mut guard = lock_slot_cancellable(&slot, &cancel_pair).await?;
+        let conn = self
+            .ensure_connected(&mut guard, server, cfg, &cancel_pair)
+            .await?;
 
         if conn.cached_tools.is_none()
-            && let Err(err) = conn.fetch_tools_list(self.request_timeout, cancel).await
+            && let Err(err) = conn
+                .fetch_tools_list(self.request_timeout, &cancel_pair)
+                .await
         {
             match err {
                 RpcError::Transport(e) => {
@@ -643,13 +799,17 @@ impl McpManager {
         }
         let args = normalize_call_arguments(arguments)?;
         let cfg = self.lookup_server(server)?;
-        if cancel.is_cancelled() {
-            bail!("MCP 请求已取消");
-        }
+        let (_life, shutdown_cancel) = self.begin_rpc(cancel).await?;
+        let cancel_pair = CancelPair {
+            caller: cancel,
+            shutdown: &shutdown_cancel,
+        };
 
         let slot = self.slot_for(server).await;
-        let mut guard = lock_slot_cancellable(&slot, cancel).await?;
-        let conn = self.ensure_connected(&mut guard, server, cfg, cancel).await?;
+        let mut guard = lock_slot_cancellable(&slot, &cancel_pair).await?;
+        let conn = self
+            .ensure_connected(&mut guard, server, cfg, &cancel_pair)
+            .await?;
         conn.last_used = Instant::now();
 
         let params = json!({
@@ -657,7 +817,7 @@ impl McpManager {
             "arguments": args,
         });
         let result = match conn
-            .request("tools/call", Some(params), self.request_timeout, cancel)
+            .request("tools/call", Some(params), self.request_timeout, &cancel_pair)
             .await
         {
             Ok(result) => {
@@ -689,6 +849,13 @@ impl McpManager {
 
     /// 回收空闲超时（默认 300s 或服务器配置的 `idle_timeout_secs`）或已退出的子进程，返回回收数量
     pub async fn reap_idle(&self) -> usize {
+        let Ok(_life) = self.lifecycle.try_read() else {
+            return 0;
+        };
+        if self.is_shutting_down() {
+            return 0;
+        }
+
         let snapshot: Vec<(String, Arc<Mutex<ServerSlot>>)> = {
             let state = self.state.lock().await;
             state
@@ -712,17 +879,12 @@ impl McpManager {
                 continue;
             };
 
-            let expired_conn = if guard.conn.as_mut().is_some_and(|conn| {
+            let should_reap = guard.conn.as_mut().is_some_and(|conn| {
                 !conn.process.is_alive() || conn.last_used.elapsed() >= idle_timeout
-            }) {
-                guard.conn.take()
-            } else {
-                None
-            };
-            drop(guard);
-
-            if let Some(conn) = expired_conn {
+            });
+            if should_reap && let Some(conn) = guard.conn.take() {
                 tracing::debug!(target: "mcp", server = %name, "回收空闲或已退出的 MCP 子进程");
+                // 保持槽位锁直至旧进程彻底终止，杜绝回收与重启新进程重叠
                 conn.shutdown().await;
                 reaped += 1;
             }
@@ -732,20 +894,23 @@ impl McpManager {
 
     /// 优雅关闭并清理全部运行中的 MCP 子进程与进程组
     pub async fn shutdown_all(&self) {
+        let shutdown_guard = self.enter_shutdown();
+        let life = self.lifecycle.write().await;
         let slots: Vec<Arc<Mutex<ServerSlot>>> = {
             let mut state = self.state.lock().await;
             std::mem::take(&mut state.slots).into_values().collect()
         };
 
         for slot in slots {
-            let conn = {
-                let mut guard = slot.lock().await;
-                guard.conn.take()
-            };
-            if let Some(conn) = conn {
+            let mut guard = slot.lock().await;
+            if let Some(conn) = guard.conn.take() {
                 conn.shutdown().await;
             }
         }
+
+        // 先释放写锁再重置关闭门栓，保证关闭期间无并发新连接漏出
+        drop(life);
+        drop(shutdown_guard);
     }
 
     async fn exec_list_tools(
@@ -841,6 +1006,66 @@ impl McpManager {
         bail!("未知的 MCP 服务器 `{server}`（已配置：{available}）");
     }
 
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            > 0
+    }
+
+    fn check_not_shutting_down(&self) -> Result<CancellationToken> {
+        let st = self
+            .shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.active > 0 {
+            bail!("MCP 管理器正在关闭，请稍后重试");
+        }
+        Ok(st.cancel.clone())
+    }
+
+    fn enter_shutdown(&self) -> ShutdownGuard {
+        let mut st = self
+            .shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.active += 1;
+        st.cancel.cancel();
+        ShutdownGuard {
+            state: Arc::clone(&self.shutdown),
+        }
+    }
+
+    async fn begin_rpc(
+        &self,
+        caller_cancel: &CancellationToken,
+    ) -> Result<(OwnedRwLockReadGuard<()>, CancellationToken)> {
+        let shutdown_cancel = self.check_not_shutting_down()?;
+        let pair = CancelPair {
+            caller: caller_cancel,
+            shutdown: &shutdown_cancel,
+        };
+        if pair.is_cancelled() {
+            bail!("{}", pair.reason());
+        }
+        let life = tokio::select! {
+            biased;
+            _ = pair.cancelled() => bail!("{}", pair.reason()),
+            guard = Arc::clone(&self.lifecycle).read_owned() => guard,
+        };
+        // 二次校验，防止等待读锁期间已触发 shutdown_all
+        let shutdown_cancel = self.check_not_shutting_down()?;
+        let pair = CancelPair {
+            caller: caller_cancel,
+            shutdown: &shutdown_cancel,
+        };
+        if pair.is_cancelled() {
+            bail!("{}", pair.reason());
+        }
+        Ok((life, shutdown_cancel))
+    }
+
     async fn slot_for(&self, server: &str) -> Arc<Mutex<ServerSlot>> {
         let mut state = self.state.lock().await;
         Arc::clone(
@@ -856,7 +1081,7 @@ impl McpManager {
         slot: &'a mut ServerSlot,
         server: &str,
         cfg: &FileMcpServerConfig,
-        cancel: &CancellationToken,
+        cancel: &CancelPair<'_>,
     ) -> Result<&'a mut ServerConn> {
         if let Some(conn) = slot.conn.as_mut() {
             if conn.process.is_alive() {
@@ -870,6 +1095,10 @@ impl McpManager {
             if let Some(dead) = slot.conn.take() {
                 dead.shutdown().await;
             }
+        }
+
+        if cancel.is_cancelled() {
+            bail!("{}", cancel.reason());
         }
 
         let mut conn = spawn_server(server, cfg, &self.work_dir)?;
@@ -917,11 +1146,11 @@ fn normalize_call_arguments(arguments: Value) -> Result<Value> {
 
 async fn lock_slot_cancellable<'a>(
     slot: &'a Mutex<ServerSlot>,
-    cancel: &CancellationToken,
+    cancel: &CancelPair<'_>,
 ) -> Result<tokio::sync::MutexGuard<'a, ServerSlot>> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => bail!("MCP 请求已取消"),
+        _ = cancel.cancelled() => bail!("{}", cancel.reason()),
         guard = slot.lock() => Ok(guard),
     }
 }
@@ -995,7 +1224,8 @@ fn spawn_server(server: &str, cfg: &FileMcpServerConfig, work_dir: &Path) -> Res
         process: ServerProcess {
             child,
             pid,
-            reaped: false,
+            child_reaped: false,
+            group_cleaned: false,
         },
     })
 }
@@ -1003,7 +1233,7 @@ fn spawn_server(server: &str, cfg: &FileMcpServerConfig, work_dir: &Path) -> Res
 async fn handshake(
     conn: &mut ServerConn,
     timeout: Duration,
-    cancel: &CancellationToken,
+    cancel: &CancelPair<'_>,
 ) -> Result<()> {
     let init_params = json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -1019,17 +1249,7 @@ async fn handshake(
         .map_err(RpcError::into_anyhow)
         .with_context(|| format!("MCP 服务器 `{}` initialize 握手失败", conn.server_name))?;
 
-    if let Some(negotiated) = result.get("protocolVersion").and_then(Value::as_str)
-        && negotiated != MCP_PROTOCOL_VERSION
-    {
-        tracing::debug!(
-            target: "mcp",
-            server = %conn.server_name,
-            requested = MCP_PROTOCOL_VERSION,
-            negotiated,
-            "MCP 协议版本与请求值不同，继续通信"
-        );
-    }
+    validate_initialize_result(&conn.server_name, &result)?;
 
     conn.notify("notifications/initialized", None, timeout, cancel)
         .await
@@ -1040,6 +1260,68 @@ async fn handshake(
             )
         })?;
     Ok(())
+}
+
+fn validate_initialize_result(server: &str, result: &Value) -> Result<()> {
+    let obj = result
+        .as_object()
+        .with_context(|| format!("MCP 服务器 `{server}` 的 initialize 响应 result 必须是 JSON 对象"))?;
+    let negotiated = obj
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| {
+            format!("MCP 服务器 `{server}` 的 initialize 响应缺少有效的 protocolVersion")
+        })?;
+    if negotiated != MCP_PROTOCOL_VERSION {
+        bail!(
+            "MCP 服务器 `{server}` 协商了不支持的协议版本 `{negotiated}`（客户端仅支持 `{MCP_PROTOCOL_VERSION}`）"
+        );
+    }
+    if !obj.get("capabilities").is_some_and(Value::is_object) {
+        bail!("MCP 服务器 `{server}` 的 initialize 响应缺少有效的 capabilities 对象");
+    }
+    if !obj.get("serverInfo").is_some_and(Value::is_object) {
+        bail!("MCP 服务器 `{server}` 的 initialize 响应缺少有效的 serverInfo 对象");
+    }
+    Ok(())
+}
+
+fn build_server_request_reply(msg: &Value, req_id: &Value, method: Option<&str>) -> Value {
+    if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request: jsonrpc must be \"2.0\"",
+            },
+        });
+    }
+    match method {
+        Some("ping") => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {},
+        }),
+        Some(other) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {other}"),
+            },
+        }),
+        None => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32600,
+                "message": "Invalid Request: method must be a string",
+            },
+        }),
+    }
 }
 
 async fn read_line_capped(
@@ -1233,6 +1515,27 @@ fn one_line_truncated(raw: &str, max_chars: usize) -> String {
     out
 }
 
+#[cfg(unix)]
+async fn process_group_alive_async(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+fn process_group_alive_sync(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 async fn signal_process_group_async(pid: u32, force: bool) {
     #[cfg(unix)]
     {
@@ -1351,11 +1654,18 @@ for line in sys.stdin:
     msg_id = msg.get("id")
 
     if method == "initialize":
-        # 先发非 JSON 行、主动通知与同 id 服务端请求，验证客户端按 id 匹配且忽略通知
+        # 先发非 JSON 行、主动通知、带 id 的 ping 和不支持的服务端请求，并验证客户端回复后才返回结果
         sys.stdout.write("noisy non-json stdout line\n")
         sys.stdout.flush()
         send({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info"}})
         send({"jsonrpc": "2.0", "id": msg_id, "method": "ping"})
+        ping_reply = json.loads(sys.stdin.readline())
+        assert ping_reply == {"jsonrpc": "2.0", "id": msg_id, "result": {}}, f"bad ping reply: {ping_reply}"
+        send({"jsonrpc": "2.0", "id": "srv-9", "method": "sampling/createMessage"})
+        err_reply = json.loads(sys.stdin.readline())
+        assert err_reply.get("jsonrpc") == "2.0", f"bad err jsonrpc: {err_reply}"
+        assert err_reply.get("id") == "srv-9", f"bad err id: {err_reply}"
+        assert err_reply.get("error", {}).get("code") == -32601, f"bad err code: {err_reply}"
         send({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1874,6 +2184,448 @@ for line in sys.stdin:
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("未找到工具"));
+            mgr.shutdown_all().await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leader_exiting_on_term_still_kills_term_ignoring_descendant() {
+        let script_src = r#"
+import json
+import os
+import signal
+import subprocess
+import sys
+
+state_dir = sys.argv[1]
+child = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+with open(os.path.join(state_dir, "pids"), "a", encoding="utf-8") as f:
+    f.write(f"{os.getpid()},{child.pid}\n")
+
+def handle_term(_signum, _frame):
+    # 模拟组长响应 SIGTERM 立刻退出，但同组后代忽略 SIGTERM 仍存活
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, handle_term)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "term-exit", "version": "1.0"},
+            },
+        }
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": []}}
+    elif method == "tools/call":
+        os._exit(42)
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        let tmp = TempDirGuard::new("term_descendant");
+        let script = tmp.path().join("term_exit.py");
+        fs::write(&script, script_src).unwrap();
+
+        // 1. shutdown_all：组长响应 SIGTERM 立即退出后，仍须强制销毁忽略 SIGTERM 的后代
+        let mgr = McpManager::new(
+            mock_config(&script, tmp.path(), Some(60)),
+            tmp.path().to_path_buf(),
+        );
+        let cancel = CancellationToken::new();
+        mgr.list_tools("mock", &cancel).await.unwrap();
+        let (leader1, child1) = recorded_pid_pairs(tmp.path())[0];
+        // 等待后代进程注册完成 SIG_IGN 处理器
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        mgr.shutdown_all().await;
+        wait_pid_gone(leader1).await;
+        wait_pid_gone(child1).await;
+
+        // 2. 组长崩溃退出：仍须清理忽略 SIGTERM 的后代
+        let mgr_crash = McpManager::new(
+            mock_config(&script, tmp.path(), Some(60)),
+            tmp.path().to_path_buf(),
+        );
+        let _ = mgr_crash.call_tool("mock", "boom", json!({}), &cancel).await;
+        let (leader2, child2) = recorded_pid_pairs(tmp.path())[1];
+        wait_pid_gone(leader2).await;
+        wait_pid_gone(child2).await;
+        mgr_crash.shutdown_all().await;
+
+        // 3. Drop：最后一个引用丢弃时同样清理忽略 SIGTERM 的后代
+        let mgr_drop = McpManager::new(
+            mock_config(&script, tmp.path(), Some(60)),
+            tmp.path().to_path_buf(),
+        );
+        mgr_drop.list_tools("mock", &cancel).await.unwrap();
+        let (leader3, child3) = recorded_pid_pairs(tmp.path())[2];
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(mgr_drop);
+        wait_pid_gone(leader3).await;
+        wait_pid_gone(child3).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_shutdown_all_blocks_respawn_and_interrupts_slow_call() {
+        let tmp = TempDirGuard::new("concurrent_shutdown");
+        let script = write_mock_server(tmp.path());
+        let mgr = McpManager::new(
+            mock_config(&script, tmp.path(), Some(60)),
+            tmp.path().to_path_buf(),
+        );
+
+        let mgr_slow = mgr.clone();
+        let slow_task = tokio::spawn(async move {
+            mgr_slow
+                .call_tool("mock", "slow_op", json!({}), &CancellationToken::new())
+                .await
+        });
+
+        // 等 slow_op 真正拉起子进程
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while spawn_count(tmp.path()) == 0 {
+            assert!(Instant::now() < deadline, "等待 mock 启动超时");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mgr_sd1 = mgr.clone();
+        let mgr_sd2 = mgr.clone();
+        let mgr_race = mgr.clone();
+        let sd1 = tokio::spawn(async move { mgr_sd1.shutdown_all().await });
+        let sd2 = tokio::spawn(async move { mgr_sd2.shutdown_all().await });
+        tokio::task::yield_now().await;
+        let race_res = mgr_race
+            .call_tool("mock", "echo", json!({"msg": "during_shutdown"}), &CancellationToken::new())
+            .await;
+
+        sd1.await.unwrap();
+        sd2.await.unwrap();
+        let slow_res = slow_task.await.unwrap();
+        assert!(slow_res.is_err());
+        assert!(race_res.is_err());
+        assert_eq!(spawn_count(tmp.path()), 1);
+        for (pid, child_pid) in recorded_pid_pairs(tmp.path()) {
+            wait_pid_gone(pid).await;
+            wait_pid_gone(child_pid).await;
+        }
+
+        // 关闭结束后再次调用可正常重启
+        let after = mgr
+            .call_tool("mock", "echo", json!({"msg": "reborn"}), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(after, "echo:reborn");
+        assert_eq!(spawn_count(tmp.path()), 2);
+        mgr.shutdown_all().await;
+        for (pid, child_pid) in recorded_pid_pairs(tmp.path()) {
+            wait_pid_gone(pid).await;
+            wait_pid_gone(child_pid).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_idle_holds_slot_lock_until_old_process_exits() {
+        let script_src = r#"
+import json
+import os
+import signal
+import sys
+import time
+
+state_dir = sys.argv[1]
+pids_file = os.path.join(state_dir, "pids")
+events_file = os.path.join(state_dir, "events")
+exiting_file = os.path.join(state_dir, "exiting")
+
+def log_event(text):
+    with open(events_file, "a", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+def finish():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(exiting_file, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    time.sleep(0.08)
+    log_event(f"exit:{os.getpid()}")
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, lambda _s, _f: finish())
+with open(pids_file, "a", encoding="utf-8") as f:
+    f.write(f"{os.getpid()},0\n")
+log_event(f"start:{os.getpid()}")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "slow-exit", "version": "1.0"},
+            },
+        }
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": []}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+
+finish()
+"#;
+        let tmp = TempDirGuard::new("reap_no_overlap");
+        let script = tmp.path().join("slow_exit.py");
+        fs::write(&script, script_src).unwrap();
+        let mgr = McpManager::new(
+            mock_config(&script, tmp.path(), Some(0)),
+            tmp.path().to_path_buf(),
+        );
+        let cancel = CancellationToken::new();
+
+        mgr.list_tools("mock", &cancel).await.unwrap();
+        let mgr_reap = mgr.clone();
+        let mgr_call = mgr.clone();
+        let reap_task = tokio::spawn(async move { mgr_reap.reap_idle().await });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !tmp.path().join("exiting").exists() {
+            assert!(Instant::now() < deadline, "等待旧进程进入退出流程超时");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let list_task =
+            tokio::spawn(async move { mgr_call.list_tools("mock", &CancellationToken::new()).await });
+
+        assert_eq!(reap_task.await.unwrap(), 1);
+        list_task.await.unwrap().unwrap();
+
+        let events: Vec<String> = fs::read_to_string(tmp.path().join("events"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(events.len() >= 3, "实际事件: {events:?}");
+        assert!(events[0].starts_with("start:"));
+        assert!(
+            events[1].starts_with("exit:"),
+            "旧进程退出前不应启动新进程: {events:?}"
+        );
+        assert!(events[2].starts_with("start:"), "事件顺序异常: {events:?}");
+
+        mgr.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_initialize_and_jsonrpc_version() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "missing_protocol_version",
+                r#"{"jsonrpc":"2.0","id":msg_id,"result":{"capabilities":{},"serverInfo":{"name":"x","version":"1"}}}"#,
+                "protocolVersion",
+            ),
+            (
+                "unsupported_protocol_version",
+                r#"{"jsonrpc":"2.0","id":msg_id,"result":{"protocolVersion":"2099-01-01","capabilities":{},"serverInfo":{"name":"x","version":"1"}}}"#,
+                "不支持的协议版本",
+            ),
+            (
+                "null_result",
+                r#"{"jsonrpc":"2.0","id":msg_id,"result":None}"#,
+                "JSON 对象",
+            ),
+            (
+                "missing_capabilities",
+                r#"{"jsonrpc":"2.0","id":msg_id,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"x","version":"1"}}}"#,
+                "capabilities",
+            ),
+            (
+                "missing_server_info",
+                r#"{"jsonrpc":"2.0","id":msg_id,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}"#,
+                "serverInfo",
+            ),
+            (
+                "wrong_jsonrpc_version",
+                r#"{"jsonrpc":"1.0","id":msg_id,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"x","version":"1"}}}"#,
+                "jsonrpc",
+            ),
+            (
+                "missing_jsonrpc_version",
+                r#"{"id":msg_id,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"x","version":"1"}}}"#,
+                "jsonrpc",
+            ),
+        ];
+
+        for (label, resp_expr, expected_substr) in cases {
+            let tmp = TempDirGuard::new(label);
+            let script = tmp.path().join("bad_init.py");
+            let script_src = format!(
+                r#"
+import json, os, sys
+state_dir = sys.argv[1]
+with open(os.path.join(state_dir, "pids"), "a", encoding="utf-8") as f:
+    f.write(f"{{os.getpid()}},0\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({resp_expr}) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        with open(os.path.join(state_dir, "initialized"), "w", encoding="utf-8") as f:
+            f.write("bad\n")
+"#
+            );
+            fs::write(&script, script_src).unwrap();
+            let mgr = McpManager::new(
+                mock_config(&script, tmp.path(), Some(60)),
+                tmp.path().to_path_buf(),
+            );
+            let err = mgr
+                .list_tools("mock", &CancellationToken::new())
+                .await
+                .unwrap_err();
+            let full = format!("{err:#}");
+            assert!(
+                full.contains(expected_substr),
+                "用例 {label} 预期包含 `{expected_substr}`，实际：{full}"
+            );
+            assert!(
+                !tmp.path().join("initialized").exists(),
+                "用例 {label} 握手失败时不应发送 notifications/initialized"
+            );
+            let (pid, _) = recorded_pid_pairs(tmp.path())[0];
+            wait_pid_gone(pid).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incomplete_pagination_and_duplicate_cursor_are_not_cached() {
+        let script_src = r#"
+import json, os, sys
+
+state_dir = sys.argv[1]
+mode = sys.argv[2]
+count_file = os.path.join(state_dir, "list_calls")
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "pager", "version": "1.0"},
+            },
+        }
+    elif method == "tools/list":
+        with open(count_file, "a", encoding="utf-8") as f:
+            f.write("1\n")
+        cursor = (msg.get("params") or {}).get("cursor")
+        if mode == "dup":
+            nxt = "loop"
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "tools": [{"name": "t1", "description": "first", "inputSchema": {"type": "object"}}],
+                    "nextCursor": nxt,
+                },
+            }
+        else:
+            page = 0 if cursor is None else int(cursor)
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "tools": [{"name": f"t_{page}", "description": "p", "inputSchema": {"type": "object"}}],
+                    "nextCursor": str(page + 1),
+                },
+            }
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        for (mode, expected) in [("dup", "重复游标"), ("overflow", "分页超过上限")] {
+            let tmp = TempDirGuard::new(&format!("pager_{mode}"));
+            let script = tmp.path().join("pager.py");
+            fs::write(&script, script_src).unwrap();
+
+            let mut servers = BTreeMap::new();
+            servers.insert(
+                "mock".to_string(),
+                FileMcpServerConfig {
+                    command: "python3".to_string(),
+                    args: vec![
+                        script.to_string_lossy().into_owned(),
+                        tmp.path().to_string_lossy().into_owned(),
+                        mode.to_string(),
+                    ],
+                    ..Default::default()
+                },
+            );
+            let mgr = McpManager::new(FileMcpConfig { servers }, tmp.path().to_path_buf());
+            let cancel = CancellationToken::new();
+
+            let err = mgr.list_tools("mock", &cancel).await.unwrap_err();
+            assert!(
+                err.to_string().contains(expected),
+                "模式 {mode} 预期错误包含 `{expected}`，实际：{err}"
+            );
+            let calls_after_list = fs::read_to_string(tmp.path().join("list_calls"))
+                .unwrap()
+                .lines()
+                .count();
+
+            // 若错误地缓存了部分结果，tool_schema("t1"/"t_0") 会直接命中缓存而不会再次发起 tools/list
+            let target = if mode == "dup" { "t1" } else { "t_0" };
+            let err2 = mgr.tool_schema("mock", target, &cancel).await.unwrap_err();
+            assert!(err2.to_string().contains(expected));
+            let calls_after_schema = fs::read_to_string(tmp.path().join("list_calls"))
+                .unwrap()
+                .lines()
+                .count();
+            assert!(
+                calls_after_schema > calls_after_list,
+                "模式 {mode} 不应缓存不完整的分页结果"
+            );
+
             mgr.shutdown_all().await;
         }
     }
