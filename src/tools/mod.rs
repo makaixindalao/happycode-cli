@@ -84,18 +84,13 @@ impl ToolBox {
     }
 
     fn resolve_sandbox_for_policy(&self, policy: &SandboxPolicy) -> Arc<dyn ProcessSandbox> {
-        match (self.sandbox.status(), policy.mode) {
-            (_, SandboxMode::Off) => Arc::new(DisabledSandbox) as Arc<dyn ProcessSandbox>,
-            (SandboxStatus::Disabled, _) => create_sandbox(policy),
-            _ if cfg!(target_os = "linux")
-                && (policy.mode == SandboxMode::ReadOnly || !policy.allow_network)
-                && self.sandbox_policy.mode != SandboxMode::ReadOnly
-                && self.sandbox_policy.allow_network =>
-            {
-                create_sandbox(policy)
-            }
-            _ => Arc::clone(&self.sandbox),
-        }
+        resolve_sandbox_with(
+            &self.sandbox,
+            &self.sandbox_policy,
+            policy,
+            cfg!(target_os = "linux"),
+            create_sandbox,
+        )
     }
 
     /// 按新策略原地更新沙箱后端与策略（保留自定义非关闭后端，并在升/降级时正确切换）
@@ -854,6 +849,23 @@ fn preview_grep(arguments_json: &str) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(".");
     Some(format!("搜索内容：\"{pattern}\"（路径：{path}）"))
+}
+
+fn resolve_sandbox_with(
+    current_sandbox: &Arc<dyn ProcessSandbox>,
+    current_policy: &SandboxPolicy,
+    next_policy: &SandboxPolicy,
+    reprobe_on_net_change: bool,
+    create: impl FnOnce(&SandboxPolicy) -> Arc<dyn ProcessSandbox>,
+) -> Arc<dyn ProcessSandbox> {
+    let net_isolation_changed =
+        current_policy.needs_unshare_net() != next_policy.needs_unshare_net();
+    match (current_sandbox.status(), next_policy.mode) {
+        (_, SandboxMode::Off) => Arc::new(DisabledSandbox) as Arc<dyn ProcessSandbox>,
+        (SandboxStatus::Disabled, _) => create(next_policy),
+        _ if reprobe_on_net_change && net_isolation_changed => create(next_policy),
+        _ => Arc::clone(current_sandbox),
+    }
 }
 
 /// 词法归一化路径中的 `.` 与 `..`（仅用于尚未存在的目标路径预处理）
@@ -2050,7 +2062,16 @@ mod tests {
     #[tokio::test]
     async fn bash_pipe_drain_timeout_keeps_captured_output() {
         let dir = make_temp_dir("drain_timeout");
-        let tools = ToolBox::new(dir.clone()).unwrap();
+        // 显式使用 DisabledSandbox 验证管道收尾超时与快照回收语义，
+        // 避免受 Linux bwrap --unshare-pid/--die-with-parent 清理子进程行为干扰
+        let off_policy = SandboxPolicy {
+            mode: SandboxMode::Off,
+            work_dir: dir.clone(),
+            memory_write_dir: None,
+            extra_writable: Vec::new(),
+            allow_network: false,
+        };
+        let tools = ToolBox::with_sandbox_policy(dir.clone(), off_policy).unwrap();
         let cancel = CancellationToken::new();
 
         // 父 shell 打印后立刻退出，子进程继续占用 stdout 管道触发收尾超时
@@ -2320,6 +2341,84 @@ mod tests {
         std::fs::remove_dir_all(outputs).unwrap();
     }
 
+    #[test]
+    fn resolve_sandbox_reprobes_bidirectionally_when_net_isolation_changes() {
+        struct StubSandbox(SandboxStatus);
+        impl ProcessSandbox for StubSandbox {
+            fn status(&self) -> SandboxStatus {
+                self.0.clone()
+            }
+            fn wrap_shell_command(
+                &self,
+                _command: &str,
+                _policy: &SandboxPolicy,
+            ) -> Result<tokio::process::Command> {
+                unreachable!()
+            }
+        }
+
+        let work = PathBuf::from("/tmp/stub");
+        let build_net = SandboxPolicy {
+            mode: SandboxMode::WorkspaceWrite,
+            work_dir: work.clone(),
+            memory_write_dir: None,
+            extra_writable: Vec::new(),
+            allow_network: true,
+        };
+        let plan_ro = SandboxPolicy {
+            mode: SandboxMode::ReadOnly,
+            work_dir: work,
+            memory_write_dir: None,
+            extra_writable: Vec::new(),
+            allow_network: false,
+        };
+
+        let active: Arc<dyn ProcessSandbox> = Arc::new(StubSandbox(SandboxStatus::Active {
+            backend: "bubblewrap",
+        }));
+
+        // Build(allow_network=true) -> Plan(ReadOnly)：禁网探测失败降级为 Degraded
+        let mut probed = Vec::new();
+        let after_plan = resolve_sandbox_with(&active, &build_net, &plan_ro, true, |p| {
+            probed.push(p.needs_unshare_net());
+            Arc::new(StubSandbox(SandboxStatus::Degraded {
+                reason: "unshare-net failed".to_string(),
+            }))
+        });
+        assert_eq!(probed, vec![true]);
+        assert!(matches!(after_plan.status(), SandboxStatus::Degraded { .. }));
+
+        // Plan(ReadOnly) -> Build(allow_network=true)：必须反向重新探测并恢复 Active
+        let mut reprobed = Vec::new();
+        let after_build = resolve_sandbox_with(&after_plan, &plan_ro, &build_net, true, |p| {
+            reprobed.push(p.needs_unshare_net());
+            Arc::new(StubSandbox(SandboxStatus::Active {
+                backend: "bubblewrap",
+            }))
+        });
+        assert_eq!(reprobed, vec![false]);
+        assert_eq!(
+            after_build.status(),
+            SandboxStatus::Active {
+                backend: "bubblewrap"
+            }
+        );
+
+        // 网络隔离档位未变时直接复用现有后端，不重复探测
+        let mut skipped = false;
+        let reused = resolve_sandbox_with(&after_build, &build_net, &build_net, true, |_| {
+            skipped = true;
+            Arc::new(StubSandbox(SandboxStatus::Disabled))
+        });
+        assert!(!skipped);
+        assert_eq!(
+            reused.status(),
+            SandboxStatus::Active {
+                backend: "bubblewrap"
+            }
+        );
+    }
+
     #[tokio::test]
     async fn grep_and_find_files_spill_large_output_with_head_tail() {
         let dir = make_temp_dir("search_spill");
@@ -2356,6 +2455,14 @@ mod tests {
         assert!(grep_res.contains("NEEDLE_ROW_120"), "{grep_res}");
         assert!(grep_res.contains("grep_"), "{grep_res}");
         assert!(grep_res.contains("完整输出已保存至"), "{grep_res}");
+        let grep_archive = grep_res
+            .split("完整输出已保存至 ")
+            .nth(1)
+            .and_then(|s| s.split('，').next())
+            .unwrap();
+        let grep_full = std::fs::read_to_string(grep_archive).unwrap();
+        assert!(grep_full.contains("NEEDLE_ROW_060"));
+        assert!(grep_full.contains("NEEDLE_ROW_120"));
 
         let find_res = tools
             .execute("find_files", r#"{"pattern":"*.rs"}"#, &cancel)
@@ -2364,6 +2471,14 @@ mod tests {
         assert!(find_res.contains("entry_220.rs"), "{find_res}");
         assert!(find_res.contains("find_files_"), "{find_res}");
         assert!(find_res.contains("完整输出已保存至"), "{find_res}");
+        let find_archive = find_res
+            .split("完整输出已保存至 ")
+            .nth(1)
+            .and_then(|s| s.split('，').next())
+            .unwrap();
+        let find_full = std::fs::read_to_string(find_archive).unwrap();
+        assert!(find_full.contains("entry_110.rs"));
+        assert!(find_full.contains("entry_220.rs"));
 
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(outputs_dir).unwrap();
