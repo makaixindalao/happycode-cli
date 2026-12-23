@@ -3,7 +3,7 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -231,18 +231,32 @@ impl HookRunner {
         payload: Arc<[u8]>,
         cancel: &CancellationToken,
     ) -> HookOutcome {
-        let mut cmd = build_shell_command(&rule.command);
+        // 独立进程组，便于超时或取消时可靠清理整个子进程树；
+        // Windows 通过保持存活的包装进程承载脚本执行，避免脚本提前退出后 taskkill /T 丢失后代。
+        #[cfg(unix)]
+        let (mut cmd, _win_files, exit_file): (Command, (), Option<PathBuf>) = {
+            let mut cmd = build_shell_command(&rule.command);
+            cmd.process_group(0);
+            (cmd, (), None)
+        };
+        #[cfg(windows)]
+        let (mut cmd, _win_files, exit_file) = match prepare_windows_wrapper(&rule.command) {
+            Ok((mut cmd, files)) => {
+                let exit_file = files.exit_file.clone();
+                cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+                (cmd, Some(files), Some(exit_file))
+            }
+            Err(err) => {
+                let msg = format!("准备 Windows 钩子包装脚本失败：{err}");
+                return handle_hook_failure(event, rule, msg);
+            }
+        };
+
         cmd.current_dir(&self.work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-
-        // 独立进程组，便于超时或取消时可靠清理整个子进程树
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -275,8 +289,8 @@ impl HookRunner {
         let stdout_abort = stdout_task.as_ref().map(tokio::task::JoinHandle::abort_handle);
         let stderr_abort = stderr_task.as_ref().map(tokio::task::JoinHandle::abort_handle);
 
-        // 阶段 1：等待父进程退出，统一受 rule.timeout_secs 截止时间与 cancel 控制
-        let status = tokio::select! {
+        // 阶段 1：等待父进程退出（或 Windows 包装进程上报实际脚本退出码），统一受截止时间与 cancel 控制
+        let exit_code: Option<i32> = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 terminate_process_tree(pid, Some(&mut child)).await;
@@ -293,9 +307,14 @@ impl HookRunner {
                 let msg = format!("钩子执行超过 {} 秒已强制终止", rule.timeout_secs);
                 return handle_hook_failure(event, rule, msg);
             }
+            code = wait_exit_code_file(exit_file.as_deref()) => {
+                // 包装进程仍存活作为进程树根，此处整树终止以清理提前退出脚本留下的后代并释放管道写端
+                terminate_process_tree(pid, Some(&mut child)).await;
+                code
+            }
             wait_res = child.wait() => {
                 match wait_res {
-                    Ok(status) => status,
+                    Ok(status) => status.code(),
                     Err(err) => {
                         abort_task(stdin_task);
                         abort_handle(&stdout_abort);
@@ -359,7 +378,7 @@ impl HookRunner {
         let outcome = interpret_hook_status(
             event,
             rule,
-            status.code(),
+            exit_code,
             &stdout,
             stdout_capped,
             &stderr,
@@ -580,10 +599,94 @@ fn build_shell_command(command: &str) -> Command {
 }
 
 #[cfg(windows)]
-fn build_shell_command(command: &str) -> Command {
+struct WindowsHookFiles {
+    dir: PathBuf,
+    exit_file: PathBuf,
+}
+
+#[cfg(windows)]
+impl Drop for WindowsHookFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(windows)]
+fn escape_ps_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+#[cfg(windows)]
+fn prepare_windows_wrapper(command: &str) -> std::io::Result<(Command, WindowsHookFiles)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static WIN_HOOK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = WIN_HOOK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "happycode_hook_win_{}_{nanos}_{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+
+    let hook_ps1 = dir.join("hook.ps1");
+    let wrapper_ps1 = dir.join("wrapper.ps1");
+    let exit_tmp = dir.join("exit.tmp");
+    let exit_file = dir.join("exit.code");
+
+    // 写入 UTF-8 BOM，确保 Windows PowerShell 5.1 正确解码中文脚本内容
+    std::fs::write(&hook_ps1, format!("\u{FEFF}{command}"))?;
+
+    let hook_esc = escape_ps_single_quoted(&hook_ps1.to_string_lossy());
+    let tmp_esc = escape_ps_single_quoted(&exit_tmp.to_string_lossy());
+    let exit_esc = escape_ps_single_quoted(&exit_file.to_string_lossy());
+    let wrapper_script = format!(
+        "\u{FEFF}$global:LASTEXITCODE = 0\n\
+         $__hc_code = 0\n\
+         try {{\n\
+             & '{hook_esc}' | Out-Default\n\
+             if ($null -ne $LASTEXITCODE) {{ $__hc_code = [int]$LASTEXITCODE }}\n\
+         }} catch {{\n\
+             [Console]::Error.WriteLine($_.ToString())\n\
+             $__hc_code = 1\n\
+         }}\n\
+         [Console]::Out.Flush()\n\
+         [Console]::Error.Flush()\n\
+         [System.IO.File]::WriteAllText('{tmp_esc}', $__hc_code.ToString())\n\
+         [System.IO.File]::Move('{tmp_esc}', '{exit_esc}')\n\
+         Start-Sleep -Seconds 180\n"
+    );
+    std::fs::write(&wrapper_ps1, wrapper_script)?;
+
     let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", command]);
-    cmd
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(&wrapper_ps1);
+
+    Ok((cmd, WindowsHookFiles { dir, exit_file }))
+}
+
+async fn wait_exit_code_file(path: Option<&Path>) -> Option<i32> {
+    let Some(path) = path else {
+        return std::future::pending().await;
+    };
+    loop {
+        if let Ok(content) = std::fs::read_to_string(path)
+            && let Ok(code) = content.trim().parse::<i32>()
+        {
+            return Some(code);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -594,7 +697,7 @@ async fn kill_process_group(pid: u32) {
 #[cfg(unix)]
 async fn kill_process_group_with_candidates(pid: u32, candidates: &[&str]) {
     let pgid = format!("-{pid}");
-    let mut last_spawn_err: Option<String> = None;
+    let mut last_err: Option<String> = None;
 
     for bin in candidates {
         match Command::new(bin)
@@ -607,20 +710,27 @@ async fn kill_process_group_with_candidates(pid: u32, candidates: &[&str]) {
             .await
         {
             Ok(output) => {
-                log_unix_kill_result(bin, pid, &output);
-                return;
+                if log_unix_kill_result(bin, pid, &output, true) {
+                    return;
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                last_err = Some(format!(
+                    "{bin}: exit {:?} ({})",
+                    output.status.code(),
+                    stderr.trim()
+                ));
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                last_spawn_err = Some(format!("{bin}: {err}"));
+                last_err = Some(format!("{bin}: {err}"));
             }
             Err(err) => {
-                last_spawn_err = Some(format!("{bin}: {err}"));
+                last_err = Some(format!("{bin}: {err}"));
                 tracing::warn!(pid, bin, error = %err, "调用进程组终止命令失败，尝试回退方案");
             }
         }
     }
 
-    // 回退：使用 /bin/bash 内建 kill，避免 PATH 缺少独立 kill 命令时遗留进程树
+    // 回退：使用 /bin/bash 内建 kill，避免 PATH 缺少独立 kill 或外部候选命令失败时遗留进程树
     match Command::new("/bin/bash")
         .env("LC_ALL", "C")
         .args(["-c", &format!("kill -9 -- -{pid}")])
@@ -631,12 +741,12 @@ async fn kill_process_group_with_candidates(pid: u32, candidates: &[&str]) {
         .await
     {
         Ok(output) => {
-            log_unix_kill_result("/bin/bash -c kill", pid, &output);
+            let _ = log_unix_kill_result("/bin/bash -c kill", pid, &output, false);
         }
         Err(err) => {
             tracing::warn!(
                 pid,
-                previous = last_spawn_err.as_deref().unwrap_or("none"),
+                previous = last_err.as_deref().unwrap_or("none"),
                 error = %err,
                 "终止钩子进程组失败：所有同平台清理方式均无法启动"
             );
@@ -645,14 +755,29 @@ async fn kill_process_group_with_candidates(pid: u32, candidates: &[&str]) {
 }
 
 #[cfg(unix)]
-fn log_unix_kill_result(bin: &str, pid: u32, output: &std::process::Output) {
+fn log_unix_kill_result(
+    bin: &str,
+    pid: u32,
+    output: &std::process::Output,
+    will_retry: bool,
+) -> bool {
     if output.status.success() {
-        return;
+        return true;
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.trim();
     if detail.to_ascii_lowercase().contains("no such process") {
         tracing::debug!(pid, bin, detail, "目标钩子进程组已退出");
+        return true;
+    }
+    if will_retry {
+        tracing::warn!(
+            pid,
+            bin,
+            status = ?output.status.code(),
+            detail,
+            "终止钩子进程组返回非零状态，继续尝试回退方案"
+        );
     } else {
         tracing::warn!(
             pid,
@@ -662,6 +787,7 @@ fn log_unix_kill_result(bin: &str, pid: u32, output: &std::process::Output) {
             "终止钩子进程组返回非零状态"
         );
     }
+    false
 }
 
 #[cfg(windows)]
@@ -688,17 +814,14 @@ async fn kill_process_group(pid: u32) {
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     let detail = stderr.trim();
-                    if output.status.code() == Some(128) {
-                        tracing::debug!(pid, bin = %bin.display(), detail, "目标钩子进程树已退出");
-                    } else {
-                        tracing::warn!(
-                            pid,
-                            bin = %bin.display(),
-                            status = ?output.status.code(),
-                            detail,
-                            "taskkill 终止钩子进程树返回非零状态"
-                        );
-                    }
+                    // 包装进程正常情况下保持存活；若仍返回 128 说明根 PID 已先退出，须告警提示无法确认后代是否清理
+                    tracing::warn!(
+                        pid,
+                        bin = %bin.display(),
+                        status = ?output.status.code(),
+                        detail,
+                        "taskkill 终止钩子进程树返回非零状态"
+                    );
                 }
                 return;
             }
@@ -912,11 +1035,6 @@ mod tests {
             }
         }
         false
-    }
-
-    #[cfg(windows)]
-    fn escape_ps_single_quoted(value: &str) -> String {
-        value.replace('\'', "''")
     }
 
     #[test]
@@ -1515,6 +1633,45 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_process_group_falls_back_when_candidate_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("kill_fallback_fail");
+        let failing_kill = dir.path().join("fake_kill.sh");
+        std::fs::write(&failing_kill, "#!/bin/sh\necho 'simulated failure' >&2\nexit 1\n")
+            .expect("写入假 kill 脚本失败");
+        std::fs::set_permissions(&failing_kill, std::fs::Permissions::from_mode(0o755))
+            .expect("设置可执行权限失败");
+
+        let pid_file = dir.path().join("child.pid");
+        let mut cmd = build_shell_command(&format!(
+            "sleep 20 & echo $! > '{}'; wait",
+            pid_file.display()
+        ));
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("启动测试进程组失败");
+        let pgid = child.id().expect("获取测试进程 PID 失败");
+        let child_pid = wait_for_pid_file(&pid_file).await;
+
+        let failing_str = failing_kill.to_string_lossy();
+        kill_process_group_with_candidates(pgid, &[failing_str.as_ref()]).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        assert!(
+            wait_for_process_exit(child_pid).await,
+            "候选终止命令返回非零后回退清理未能终止后代进程"
+        );
+        assert!(
+            wait_for_process_exit(pgid).await,
+            "候选终止命令返回非零后回退清理未能终止进程组"
+        );
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_timeout_kills_process_tree_and_respects_strict() {
@@ -1597,6 +1754,66 @@ mod tests {
         let pid = wait_for_pid_file(&pid_file).await;
         assert!(wait_for_process_exit(pid).await, "Windows 取消后子进程树仍存活");
         assert!(!marker.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_parent_exit_with_inherited_pipe_preserves_json_block_and_kills_descendant() {
+        let dir = TempDir::new("win_early_exit_block");
+        let pid_file = dir.path().join("child.pid");
+        let ps_pid = escape_ps_single_quoted(&pid_file.to_string_lossy());
+        let cmd = format!(
+            "$child = Start-Process -NoNewWindow -PassThru powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 20'; Set-Content -Path '{ps_pid}' -Value $child.Id; Write-Output '{{\"decision\":\"block\",\"reason\":\"保留阻断原因\"}}'; exit 0"
+        );
+        let cfg = FileHooksConfig {
+            pre_tool_use: vec![rule("*", &cmd, Some(5), false)],
+            ..Default::default()
+        };
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("edit_file"));
+        let outcome = HookRunner::new(&cfg, dir.path())
+            .run(&input, &CancellationToken::new())
+            .await;
+        assert_eq!(outcome, HookOutcome::Block("保留阻断原因".to_string()));
+        let pid = wait_for_pid_file(&pid_file).await;
+        assert!(
+            wait_for_process_exit(pid).await,
+            "Windows 脚本提前退出后后台后代仍存活"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_parent_exit_with_inherited_pipe_cancel_kills_descendant() {
+        let dir = TempDir::new("win_early_exit_cancel");
+        let pid_file = dir.path().join("child.pid");
+        let ps_pid = escape_ps_single_quoted(&pid_file.to_string_lossy());
+        let cmd = format!(
+            "$child = Start-Process -NoNewWindow -PassThru powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 20'; Set-Content -Path '{ps_pid}' -Value $child.Id; exit 0"
+        );
+        let cfg = FileHooksConfig {
+            pre_tool_use: vec![rule("*", &cmd, Some(30), false)],
+            ..Default::default()
+        };
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("bash"));
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let pid_file_wait = pid_file.clone();
+
+        tokio::spawn(async move {
+            let _ = wait_for_pid_file(&pid_file_wait).await;
+            cancel_trigger.cancel();
+        });
+
+        let outcome = HookRunner::new(&cfg, dir.path()).run(&input, &cancel).await;
+        assert!(
+            matches!(outcome, HookOutcome::Allow | HookOutcome::Block(_)),
+            "意外结果：{outcome:?}"
+        );
+        let pid = wait_for_pid_file(&pid_file).await;
+        assert!(
+            wait_for_process_exit(pid).await,
+            "Windows 脚本提前退出且触发取消后后台后代仍存活"
+        );
     }
 
     #[cfg(unix)]
