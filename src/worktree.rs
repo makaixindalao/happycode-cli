@@ -11,13 +11,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BASELINE_COMMIT_MESSAGE: &str = "hac-worktree-base";
 const BASELINE_AUTHOR_NAME: &str = "hac";
 const BASELINE_AUTHOR_EMAIL: &str = "hac@local";
 const MAX_UNIT_ID_LEN: usize = 128;
 const OWNERS_DIR_NAME: &str = ".hac-owners";
+const UNIT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const UNIT_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -27,6 +29,21 @@ struct WorktreeOwnerRecord {
     unit_id: String,
     repo_root: PathBuf,
     worktree_path: PathBuf,
+    #[serde(default)]
+    instance_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedWorktree {
+    handle: WorktreeHandle,
+    instance_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidState {
+    Alive,
+    Dead,
+    Unknown,
 }
 
 /// 单个并行 worker 的 Git Worktree 句柄
@@ -76,7 +93,7 @@ pub enum MergeOutcome {
 pub struct WorktreeManager {
     repo_root: PathBuf,
     base_dir: PathBuf,
-    active: Mutex<BTreeMap<String, WorktreeHandle>>,
+    active: Mutex<BTreeMap<String, TrackedWorktree>>,
     touched: AtomicBool,
 }
 
@@ -197,6 +214,7 @@ impl WorktreeManager {
             .with_context(|| format!("创建 worktree 根目录失败: {}", self.base_dir.display()))?;
         let base_dir_canon =
             fs::canonicalize(&self.base_dir).unwrap_or_else(|_| self.base_dir.clone());
+        let _unit_lock = acquire_unit_lock(&base_dir_canon, unit_id)?;
         let wt_path = base_dir_canon.join(unit_id);
         if wt_path.exists() {
             bail!("worktree 目标路径已存在，拒绝覆盖: {}", wt_path.display());
@@ -204,11 +222,13 @@ impl WorktreeManager {
 
         self.touched.store(true, Ordering::SeqCst);
 
+        let instance_id = next_instance_id();
         let owner_record = WorktreeOwnerRecord {
             pid: std::process::id(),
             unit_id: unit_id.to_string(),
             repo_root: self.repo_root.clone(),
             worktree_path: wt_path.clone(),
+            instance_id: instance_id.clone(),
         };
         let owner_path = write_owner_record(&base_dir_canon, &owner_record)?;
 
@@ -219,8 +239,9 @@ impl WorktreeManager {
         if let Err(err) = run_git_checked(cmd, "git worktree add --detach") {
             let _ = self.remove_worktree_path(&wt_path);
             let _ = fs::remove_file(&owner_path);
-            remove_empty_owners_dir(&base_dir_canon);
             let _ = self.run_prune();
+            drop(_unit_lock);
+            remove_empty_owners_dir(&base_dir_canon);
             return Err(err);
         }
 
@@ -231,7 +252,13 @@ impl WorktreeManager {
             base_commit: resolved_commit,
             repo_root: self.repo_root.clone(),
         };
-        active.insert(unit_id.to_string(), handle.clone());
+        active.insert(
+            unit_id.to_string(),
+            TrackedWorktree {
+                handle: handle.clone(),
+                instance_id,
+            },
+        );
         Ok(handle)
     }
 
@@ -453,74 +480,109 @@ impl WorktreeManager {
             );
             return;
         };
-        if resolve_path(&tracked.path) != resolve_path(&handle.path) {
+        if resolve_path(&tracked.handle.path) != resolve_path(&handle.path) {
             tracing::warn!(
                 unit_id = %handle.unit_id,
-                expected = %tracked.path.display(),
+                expected = %tracked.handle.path.display(),
                 actual = %handle.path.display(),
                 "忽略路径不匹配的 worktree 移除请求"
             );
             return;
         }
-        let tracked_path = tracked.path.clone();
+        let tracked_path = tracked.handle.path.clone();
+        let instance_id = tracked.instance_id.clone();
+        let base_dir_canon = resolve_path(&self.base_dir);
+        let unit_lock = match try_acquire_unit_lock(&base_dir_canon, &handle.unit_id) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                match acquire_unit_lock(&base_dir_canon, &handle.unit_id) {
+                    Ok(lock) => Some(lock),
+                    Err(err) => {
+                        tracing::warn!(
+                            unit_id = %handle.unit_id,
+                            error = %err,
+                            "获取 worktree 单元锁失败，跳过移除以保护并发操作"
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    unit_id = %handle.unit_id,
+                    error = %err,
+                    "创建 worktree 单元锁失败，跳过移除"
+                );
+                return;
+            }
+        };
+        if !owner_record_matches_instance(&base_dir_canon, &handle.unit_id, &instance_id) {
+            tracing::warn!(
+                unit_id = %handle.unit_id,
+                "归属记录代次不匹配，拒绝移除可能已被重建的 worktree"
+            );
+            return;
+        }
         if self.remove_worktree_path(&tracked_path) {
-            let base_dir_canon = resolve_path(&self.base_dir);
-            remove_owner_record(&base_dir_canon, &handle.unit_id);
-            remove_empty_owners_dir(&base_dir_canon);
+            remove_owner_record_if_matches(&base_dir_canon, &handle.unit_id, &instance_id);
             active.remove(&handle.unit_id);
         }
         let _ = self.run_prune();
+        drop(unit_lock);
+        remove_empty_owners_dir(&base_dir_canon);
     }
 
     /// 清理本管理器持有的全部 worktree，以及 `base_dir` 下归属记录确认属于本仓库且
-    /// 所属进程已退出的孤儿 worktree；若 `base_dir` 为空则一并移除。
+    /// 所属进程已明确退出的孤儿 worktree；若 `base_dir` 为空则一并移除。
     pub fn cleanup_all(&self) {
+        self.cleanup_all_with(probe_pid_state);
+    }
+
+    fn cleanup_all_with(&self, pid_probe: impl Fn(u32) -> PidState) {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let tracked: Vec<WorktreeHandle> = active.values().cloned().collect();
+        let tracked: Vec<TrackedWorktree> = active.values().cloned().collect();
 
         let base_dir_canon = resolve_path(&self.base_dir);
-        let repo_root_canon = resolve_path(&self.repo_root);
         let mut removed_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
-        for handle in tracked {
-            let key = resolve_path(&handle.path);
-            if self.remove_worktree_path(&handle.path) {
-                remove_owner_record(&base_dir_canon, &handle.unit_id);
-                active.remove(&handle.unit_id);
+        for item in tracked {
+            let key = resolve_path(&item.handle.path);
+            let Ok(unit_lock) = acquire_unit_lock(&base_dir_canon, &item.handle.unit_id) else {
+                tracing::warn!(
+                    unit_id = %item.handle.unit_id,
+                    "获取 worktree 单元锁失败，跳过清理以保护并发操作"
+                );
+                continue;
+            };
+            if !owner_record_matches_instance(
+                &base_dir_canon,
+                &item.handle.unit_id,
+                &item.instance_id,
+            ) {
+                tracing::warn!(
+                    unit_id = %item.handle.unit_id,
+                    "归属记录代次不匹配，跳过清理可能已被重建的 worktree"
+                );
+                continue;
+            }
+            if self.remove_worktree_path(&item.handle.path) {
+                remove_owner_record_if_matches(
+                    &base_dir_canon,
+                    &item.handle.unit_id,
+                    &item.instance_id,
+                );
+                active.remove(&item.handle.unit_id);
                 removed_paths.insert(key);
             }
+            drop(unit_lock);
         }
 
         if self.base_dir.exists() {
-            for (owner_path, owner) in load_owner_records(&base_dir_canon) {
-                if validate_unit_id(&owner.unit_id).is_err() {
-                    continue;
-                }
-                if owner_path.file_name().and_then(OsStr::to_str)
-                    != Some(format!("{}.json", owner.unit_id).as_str())
+            for (owner_path, snapshot) in load_owner_records(&base_dir_canon) {
+                if let Some(removed_path) =
+                    self.reclaim_orphan_candidate(&owner_path, &snapshot, &removed_paths, &pid_probe)
                 {
-                    continue;
-                }
-                if resolve_path(&owner.repo_root) != repo_root_canon {
-                    continue;
-                }
-                let expected_path = base_dir_canon.join(&owner.unit_id);
-                let owner_wt_canon = resolve_path(&owner.worktree_path);
-                if owner_wt_canon != expected_path
-                    || owner_wt_canon == repo_root_canon
-                    || owner_wt_canon == base_dir_canon
-                    || !owner_wt_canon.starts_with(&base_dir_canon)
-                {
-                    continue;
-                }
-                if is_pid_alive(owner.pid) {
-                    continue;
-                }
-                if removed_paths.contains(&owner_wt_canon)
-                    || self.remove_worktree_path(&owner_wt_canon)
-                {
-                    let _ = fs::remove_file(&owner_path);
-                    removed_paths.insert(owner_wt_canon);
+                    removed_paths.insert(removed_path);
                 }
             }
         }
@@ -532,6 +594,67 @@ impl WorktreeManager {
             let _ = fs::remove_dir(&self.base_dir);
         }
         self.touched.store(!active.is_empty(), Ordering::SeqCst);
+    }
+
+    fn reclaim_orphan_candidate(
+        &self,
+        owner_path: &Path,
+        snapshot: &WorktreeOwnerRecord,
+        already_removed: &BTreeSet<PathBuf>,
+        pid_probe: &impl Fn(u32) -> PidState,
+    ) -> Option<PathBuf> {
+        let base_dir_canon = resolve_path(&self.base_dir);
+        let repo_root_canon = resolve_path(&self.repo_root);
+        if validate_unit_id(&snapshot.unit_id).is_err() {
+            return None;
+        }
+        let Ok(Some(_unit_lock)) = try_acquire_unit_lock(&base_dir_canon, &snapshot.unit_id) else {
+            return None;
+        };
+
+        // 持锁期间重新读取并核验完整归属记录（含 instance_id 代次与 PID），
+        // 避免并发回收或同名单元重建后使用过期快照误删新工作副本。
+        let current = read_owner_record(owner_path)?;
+        if current != *snapshot {
+            return None;
+        }
+        if validate_unit_id(&current.unit_id).is_err() {
+            return None;
+        }
+        if owner_path.file_name().and_then(OsStr::to_str)
+            != Some(format!("{}.json", current.unit_id).as_str())
+        {
+            return None;
+        }
+        if resolve_path(&current.repo_root) != repo_root_canon {
+            return None;
+        }
+        let expected_path = base_dir_canon.join(&current.unit_id);
+        let owner_wt_canon = resolve_path(&current.worktree_path);
+        if owner_wt_canon != expected_path
+            || owner_wt_canon == repo_root_canon
+            || owner_wt_canon == base_dir_canon
+            || !owner_wt_canon.starts_with(&base_dir_canon)
+        {
+            return None;
+        }
+        match pid_probe(current.pid) {
+            PidState::Dead => {}
+            PidState::Alive => return None,
+            PidState::Unknown => {
+                tracing::warn!(
+                    unit_id = %current.unit_id,
+                    pid = current.pid,
+                    "无法确认 worktree 所属进程是否已退出，保留现场不回收"
+                );
+                return None;
+            }
+        }
+        if already_removed.contains(&owner_wt_canon) || self.remove_worktree_path(&owner_wt_canon) {
+            let _ = fs::remove_file(owner_path);
+            return Some(owner_wt_canon);
+        }
+        None
     }
 
     fn resolve_git_index_path(&self) -> Result<PathBuf> {
@@ -716,12 +839,67 @@ impl Drop for WorktreeManager {
     }
 }
 
+fn next_instance_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
 fn owners_dir(base_dir: &Path) -> PathBuf {
     base_dir.join(OWNERS_DIR_NAME)
 }
 
 fn owner_record_path(base_dir: &Path, unit_id: &str) -> PathBuf {
     owners_dir(base_dir).join(format!("{unit_id}.json"))
+}
+
+fn unit_lock_path(base_dir: &Path, unit_id: &str) -> PathBuf {
+    owners_dir(base_dir).join(format!("{unit_id}.lock"))
+}
+
+struct UnitLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for UnitLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn try_acquire_unit_lock(base_dir: &Path, unit_id: &str) -> Result<Option<UnitLockGuard>> {
+    let dir = owners_dir(base_dir);
+    let path = unit_lock_path(base_dir, unit_id);
+    for _ in 0..3 {
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("创建 worktree 锁目录失败: {}", dir.display()))?;
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(Some(UnitLockGuard { path })),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("创建 worktree 单元锁失败: {}", path.display()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn acquire_unit_lock(base_dir: &Path, unit_id: &str) -> Result<UnitLockGuard> {
+    let deadline = Instant::now() + UNIT_LOCK_TIMEOUT;
+    loop {
+        if let Some(guard) = try_acquire_unit_lock(base_dir, unit_id)? {
+            return Ok(guard);
+        }
+        if Instant::now() >= deadline {
+            bail!("等待 worktree 单元锁超时: {unit_id}");
+        }
+        std::thread::sleep(UNIT_LOCK_RETRY_INTERVAL);
+    }
 }
 
 fn write_owner_record(base_dir: &Path, record: &WorktreeOwnerRecord) -> Result<PathBuf> {
@@ -742,9 +920,35 @@ fn write_owner_record(base_dir: &Path, record: &WorktreeOwnerRecord) -> Result<P
     Ok(path)
 }
 
-fn remove_owner_record(base_dir: &Path, unit_id: &str) {
+fn read_owner_record(path: &Path) -> Option<WorktreeOwnerRecord> {
+    let raw = fs::read(path).ok()?;
+    match serde_json::from_slice::<WorktreeOwnerRecord>(&raw) {
+        Ok(record) => Some(record),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "跳过无法解析的 worktree 归属记录"
+            );
+            None
+        }
+    }
+}
+
+fn owner_record_matches_instance(base_dir: &Path, unit_id: &str, instance_id: &str) -> bool {
     let path = owner_record_path(base_dir, unit_id);
-    if path.exists()
+    if !path.exists() {
+        return true;
+    }
+    read_owner_record(&path).is_some_and(|record| record.instance_id == instance_id)
+}
+
+fn remove_owner_record_if_matches(base_dir: &Path, unit_id: &str, instance_id: &str) {
+    let path = owner_record_path(base_dir, unit_id);
+    if !path.exists() {
+        return;
+    }
+    if read_owner_record(&path).is_some_and(|record| record.instance_id == instance_id)
         && let Err(err) = fs::remove_file(&path)
     {
         tracing::warn!(path = %path.display(), error = %err, "删除 worktree 归属记录失败");
@@ -769,45 +973,107 @@ fn load_owner_records(base_dir: &Path) -> Vec<(PathBuf, WorktreeOwnerRecord)> {
         if path.extension().and_then(OsStr::to_str) != Some("json") {
             continue;
         }
-        let Ok(raw) = fs::read(&path) else {
-            continue;
-        };
-        match serde_json::from_slice::<WorktreeOwnerRecord>(&raw) {
-            Ok(record) => records.push((path, record)),
-            Err(err) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %err,
-                    "跳过无法解析的 worktree 归属记录"
-                );
-            }
+        if let Some(record) = read_owner_record(&path) {
+            records.push((path, record));
         }
     }
     records
 }
 
-/// 探测指定 PID 是否仍存活；无法确定时保守返回 `true`（宁可漏回收也不误删活跃 worktree）。
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
+/// 区分进程状态为存活、明确已退出、无法确认三种结果。
+/// 仅在 `ps` 自检通过且 `kill -0` 明确报告 `No such process` 时返回 `Dead`。
+fn probe_pid_state(pid: u32) -> PidState {
     #[cfg(unix)]
     {
-        let Ok(output) = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "pid="])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            return true;
-        };
-        output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+        probe_pid_state_with(OsStr::new("ps"), OsStr::new("kill"), pid)
     }
     #[cfg(not(unix))]
     {
-        let _ = pid;
-        true
+        if pid == std::process::id() {
+            PidState::Alive
+        } else {
+            PidState::Unknown
+        }
+    }
+}
+
+#[cfg(unix)]
+fn probe_pid_state_with(ps_bin: &OsStr, kill_bin: &OsStr, pid: u32) -> PidState {
+    if pid == 0 {
+        return PidState::Unknown;
+    }
+    let self_pid = std::process::id();
+    if pid == self_pid {
+        return PidState::Alive;
+    }
+
+    let pid_str = pid.to_string();
+    let Ok(output) = Command::new(ps_bin)
+        .env("LC_ALL", "C")
+        .args(["-p", &pid_str, "-o", "pid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return PidState::Unknown;
+    };
+
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return if stdout.trim() == pid_str {
+            PidState::Alive
+        } else {
+            PidState::Unknown
+        };
+    }
+
+    // ps 返回非零时，仅当退出码为 1 且 stdout/stderr 均为空时才进入候选“已退出”二次校验，
+    // 任何参数不兼容、权限错误或异常退出码一律保守返回 Unknown。
+    if output.status.code() != Some(1)
+        || !output.stdout.trim_ascii().is_empty()
+        || !output.stderr.trim_ascii().is_empty()
+    {
+        return PidState::Unknown;
+    }
+
+    // 自检 ps 对当前存活进程可正常工作，避免受限/异常 ps 包装器导致误判。
+    let self_str = self_pid.to_string();
+    let Ok(self_check) = Command::new(ps_bin)
+        .env("LC_ALL", "C")
+        .args(["-p", &self_str, "-o", "pid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return PidState::Unknown;
+    };
+    if !self_check.status.success()
+        || String::from_utf8_lossy(&self_check.stdout).trim() != self_str
+    {
+        return PidState::Unknown;
+    }
+
+    // 使用 kill -0 复核以区分 hidepid/跨用户 EPERM 与真正的 ESRCH（No such process）。
+    let Ok(kill_out) = Command::new(kill_bin)
+        .env("LC_ALL", "C")
+        .args(["-0", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return PidState::Unknown;
+    };
+    if kill_out.status.success() {
+        return PidState::Alive;
+    }
+    let stderr = String::from_utf8_lossy(&kill_out.stderr).to_ascii_lowercase();
+    if stderr.contains("no such process") {
+        PidState::Dead
+    } else {
+        PidState::Unknown
     }
 }
 
@@ -923,44 +1189,71 @@ fn run_update_index_stdin(
 }
 
 /// 当整份 diff 包含 Git 判定为文本的非 UTF-8 字节（例如 GBK/Latin-1 且无 NUL）时，
-/// 逐文件回退：UTF-8 文件保留原样统一 diff，非 UTF-8 文件借助独立临时仓库与
-/// `.git/info/attributes`（`* binary`）生成纯 ASCII、可无损 `git apply` 的二进制补丁。
+/// 逐文件回退：UTF-8 文件保留原样统一 diff，非 UTF-8 文件（以及存在子路径的文件/目录替换）
+/// 借助独立临时仓库按精确路径生成可无损 `git apply` 的补丁，避免目录 pathspec 重复包含子文件。
 fn build_utf8_safe_patch(
     wt_path: &Path,
     base_commit: &str,
     modified_files: &[String],
 ) -> Result<String> {
-    let mut combined = String::new();
+    let mut deletes = String::new();
+    let mut others = String::new();
     for file in modified_files {
+        let has_descendant = modified_files
+            .iter()
+            .any(|other| path_has_dir_prefix(other, file));
         let pathspec = format!(":(literal){file}");
-        let mut file_cmd = base_git_command(wt_path);
-        file_cmd.args([
-            "diff",
-            "--cached",
-            "--binary",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            base_commit,
-            "--",
-            &pathspec,
-        ]);
-        let output = run_git_output(file_cmd, "git diff --cached --binary (单文件)")?;
-        match String::from_utf8(output.stdout) {
-            Ok(text) => combined.push_str(&text),
-            Err(_) => {
-                let ascii_patch = build_ascii_binary_patch(wt_path, base_commit, file)?;
-                combined.push_str(&ascii_patch);
+        let entry_is_deleted = lookup_index_entry(wt_path, file)?.is_none()
+            && lookup_tree_entry(wt_path, base_commit, file)?.is_some();
+
+        let chunk = if has_descendant {
+            let text_attempt = build_isolated_file_patch(wt_path, base_commit, file, false)?;
+            match text_attempt {
+                Some(text) => text,
+                None => build_isolated_file_patch(wt_path, base_commit, file, true)?
+                    .context("ASCII 二进制补丁输出包含非 UTF-8 字节")?,
             }
+        } else {
+            let mut file_cmd = base_git_command(wt_path);
+            file_cmd.args([
+                "diff",
+                "--cached",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                base_commit,
+                "--",
+                &pathspec,
+            ]);
+            let output = run_git_output(file_cmd, "git diff --cached --binary (单文件)")?;
+            match String::from_utf8(output.stdout) {
+                Ok(text) => text,
+                Err(_) => build_isolated_file_patch(wt_path, base_commit, file, true)?
+                    .context("ASCII 二进制补丁输出包含非 UTF-8 字节")?,
+            }
+        };
+
+        // 先输出删除再输出新增/修改，确保文件与目录双向替换可被 git apply 顺利执行。
+        if entry_is_deleted {
+            deletes.push_str(&chunk);
+        } else {
+            others.push_str(&chunk);
         }
     }
-    Ok(combined)
+    deletes.push_str(&others);
+    Ok(deletes)
 }
 
-fn build_ascii_binary_patch(wt_path: &Path, base_commit: &str, rel_path: &str) -> Result<String> {
+fn build_isolated_file_patch(
+    wt_path: &Path,
+    base_commit: &str,
+    rel_path: &str,
+    force_binary: bool,
+) -> Result<Option<String>> {
     let temp = TempDirGuard::new("binpatch")?;
     let repo = temp.path().join("r");
     fs::create_dir_all(&repo)
@@ -973,14 +1266,15 @@ fn build_ascii_binary_patch(wt_path: &Path, base_commit: &str, rel_path: &str) -
         },
         "git init (临时补丁仓库)",
     )?;
-    let info_dir = repo.join(".git").join("info");
-    fs::create_dir_all(&info_dir)?;
-    fs::write(info_dir.join("attributes"), "* binary\n")?;
+    if force_binary {
+        let info_dir = repo.join(".git").join("info");
+        fs::create_dir_all(&info_dir)?;
+        fs::write(info_dir.join("attributes"), "* binary\n")?;
+    }
 
     let blob_file = temp.path().join("blob");
-    let pathspec = format!(":(literal){rel_path}");
 
-    let old_entry = lookup_tree_entry(wt_path, base_commit, &pathspec)?;
+    let old_entry = lookup_tree_entry(wt_path, base_commit, rel_path)?;
     if let Some((mode, oid)) = old_entry {
         let tmp_oid = copy_blob_to_temp_repo(wt_path, &repo, &blob_file, &oid)?;
         stage_cacheinfo(&repo, &mode, &tmp_oid, rel_path)?;
@@ -1003,7 +1297,7 @@ fn build_ascii_binary_patch(wt_path: &Path, base_commit: &str, rel_path: &str) -
         "git read-tree --empty (临时补丁仓库)",
     )?;
 
-    let new_entry = lookup_index_entry(wt_path, &pathspec)?;
+    let new_entry = lookup_index_entry(wt_path, rel_path)?;
     if let Some((mode, oid)) = new_entry {
         let tmp_oid = copy_blob_to_temp_repo(wt_path, &repo, &blob_file, &oid)?;
         stage_cacheinfo(&repo, &mode, &tmp_oid, rel_path)?;
@@ -1024,50 +1318,74 @@ fn build_ascii_binary_patch(wt_path: &Path, base_commit: &str, rel_path: &str) -
         &old_tree,
         "--",
     ]);
-    let output = run_git_output(diff_cmd, "git diff --cached --binary (ASCII 回退)")?;
-    String::from_utf8(output.stdout).context("ASCII 二进制补丁输出包含非 UTF-8 字节")
+    let output = run_git_output(diff_cmd, "git diff --cached --binary (单文件隔离)")?;
+    Ok(String::from_utf8(output.stdout).ok())
 }
 
 fn lookup_tree_entry(
     wt_path: &Path,
     commit: &str,
-    pathspec: &str,
+    rel_path: &str,
 ) -> Result<Option<(String, String)>> {
+    let pathspec = format!(":(literal){rel_path}");
     let mut cmd = base_git_command(wt_path);
-    cmd.args(["ls-tree", "-z", commit, "--", pathspec]);
+    cmd.args(["ls-tree", "-z", commit, "--", &pathspec]);
     let output = run_git_output(cmd, "git ls-tree")?;
-    let Some(first) = output.stdout.split(|&b| b == 0).find(|c| !c.is_empty()) else {
-        return Ok(None);
-    };
-    let Some(tab) = first.iter().position(|&b| b == b'\t') else {
-        return Ok(None);
-    };
-    let meta = &first[..tab];
-    let meta_str = std::str::from_utf8(meta).context("git ls-tree 元数据非 UTF-8")?;
-    let mut parts = meta_str.split_whitespace();
-    let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
-        bail!("无法解析 git ls-tree 输出: {meta_str:?}");
-    };
-    Ok(Some((mode.to_string(), oid.to_string())))
+    for entry in output.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let path = &entry[tab + 1..];
+        if path != rel_path.as_bytes() {
+            continue;
+        }
+        let meta = &entry[..tab];
+        let meta_str = std::str::from_utf8(meta).context("git ls-tree 元数据非 UTF-8")?;
+        let mut parts = meta_str.split_whitespace();
+        let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
+            bail!("无法解析 git ls-tree 输出: {meta_str:?}");
+        };
+        // 仅将精确匹配的 blob 条目视为文件；目录（tree）或子模块（commit）按不存在处理。
+        if kind != "blob" {
+            return Ok(None);
+        }
+        return Ok(Some((mode.to_string(), oid.to_string())));
+    }
+    Ok(None)
 }
 
-fn lookup_index_entry(wt_path: &Path, pathspec: &str) -> Result<Option<(String, String)>> {
+fn lookup_index_entry(wt_path: &Path, rel_path: &str) -> Result<Option<(String, String)>> {
+    let pathspec = format!(":(literal){rel_path}");
     let mut cmd = base_git_command(wt_path);
-    cmd.args(["ls-files", "-s", "-z", "--", pathspec]);
+    cmd.args(["ls-files", "-s", "-z", "--", &pathspec]);
     let output = run_git_output(cmd, "git ls-files -s")?;
-    let Some(first) = output.stdout.split(|&b| b == 0).find(|c| !c.is_empty()) else {
-        return Ok(None);
-    };
-    let Some(tab) = first.iter().position(|&b| b == b'\t') else {
-        return Ok(None);
-    };
-    let meta = &first[..tab];
-    let meta_str = std::str::from_utf8(meta).context("git ls-files 元数据非 UTF-8")?;
-    let mut parts = meta_str.split_whitespace();
-    let (Some(mode), Some(oid)) = (parts.next(), parts.next()) else {
-        bail!("无法解析 git ls-files -s 输出: {meta_str:?}");
-    };
-    Ok(Some((mode.to_string(), oid.to_string())))
+    for entry in output.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let path = &entry[tab + 1..];
+        if path != rel_path.as_bytes() {
+            continue;
+        }
+        let meta = &entry[..tab];
+        let meta_str = std::str::from_utf8(meta).context("git ls-files 元数据非 UTF-8")?;
+        let mut parts = meta_str.split_whitespace();
+        let (Some(mode), Some(oid), Some(stage)) = (parts.next(), parts.next(), parts.next())
+        else {
+            bail!("无法解析 git ls-files -s 输出: {meta_str:?}");
+        };
+        if mode == "160000" || stage != "0" {
+            return Ok(None);
+        }
+        return Ok(Some((mode.to_string(), oid.to_string())));
+    }
+    Ok(None)
 }
 
 fn copy_blob_to_temp_repo(
@@ -1867,7 +2185,11 @@ mod tests {
             assert!(status.success());
             child.id()
         };
-        assert!(!is_pid_alive(dead_pid), "expected exited child pid to be dead");
+        assert_eq!(
+            probe_pid_state(dead_pid),
+            PidState::Dead,
+            "expected exited child pid to be Dead"
+        );
 
         let orphan_path = base_dir.join("orphan");
         fs::create_dir_all(&base_dir).unwrap();
@@ -1886,6 +2208,7 @@ mod tests {
             unit_id: "orphan".to_string(),
             repo_root: repo.clone(),
             worktree_path: orphan_path.clone(),
+            instance_id: "orphan-gen-1".to_string(),
         };
         write_owner_record(&base_dir, &orphan_owner).expect("write orphan owner record");
         assert!(orphan_path.exists());
@@ -1897,6 +2220,163 @@ mod tests {
         assert!(!base_dir.exists());
         assert_eq!(worktree_count(&repo), 1);
         assert_eq!(snapshot_repo_state(&repo), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_probe_abnormal_ps_returns_unknown_and_preserves_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new("pid_probe_unknown");
+        let repo = root.path().join("repo");
+        let base_dir = root.path().join("wts");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        // 场景 1：ps 以退出码 1 且携带 stderr 错误退出 -> Unknown
+        let fake_ps_err = root.path().join("ps_err.sh");
+        fs::write(&fake_ps_err, "#!/bin/sh\necho 'permission denied' >&2\nexit 1\n").unwrap();
+        let mut perms = fs::metadata(&fake_ps_err).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_ps_err, perms).unwrap();
+        assert_eq!(
+            probe_pid_state_with(fake_ps_err.as_os_str(), OsStr::new("kill"), 999_999_999),
+            PidState::Unknown
+        );
+
+        // 场景 2：ps 静默退出码 1（连自身 PID 也查不到）-> 自检失败返回 Unknown
+        let fake_ps_silent = root.path().join("ps_silent.sh");
+        fs::write(&fake_ps_silent, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms2 = fs::metadata(&fake_ps_silent).unwrap().permissions();
+        perms2.set_mode(0o755);
+        fs::set_permissions(&fake_ps_silent, perms2).unwrap();
+        assert_eq!(
+            probe_pid_state_with(fake_ps_silent.as_os_str(), OsStr::new("kill"), 999_999_999),
+            PidState::Unknown
+        );
+
+        // 场景 3：ps 返回异常退出码 2 -> Unknown
+        let fake_ps_exit2 = root.path().join("ps_exit2.sh");
+        fs::write(&fake_ps_exit2, "#!/bin/sh\nexit 2\n").unwrap();
+        let mut perms3 = fs::metadata(&fake_ps_exit2).unwrap().permissions();
+        perms3.set_mode(0o755);
+        fs::set_permissions(&fake_ps_exit2, perms3).unwrap();
+        assert_eq!(
+            probe_pid_state_with(fake_ps_exit2.as_os_str(), OsStr::new("kill"), 999_999_999),
+            PidState::Unknown
+        );
+
+        // 验证当探测结果为 Unknown 时，其他管理器的 worktree 与未提交文件必须保留
+        let wt_path = base_dir.join("other");
+        fs::create_dir_all(&base_dir).unwrap();
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        git(
+            &repo,
+            &["worktree", "add", "--detach", wt_path.to_str().unwrap(), &base],
+        );
+        fs::write(wt_path.join("wip.txt"), "keep-me\n").unwrap();
+        let other_owner = WorktreeOwnerRecord {
+            pid: 999_999_999,
+            unit_id: "other".to_string(),
+            repo_root: repo.clone(),
+            worktree_path: wt_path.clone(),
+            instance_id: "other-gen-1".to_string(),
+        };
+        let owner_path = write_owner_record(&base_dir, &other_owner).expect("write owner");
+
+        let mgr = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect");
+        mgr.cleanup_all_with(|pid| {
+            probe_pid_state_with(fake_ps_err.as_os_str(), OsStr::new("kill"), pid)
+        });
+        assert!(wt_path.is_dir());
+        assert_eq!(fs::read_to_string(wt_path.join("wip.txt")).unwrap(), "keep-me\n");
+        assert!(owner_path.is_file());
+
+        // 清理测试现场
+        let _ = fs::remove_file(&owner_path);
+        remove_empty_owners_dir(&base_dir);
+        git(&repo, &["worktree", "remove", "--force", wt_path.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn stale_orphan_snapshot_and_active_lock_do_not_delete_recreated_worktree() {
+        let root = TestDir::new("orphan_race");
+        let repo = root.path().join("repo");
+        let base_dir = root.path().join("wts");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        let dead_pid = {
+            let mut child = Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .expect("spawn short-lived process");
+            assert!(child.wait().expect("wait").success());
+            child.id()
+        };
+
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        let wt_path = base_dir.join("u1");
+        fs::create_dir_all(&base_dir).unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "--detach", wt_path.to_str().unwrap(), &base],
+        );
+        let old_owner = WorktreeOwnerRecord {
+            pid: dead_pid,
+            unit_id: "u1".to_string(),
+            repo_root: repo.clone(),
+            worktree_path: wt_path.clone(),
+            instance_id: "old-gen-1".to_string(),
+        };
+        let owner_path = write_owner_record(&base_dir, &old_owner).expect("write old owner");
+
+        let mgr_a = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect a");
+        let mgr_b = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect b");
+
+        // 模拟管理器 B 已提前读取过期快照
+        let stale_snapshot = old_owner.clone();
+
+        // 若单元锁正被持有，管理器 B 必须跳过而不删除
+        {
+            let _held = acquire_unit_lock(&base_dir, "u1").expect("acquire lock");
+            assert!(
+                mgr_b
+                    .reclaim_orphan_candidate(&owner_path, &stale_snapshot, &BTreeSet::new(), &|_| {
+                        PidState::Dead
+                    })
+                    .is_none()
+            );
+            assert!(wt_path.is_dir());
+            assert!(owner_path.is_file());
+        }
+
+        // 管理器 A 完成孤儿回收并立即重建同名单元 u1（新 instance_id）
+        mgr_a.cleanup_all();
+        assert!(!wt_path.exists());
+        let new_wt = mgr_a.create_worktree("u1", &base).expect("recreate u1");
+        fs::write(new_wt.path.join("new_wip.txt"), "new-generation-wip\n").unwrap();
+        let new_owner = read_owner_record(&owner_path).expect("read new owner");
+        assert_ne!(new_owner.instance_id, stale_snapshot.instance_id);
+
+        // 管理器 B 恢复执行并尝试用过期快照回收（即使强行模拟 Dead），也必须拒绝删除新副本
+        assert!(
+            mgr_b
+                .reclaim_orphan_candidate(&owner_path, &stale_snapshot, &BTreeSet::new(), &|_| {
+                    PidState::Dead
+                })
+                .is_none()
+        );
+        assert!(new_wt.path.is_dir());
+        assert_eq!(
+            fs::read_to_string(new_wt.path.join("new_wip.txt")).unwrap(),
+            "new-generation-wip\n"
+        );
+        assert_eq!(read_owner_record(&owner_path).unwrap(), new_owner);
+
+        mgr_a.cleanup_all();
+        assert!(!new_wt.path.exists());
+        assert_eq!(worktree_count(&repo), 1);
     }
 
     #[test]
@@ -2249,6 +2729,62 @@ mod tests {
             fs::read_to_string(repo.join("ok.rs")).unwrap(),
             "pub fn ok() {}\n"
         );
+
+        mgr.cleanup_all();
+    }
+
+    #[test]
+    fn capture_and_merge_handle_non_utf8_file_and_dir_replacements() {
+        let root = TestDir::new("non_utf8_file_dir_replace");
+        let repo = root.path().join("repo");
+        let archive = root.path().join("archive");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        // 方向 1：基线为目录 docs/a.txt，worker 将 docs 目录替换为无 NUL 的 Latin-1 文件 docs
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        fs::write(repo.join("docs/a.txt"), "old-child\n").unwrap();
+        git(&repo, &["add", "docs/a.txt"]);
+        git(&repo, &["commit", "-m", "add docs dir"]);
+
+        let latin1_file = b"caf\xe9-doc\n".to_vec();
+        assert!(!latin1_file.contains(&0));
+
+        let mgr = WorktreeManager::detect(&repo, root.path().join("wts")).expect("detect");
+        let base1 = mgr.create_baseline_commit().expect("baseline 1");
+        let wt1 = mgr.create_worktree("dir_to_file", &base1).expect("wt1");
+
+        fs::remove_dir_all(wt1.path.join("docs")).unwrap();
+        fs::write(wt1.path.join("docs"), &latin1_file).unwrap();
+
+        let d1 = mgr
+            .capture_changes(&wt1)
+            .expect("capture dir->non-utf8 file");
+        let o1 = mgr.merge_wave(&[d1], &archive).expect("merge dir->file");
+        assert!(matches!(o1, MergeOutcome::Clean { .. }), "got {o1:?}");
+        assert!(repo.join("docs").is_file());
+        assert_eq!(fs::read(repo.join("docs")).unwrap(), latin1_file);
+        assert!(!repo.join("docs/a.txt").exists());
+        mgr.remove_worktree(&wt1);
+
+        // 方向 2：基线为无 NUL 的 Latin-1 文件 docs，worker 将其替换为目录 docs/a.txt（非 UTF-8）
+        let gbk_child = b"\xc4\xe3\xba\xc3-child\n".to_vec();
+        assert!(!gbk_child.contains(&0));
+
+        let base2 = mgr.create_baseline_commit().expect("baseline 2");
+        let wt2 = mgr.create_worktree("file_to_dir", &base2).expect("wt2");
+
+        fs::remove_file(wt2.path.join("docs")).unwrap();
+        fs::create_dir_all(wt2.path.join("docs")).unwrap();
+        fs::write(wt2.path.join("docs/a.txt"), &gbk_child).unwrap();
+
+        let d2 = mgr
+            .capture_changes(&wt2)
+            .expect("capture non-utf8 file->dir");
+        let o2 = mgr.merge_wave(&[d2], &archive).expect("merge file->dir");
+        assert!(matches!(o2, MergeOutcome::Clean { .. }), "got {o2:?}");
+        assert!(repo.join("docs").is_dir());
+        assert_eq!(fs::read(repo.join("docs/a.txt")).unwrap(), gbk_child);
 
         mgr.cleanup_all();
     }
