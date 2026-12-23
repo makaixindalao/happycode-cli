@@ -1,17 +1,20 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use super::output::format_large_output;
 use super::{MAX_OUTPUT_BYTES, ToolBox};
 
-/// 命令执行超时与内存采集上限
+/// 命令执行超时与单流内存采集上限（2MB，同时保留头部与尾部滑动缓冲）
 const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
 const MAX_BASH_TIMEOUT_SECS: u64 = 120;
-const MAX_STREAM_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_STREAM_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+const STREAM_HEAD_PERCENT: usize = 35;
 
 #[derive(Deserialize)]
 struct BashArgs {
@@ -57,7 +60,9 @@ impl ToolBox {
             .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
             .clamp(1, MAX_BASH_TIMEOUT_SECS);
 
-        let mut cmd = build_shell_command(command);
+        let mut cmd = self
+            .sandbox
+            .wrap_shell_command(command, &self.sandbox_policy)?;
         cmd.current_dir(&self.root)
             // 子命令不接终端：否则交互式命令会抢走主程序的键盘输入，
             // 或把终端属性改坏（表现为后续退格删字异常）
@@ -78,8 +83,8 @@ impl ToolBox {
         let stdout_pipe = child.stdout.take().context("无法捕获 stdout")?;
         let stderr_pipe = child.stderr.take().context("无法捕获 stderr")?;
 
-        let stdout_task = tokio::spawn(read_stream_capped(stdout_pipe, MAX_STREAM_CAPTURE_BYTES));
-        let stderr_task = tokio::spawn(read_stream_capped(stderr_pipe, MAX_STREAM_CAPTURE_BYTES));
+        let stdout_task = tokio::spawn(read_stream_head_tail(stdout_pipe, MAX_STREAM_CAPTURE_BYTES));
+        let stderr_task = tokio::spawn(read_stream_head_tail(stderr_pipe, MAX_STREAM_CAPTURE_BYTES));
 
         let status = tokio::select! {
             wait_res = child.wait() => {
@@ -107,19 +112,14 @@ impl ToolBox {
         };
 
         // 进程已退出，给管道读取任务短暂收尾时间（防止后台孤儿进程一直占着 fd）
-        let (stdout_bytes, stdout_capped) =
-            match tokio::time::timeout(Duration::from_secs(1), stdout_task).await {
-                Ok(Ok(res)) => res,
-                _ => (Vec::new(), false),
-            };
-        let (stderr_bytes, stderr_capped) =
-            match tokio::time::timeout(Duration::from_secs(1), stderr_task).await {
-                Ok(Ok(res)) => res,
-                _ => (Vec::new(), false),
-            };
-
-        let stdout = String::from_utf8_lossy(&stdout_bytes);
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let stdout_text = match tokio::time::timeout(Duration::from_secs(1), stdout_task).await {
+            Ok(Ok(captured)) => captured.into_string(MAX_STREAM_CAPTURE_BYTES),
+            _ => String::new(),
+        };
+        let stderr_text = match tokio::time::timeout(Duration::from_secs(1), stderr_task).await {
+            Ok(Ok(captured)) => captured.into_string(MAX_STREAM_CAPTURE_BYTES),
+            _ => String::new(),
+        };
 
         let exit_desc = match status.code() {
             Some(code) => format!("exit_code: {code}"),
@@ -130,31 +130,30 @@ impl ToolBox {
         combined.push_str(&exit_desc);
         combined.push('\n');
 
-        if stdout.trim().is_empty() && stderr.trim().is_empty() {
+        if stdout_text.trim().is_empty() && stderr_text.trim().is_empty() {
             combined.push_str("(无输出)");
         } else {
-            if !stdout.trim().is_empty() {
-                combined.push_str(&stdout);
-                if !stdout.ends_with('\n') {
+            if !stdout_text.trim().is_empty() {
+                combined.push_str(&stdout_text);
+                if !stdout_text.ends_with('\n') {
                     combined.push('\n');
-                }
-                if stdout_capped {
-                    combined.push_str("... (stdout 超过内存采集上限已截断)\n");
                 }
             }
-            if !stderr.trim().is_empty() {
+            if !stderr_text.trim().is_empty() {
                 combined.push_str("[stderr]\n");
-                combined.push_str(&stderr);
-                if !stderr.ends_with('\n') {
+                combined.push_str(&stderr_text);
+                if !stderr_text.ends_with('\n') {
                     combined.push('\n');
-                }
-                if stderr_capped {
-                    combined.push_str("... (stderr 超过内存采集上限已截断)\n");
                 }
             }
         }
 
-        Ok(truncate_utf8(combined.trim_end(), MAX_OUTPUT_BYTES))
+        Ok(format_large_output(
+            "bash",
+            combined.trim_end(),
+            MAX_OUTPUT_BYTES,
+            self.outputs_dir.as_deref(),
+        ))
     }
 }
 
@@ -201,41 +200,99 @@ pub(super) async fn terminate_process_tree(pid: Option<u32>, child: &mut tokio::
     let _ = child.wait().await;
 }
 
-/// 边读边限制内存占用，避免 `yes` 或大日志命令把 Agent 进程撑爆 OOM
-async fn read_stream_capped<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
-    let mut captured = Vec::new();
-    let mut truncated = false;
-    let mut buf = [0u8; 4096];
+/// 单流 Head + Tail 滑动/分段采集结果（避免海量输出 OOM 且不丢末尾报错）
+pub(super) struct CapturedStream {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped_bytes: u64,
+}
+
+impl CapturedStream {
+    pub(super) fn into_string(self, limit: usize) -> String {
+        let (tail_a, tail_b) = self.tail.as_slices();
+        if self.dropped_bytes == 0 {
+            let mut bytes = Vec::with_capacity(self.head.len() + self.tail.len());
+            bytes.extend_from_slice(&self.head);
+            bytes.extend_from_slice(tail_a);
+            bytes.extend_from_slice(tail_b);
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+
+        let mut tail_bytes = Vec::with_capacity(self.tail.len());
+        tail_bytes.extend_from_slice(tail_a);
+        tail_bytes.extend_from_slice(tail_b);
+        // 丢弃滑动窗口头部可能被截断的 UTF-8 续字节，避免产生乱码替换符
+        let tail_offset = tail_bytes
+            .iter()
+            .position(|&b| (b & 0b1100_0000) != 0b1000_0000)
+            .unwrap_or(tail_bytes.len());
+
+        let head_str = String::from_utf8_lossy(&self.head);
+        let tail_str = String::from_utf8_lossy(&tail_bytes[tail_offset..]);
+        let mut out = String::with_capacity(head_str.len() + tail_str.len() + 96);
+        out.push_str(&head_str);
+        if !head_str.is_empty() && !head_str.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "... (流中间已丢弃约 {} 字节，单流内存采集上限 {limit} 字节) ...\n",
+            self.dropped_bytes
+        ));
+        out.push_str(&tail_str);
+        out
+    }
+}
+
+/// 边读边保留头部 35% 与滚动尾部 65%，总内存严格不超过 `limit`
+pub(super) async fn read_stream_head_tail<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> CapturedStream {
+    let head_limit = ((limit as u128) * (STREAM_HEAD_PERCENT as u128) / 100) as usize;
+    let tail_limit = limit.saturating_sub(head_limit);
+
+    let mut head = Vec::new();
+    let mut tail = VecDeque::new();
+    let mut dropped_bytes = 0u64;
+    let mut buf = [0u8; 8192];
 
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if captured.len() < limit {
-                    let remaining = limit - captured.len();
-                    let take = n.min(remaining);
-                    captured.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
+                let mut slice = &buf[..n];
+                if head.len() < head_limit {
+                    let take = slice.len().min(head_limit - head.len());
+                    head.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                }
+                if slice.is_empty() {
+                    continue;
+                }
+                if tail_limit == 0 {
+                    dropped_bytes = dropped_bytes.saturating_add(slice.len() as u64);
+                    continue;
+                }
+                if slice.len() >= tail_limit {
+                    let drop_now = tail.len() + (slice.len() - tail_limit);
+                    dropped_bytes = dropped_bytes.saturating_add(drop_now as u64);
+                    tail.clear();
+                    tail.extend(slice[slice.len() - tail_limit..].iter().copied());
                 } else {
-                    truncated = true;
+                    let overflow = (tail.len() + slice.len()).saturating_sub(tail_limit);
+                    if overflow > 0 {
+                        tail.drain(..overflow);
+                        dropped_bytes = dropped_bytes.saturating_add(overflow as u64);
+                    }
+                    tail.extend(slice.iter().copied());
                 }
             }
         }
     }
 
-    (captured, truncated)
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
+    CapturedStream {
+        head,
+        tail,
+        dropped_bytes,
     }
-    let cut = text.floor_char_boundary(max_bytes);
-    let omitted = text.len() - cut;
-    format!(
-        "{}\n... (输出已截断，省略约 {omitted} 字节；请缩小命令输出范围)",
-        &text[..cut]
-    )
 }
