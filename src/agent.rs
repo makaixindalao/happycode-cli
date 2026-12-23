@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::compact::{self, CompactionResult};
+use crate::config_file::FileSandboxConfig;
 use crate::inbox::{Inbox, Pending};
 use crate::llm::{
     Cancelled, LlmClient, LlmTarget, Message, ModelLimits, StreamDelta, ToolCall, Usage,
@@ -19,6 +20,7 @@ use crate::permission::{
     AgentMode, ApprovalDecision, PLAN_GLOB_PATTERN, PermissionAction, PermissionConfig,
     PermissionEngine, SessionGrant, is_plan_file_path,
 };
+use crate::sandbox::SandboxPolicy;
 use crate::session::{CompactionRecord, SessionStore, generate_session_id};
 use crate::tools::{TargetResolution, ToolBox, subagent_tool_definition};
 
@@ -103,6 +105,7 @@ pub struct AgentOptions {
     pub model_limits: ModelLimits,
     pub mode: AgentMode,
     pub permission: PermissionConfig,
+    pub sandbox: FileSandboxConfig,
     pub project_guide: Option<(PathBuf, String)>,
     pub session_id: Option<String>,
 }
@@ -116,6 +119,7 @@ impl Default for AgentOptions {
             },
             mode: AgentMode::Build,
             permission: PermissionConfig::default(),
+            sandbox: FileSandboxConfig::default(),
             project_guide: None,
             session_id: None,
         }
@@ -162,6 +166,7 @@ pub struct Agent<C: LlmClient> {
     last_sent_mode: Option<AgentMode>,
     active_plan_file: Option<String>,
     permissions: PermissionEngine,
+    sandbox_config: FileSandboxConfig,
     project_guide: Option<(PathBuf, String)>,
     last_usage: Option<Usage>,
     subagent_seq: usize,
@@ -187,6 +192,14 @@ impl<C: LlmClient> Agent<C> {
             tools.set_outputs_dir(Some(store.outputs_dir()));
         }
 
+        let sandbox_policy = SandboxPolicy::from_config(
+            &options.sandbox,
+            options.mode,
+            tools.root().to_path_buf(),
+            None,
+        );
+        tools.apply_sandbox_policy(sandbox_policy);
+
         let system_prompt = build_system_prompt(
             tools.root(),
             options.mode,
@@ -210,6 +223,7 @@ impl<C: LlmClient> Agent<C> {
             last_sent_mode: None,
             active_plan_file: None,
             permissions: PermissionEngine::new(options.permission),
+            sandbox_config: options.sandbox,
             project_guide: options.project_guide,
             last_usage: None,
             subagent_seq: 0,
@@ -240,14 +254,37 @@ impl<C: LlmClient> Agent<C> {
         self.model_limits.context_window
     }
 
-    /// 运行时切换权限模式（Build / Plan），同步刷新 System Prompt
+    /// 运行时切换权限模式（Build / Plan），同步刷新 System Prompt 与 OS 沙箱策略
     pub fn set_mode(&mut self, mode: AgentMode) {
         if self.mode == mode {
             return;
         }
         self.mode = mode;
+        let policy = SandboxPolicy::from_config(
+            &self.sandbox_config,
+            mode,
+            self.tools.root().to_path_buf(),
+            None,
+        );
+        self.tools.apply_sandbox_policy(policy);
         self.refresh_system_prompt();
         tracing::info!(session_id = %self.session_id, mode = mode.as_str(), "已切换 Agent 权限模式");
+    }
+
+    fn isolated_tools_for_subagent(&self, role: &str) -> Result<ToolBox> {
+        let mode = if role == "research" {
+            AgentMode::Plan
+        } else {
+            AgentMode::Build
+        };
+        let policy = SandboxPolicy::from_config(
+            &self.sandbox_config,
+            mode,
+            self.tools.root().to_path_buf(),
+            None,
+        );
+        self.tools
+            .with_isolation(self.tools.root().to_path_buf(), policy)
     }
 
     fn refresh_system_prompt(&mut self) {
@@ -706,20 +743,42 @@ impl<C: LlmClient> Agent<C> {
                 prompt: &parsed.prompt,
             });
 
+            let isolated_res = self.isolated_tools_for_subagent("research");
+            let client = Arc::clone(&self.client);
+            let session_id = self.session_id.clone();
+            let permissions = self.permissions.clone();
+            let prompt = parsed.prompt;
+            let project_guide = self.project_guide.clone();
             let child_cancel = cancel.child_token();
-            tasks.push(run_subagent_task(
-                Arc::clone(&self.client),
-                self.tools.clone(),
-                self.session_id.clone(),
-                id,
-                "research".to_string(),
-                self.permissions.clone(),
-                parsed.prompt,
-                max_steps,
-                self.project_guide.clone(),
-                child_cancel,
-                progress_tx.clone(),
-            ));
+            let progress_tx = progress_tx.clone();
+            tasks.push(async move {
+                match isolated_res {
+                    Ok(child_tools) => {
+                        run_subagent_task(
+                            client,
+                            child_tools,
+                            session_id,
+                            id,
+                            "research".to_string(),
+                            permissions,
+                            prompt,
+                            max_steps,
+                            project_guide,
+                            child_cancel,
+                            progress_tx,
+                        )
+                        .await
+                    }
+                    Err(err) => SubagentOutcome {
+                        id,
+                        role: "research".to_string(),
+                        output: format!("Error: 创建隔离 research 子代理工具箱失败: {err:#}"),
+                        steps: 0,
+                        elapsed_ms: 0,
+                        ok: false,
+                    },
+                }
+            });
         }
         drop(progress_tx);
 
@@ -839,11 +898,26 @@ impl<C: LlmClient> Agent<C> {
             prompt,
         });
 
+        let child_tools = match self.isolated_tools_for_subagent(&role) {
+            Ok(t) => t,
+            Err(err) => {
+                let msg = format!("Error: 创建隔离 {role} 子代理工具箱失败: {err:#}");
+                on_event(AgentEvent::SubagentDone {
+                    id,
+                    role: &role,
+                    steps: 0,
+                    elapsed_ms: 0,
+                    ok: false,
+                });
+                return msg;
+            }
+        };
+
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<(usize, String, String)>();
         let child_cancel = cancel.child_token();
         let mut task_fut = pin!(run_subagent_task(
             Arc::clone(&self.client),
-            self.tools.clone(),
+            child_tools,
             self.session_id.clone(),
             id,
             role.clone(),
@@ -2260,6 +2334,209 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results[0].contains("只读调研子代理（research）禁止调用非只读工具"), "{results:?}");
         assert!(results[1].contains("权限规则拒绝"), "{results:?}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn agent_applies_sandbox_config_and_tightens_on_plan_mode_switch() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::path::PathBuf::from("/var/tmp").join(format!("hac_agent_sb_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        struct NoopMock;
+        impl LlmClient for NoopMock {
+            fn switch_target(&self, _target: LlmTarget) {}
+            fn set_reasoning_effort(&self, _effort: Option<String>) {}
+            async fn chat_stream(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                unreachable!("本测试仅直接验证 Agent 沙箱策略切换")
+            }
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+        }
+
+        let cancel = CancellationToken::new();
+
+        // 1) 显式 ReadOnly 配置在 Build 模式下仍拦截工作区内写入
+        let ro_tools = ToolBox::new(dir.clone()).unwrap();
+        let ro_opts = AgentOptions {
+            mode: AgentMode::Build,
+            sandbox: FileSandboxConfig {
+                mode: Some(crate::config_file::SandboxMode::ReadOnly),
+                ..FileSandboxConfig::default()
+            },
+            ..AgentOptions::default()
+        };
+        let ro_agent = Agent::new(NoopMock, ro_tools, ro_opts, None, Vec::new());
+        let ro_write = ro_agent
+            .tools
+            .execute("bash", r#"{"command":"echo x > ro.txt"}"#, &cancel)
+            .await;
+        assert!(!ro_write.contains("exit_code: 0"), "{ro_write}");
+        assert!(ro_write.contains("Operation not permitted"), "{ro_write}");
+        assert!(!dir.join("ro.txt").exists());
+
+        // 2) 默认配置下 Build -> Plan 自动收紧为 ReadOnly，切回 Build 后恢复 WorkspaceWrite
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let mut agent = Agent::new(NoopMock, tools, AgentOptions::default(), None, Vec::new());
+        let build_ok = agent
+            .tools
+            .execute("bash", r#"{"command":"echo b > build.txt"}"#, &cancel)
+            .await;
+        assert!(build_ok.contains("exit_code: 0"), "{build_ok}");
+
+        agent.set_mode(AgentMode::Plan);
+        let plan_blocked = agent
+            .tools
+            .execute("bash", r#"{"command":"echo p > plan.txt"}"#, &cancel)
+            .await;
+        assert!(!plan_blocked.contains("exit_code: 0"), "{plan_blocked}");
+        assert!(
+            plan_blocked.contains("Operation not permitted"),
+            "{plan_blocked}"
+        );
+        assert!(!dir.join("plan.txt").exists());
+
+        agent.set_mode(AgentMode::Build);
+        let build_again = agent
+            .tools
+            .execute("bash", r#"{"command":"echo b2 > build2.txt"}"#, &cancel)
+            .await;
+        assert!(build_again.contains("exit_code: 0"), "{build_again}");
+
+        // 3) 显式 Off 模式关闭沙箱
+        let off_tools = ToolBox::new(dir.clone()).unwrap();
+        let off_opts = AgentOptions {
+            mode: AgentMode::Plan,
+            sandbox: FileSandboxConfig {
+                mode: Some(crate::config_file::SandboxMode::Off),
+                ..FileSandboxConfig::default()
+            },
+            ..AgentOptions::default()
+        };
+        let off_agent = Agent::new(NoopMock, off_tools, off_opts, None, Vec::new());
+        assert_eq!(
+            off_agent.tools.sandbox_status(),
+            crate::sandbox::SandboxStatus::Disabled
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_reread_does_not_overwrite_parent_file_read_tracker() {
+        let dir = make_temp_dir("sub_tracker_iso");
+        let file = dir.join("shared.txt");
+        fs::write(&file, "v1 = 1\n").unwrap();
+
+        struct RereadSubMock;
+        impl LlmClient for RereadSubMock {
+            fn switch_target(&self, _target: LlmTarget) {}
+            fn set_reasoning_effort(&self, _effort: Option<String>) {}
+            async fn chat_stream(
+                &self,
+                session_id: &str,
+                messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                let tool_replies = messages.iter().filter(|m| m.role == "tool").count();
+                let make_call = |id: &str, name: &str, args: &str| ChatOutcome {
+                    message: Message {
+                        role: "assistant".into(),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: Some(vec![ToolCall {
+                            id: id.into(),
+                            kind: "function".into(),
+                            function: FunctionCall {
+                                name: name.into(),
+                                arguments: args.into(),
+                            },
+                        }]),
+                        tool_call_id: None,
+                    },
+                    usage: None,
+                };
+                if session_id.contains("-sub-") {
+                    if tool_replies == 0 {
+                        return Ok(make_call("sub_r", "read_file", r#"{"path":"shared.txt"}"#));
+                    }
+                    return Ok(ChatOutcome {
+                        message: Message::assistant("已读最新内容"),
+                        usage: None,
+                    });
+                }
+                if tool_replies == 0 {
+                    return Ok(make_call(
+                        "main_sub",
+                        "spawn_subagent",
+                        r#"{"prompt":"read shared.txt","role":"research"}"#,
+                    ));
+                }
+                Ok(ChatOutcome {
+                    message: Message::assistant("done"),
+                    usage: None,
+                })
+            }
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+        }
+
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let mut agent = Agent::new(RereadSubMock, tools, AgentOptions::default(), None, Vec::new());
+        let cancel = CancellationToken::new();
+
+        // 父代理先读 v1，再由外部改为 v2
+        let read1 = agent
+            .tools
+            .execute("read_file", r#"{"path":"shared.txt"}"#, &cancel)
+            .await;
+        assert!(read1.contains("v1 = 1"), "{read1}");
+        fs::write(&file, "v2 = 2\n").unwrap();
+
+        // research 子代理读取 v2（隔离 tracker，不得刷新父代理基线）
+        agent
+            .run_turn("让子代理重读", &cancel, |_| {}, |_| ApprovalDecision::AllowOnce)
+            .await
+            .unwrap();
+
+        // 父代理未重新 read_file 前，edit_file 仍必须被拦截
+        let blocked = agent
+            .tools
+            .execute(
+                "edit_file",
+                r#"{"path":"shared.txt","old_string":"v2 = 2","new_string":"v3 = 3"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(blocked.starts_with("Error:"), "{blocked}");
+        assert!(blocked.contains("read_file"), "{blocked}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v2 = 2\n");
 
         fs::remove_dir_all(dir).unwrap();
     }

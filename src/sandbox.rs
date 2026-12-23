@@ -18,17 +18,20 @@ use crate::config_file::{FileSandboxConfig, SandboxMode};
 use crate::permission::AgentMode;
 
 /// macOS Seatbelt 执行器默认路径
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
 /// Linux bubblewrap 可执行文件名
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const BWRAP_EXECUTABLE: &str = "bwrap";
 /// Unix 下受沙箱封装的子 Shell（探测与正式执行共用同一真值源）
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const SHELL_EXECUTABLE: &str = "/bin/bash";
 /// Seatbelt 运行时探测使用的最小有效 SBPL profile（验证沙箱应用、写拒绝与禁网）
 #[cfg(target_os = "macos")]
 const SEATBELT_PROBE_PROFILE: &str = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write-data (literal \"/dev/null\"))\n(deny network*)";
 
 /// 默认禁止子进程读取与写入的用户敏感凭据路径（相对 `$HOME`）
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 const SENSITIVE_HOME_PATHS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -59,7 +62,6 @@ impl SandboxPolicy {
     /// - `Plan` 模式下即使用户配置了 `WorkspaceWrite` 也自动收紧为 `ReadOnly`
     /// - `Off` 显式关闭沙箱
     /// - `ReadOnly` 下强制禁用网络出站
-    #[allow(dead_code)]
     pub fn from_config(
         cfg: &FileSandboxConfig,
         agent_mode: AgentMode,
@@ -75,7 +77,6 @@ impl SandboxPolicy {
         )
     }
 
-    #[allow(dead_code)]
     fn from_config_with_home(
         cfg: &FileSandboxConfig,
         agent_mode: AgentMode,
@@ -126,9 +127,9 @@ impl SandboxPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxStatus {
     /// OS 级沙箱已激活
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     Active { backend: &'static str },
     /// 用户显式关闭（`SandboxMode::Off`）
-    #[allow(dead_code)]
     Disabled,
     /// 当前环境不支持或探测失败，显式降级运行
     Degraded { reason: String },
@@ -136,7 +137,6 @@ pub enum SandboxStatus {
 
 /// 跨平台进程沙箱抽象
 pub trait ProcessSandbox: Send + Sync {
-    #[allow(dead_code)]
     fn status(&self) -> SandboxStatus;
     fn wrap_shell_command(&self, command: &str, policy: &SandboxPolicy) -> Result<Command>;
 }
@@ -205,12 +205,14 @@ impl ProcessSandbox for UnsupportedSandbox {
 }
 
 /// macOS 原生 Seatbelt 沙箱（基于 `/usr/bin/sandbox-exec`）
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug)]
 pub struct SeatbeltSandbox {
     executable: PathBuf,
     status: SandboxStatus,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl SeatbeltSandbox {
     pub fn detect() -> Self {
         Self::with_executable(PathBuf::from(SEATBELT_EXECUTABLE))
@@ -284,6 +286,7 @@ pub struct LinuxSandbox {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl LinuxSandbox {
+    #[allow(dead_code)]
     pub fn detect() -> Self {
         let executable = find_executable_in_path(BWRAP_EXECUTABLE);
         Self::with_executable(executable)
@@ -294,6 +297,7 @@ impl LinuxSandbox {
         Self::with_executable_for_policy(executable, policy)
     }
 
+    #[allow(dead_code)]
     pub fn with_executable(executable: Option<PathBuf>) -> Self {
         // 默认按需要 `--unshare-net` 的严格隔离档位探测
         Self::with_executable_and_net(executable, true)
@@ -386,11 +390,13 @@ fn detect_landlock_backend() -> Option<&'static str> {
 }
 
 /// 判断给定策略是否需要禁用网络（`ReadOnly` 或 `allow_network = false`）
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn needs_unshare_net(policy: &SandboxPolicy) -> bool {
     policy.mode == SandboxMode::ReadOnly || !policy.allow_network
 }
 
 /// 公共的运行时沙箱探针：以独立进程组（匹配 `tools/bash.rs` 与 `tools/bg.rs`）启动沙箱执行无副作用命令
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn run_runtime_probe(program: &Path, args: &[OsString]) -> Result<()> {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
@@ -471,6 +477,7 @@ fn build_bwrap_probe_args(unshare_net: bool) -> Vec<OsString> {
 }
 
 /// 构造当前环境下的 macOS SBPL profile
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String> {
     let home = resolve_home_dir();
     if home.is_none() {
@@ -489,6 +496,7 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String> {
 /// 4. `WorkspaceWrite` 放行规范化与原始软链接变体的 `work_dir`、`/tmp`、`/private/tmp`、`$TMPDIR`、`memory_write_dir`、`extra_writable`
 /// 5. `ReadOnly` 或 `!allow_network` 时禁止网络 `(deny network*)`
 /// 6. 最后追加敏感凭据 `(deny file-read* file-write* ...)`，确保即使 `work_dir` / `extra_writable` 覆盖 `$HOME` 也无法绕过
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn build_sbpl_profile_with_env(
     policy: &SandboxPolicy,
     home: Option<&Path>,
@@ -564,7 +572,7 @@ fn build_sbpl_profile_with_env(
     Ok(lines.join("\n"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn build_sbpl_profile_for_test(
     policy: &SandboxPolicy,
     home: Option<&Path>,
@@ -689,6 +697,7 @@ fn build_plain_shell_command(command: &str) -> Command {
 }
 
 /// 转义 SBPL 双引号字符串字面量中的特殊字符
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn escape_sbpl_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -704,6 +713,7 @@ fn escape_sbpl_string(raw: &str) -> String {
     out
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn path_to_utf8_no_nul(path: &Path) -> Result<String> {
     let s = path
         .to_str()
@@ -714,6 +724,7 @@ fn path_to_utf8_no_nul(path: &Path) -> Result<String> {
     Ok(strip_trailing_slashes(s).to_string())
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn strip_trailing_slashes(s: &str) -> &str {
     let trimmed = s.trim_end_matches('/');
     if trimmed.is_empty() && s.starts_with('/') {
@@ -730,6 +741,7 @@ fn resolve_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn resolve_temp_dir() -> Option<PathBuf> {
     std::env::var_os("TMPDIR")
         .filter(|v| !v.is_empty())
@@ -737,7 +749,6 @@ fn resolve_temp_dir() -> Option<PathBuf> {
         .or_else(|| Some(std::env::temp_dir()))
 }
 
-#[allow(dead_code)]
 fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     if raw == "~" {
         return home
@@ -752,6 +763,7 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(raw)
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 struct ResolvedPolicyPaths {
     work_dir: PathBuf,
     memory_write_dir: Option<PathBuf>,
@@ -759,6 +771,7 @@ struct ResolvedPolicyPaths {
 }
 
 /// 统一将策略路径解析为绝对路径（各后端共用单一真值源，避免相对 `work_dir` 二次拼接）
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn resolve_policy_paths(policy: &SandboxPolicy) -> ResolvedPolicyPaths {
     let work_dir = resolve_absolute_path(&policy.work_dir, None);
     let memory_write_dir = policy
@@ -842,6 +855,7 @@ fn resolve_absolute_path(path: &Path, base: Option<&Path>) -> PathBuf {
 }
 
 /// 词法规范化路径（消除 `.` 与可控的 `..`，不访问文件系统）
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     let mut has_root = false;
@@ -873,6 +887,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 /// 解析路径的规范绝对形式：若目标不存在，则向上回溯到最深存在祖先进行 `canonicalize` 后拼接后缀
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn canonicalize_with_ancestors(path: &Path) -> Option<PathBuf> {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Some(canon);
@@ -913,6 +928,7 @@ fn canonicalize_with_ancestors(path: &Path) -> Option<PathBuf> {
 }
 
 /// 收集路径的词法规范化形式与祖先规范化形式（同时覆盖 `/var` 与 `/private/var`、`/tmp` 与 `/private/tmp`）
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn push_path_variants(path: &Path, out: &mut Vec<String>, seen: &mut BTreeSet<String>) -> Result<()> {
     let lexical = normalize_lexical(path);
     let lexical_str = path_to_utf8_no_nul(&lexical)?;
@@ -937,6 +953,7 @@ fn push_path_variants(path: &Path, out: &mut Vec<String>, seen: &mut BTreeSet<St
     Ok(())
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;

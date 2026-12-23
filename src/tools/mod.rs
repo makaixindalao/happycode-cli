@@ -46,6 +46,7 @@ pub struct ToolBox {
 }
 
 impl ToolBox {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(root: PathBuf) -> Result<Self> {
         let canonical = root
             .canonicalize()
@@ -57,6 +58,19 @@ impl ToolBox {
             extra_writable: Vec::new(),
             allow_network: false,
         };
+        Self::from_canonical_and_policy(canonical, sandbox_policy)
+    }
+
+    /// 使用显式沙箱策略创建工具箱（避免在 `Off` / `ReadOnly` 配置下执行多余探测）
+    pub fn with_sandbox_policy(root: PathBuf, mut policy: SandboxPolicy) -> Result<Self> {
+        let canonical = root
+            .canonicalize()
+            .with_context(|| format!("无法解析工作目录: {}", root.display()))?;
+        policy.work_dir = canonical.clone();
+        Self::from_canonical_and_policy(canonical, policy)
+    }
+
+    fn from_canonical_and_policy(canonical: PathBuf, sandbox_policy: SandboxPolicy) -> Result<Self> {
         let sandbox = create_sandbox(&sandbox_policy);
         Ok(Self {
             root: canonical,
@@ -67,6 +81,29 @@ impl ToolBox {
             sandbox_policy,
             bg: Arc::new(BgManager::new()),
         })
+    }
+
+    fn resolve_sandbox_for_policy(&self, policy: &SandboxPolicy) -> Arc<dyn ProcessSandbox> {
+        match (self.sandbox.status(), policy.mode) {
+            (_, SandboxMode::Off) => Arc::new(DisabledSandbox) as Arc<dyn ProcessSandbox>,
+            (SandboxStatus::Disabled, _) => create_sandbox(policy),
+            _ if cfg!(target_os = "linux")
+                && (policy.mode == SandboxMode::ReadOnly || !policy.allow_network)
+                && self.sandbox_policy.mode != SandboxMode::ReadOnly
+                && self.sandbox_policy.allow_network =>
+            {
+                create_sandbox(policy)
+            }
+            _ => Arc::clone(&self.sandbox),
+        }
+    }
+
+    /// 按新策略原地更新沙箱后端与策略（保留自定义非关闭后端，并在升/降级时正确切换）
+    pub fn apply_sandbox_policy(&mut self, mut policy: SandboxPolicy) {
+        policy.work_dir = self.root.clone();
+        let sandbox = self.resolve_sandbox_for_policy(&policy);
+        self.sandbox = sandbox;
+        self.sandbox_policy = policy;
     }
 
     /// 追加额外的只读目录（例如归档长粘贴、子代理轨迹目录）；若目录尚未创建则按原路径保存并在访问时规范化
@@ -95,14 +132,14 @@ impl ToolBox {
     }
 
     /// 配置子进程 OS 沙箱后端与策略
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_sandbox(&mut self, sandbox: Arc<dyn ProcessSandbox>, policy: SandboxPolicy) {
         self.sandbox = sandbox;
         self.sandbox_policy = policy;
     }
 
     /// 返回当前工具箱的沙箱可用状态（策略显式为 `Off` 时返回 `Disabled`）
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sandbox_status(&self) -> SandboxStatus {
         if self.sandbox_policy.mode == SandboxMode::Off {
             SandboxStatus::Disabled
@@ -113,25 +150,13 @@ impl ToolBox {
 
     /// 为并行子代理派生隔离副本：独立 `root`、独立 `BgManager`、独立 `FileReadTracker` 与对应沙箱策略，
     /// 同时继承只读归档目录与 `outputs_dir` 以便子代理读取与落盘大输出。
-    #[allow(dead_code)]
     pub fn with_isolation(&self, work_root: PathBuf, mut policy: SandboxPolicy) -> Result<Self> {
         let canonical = work_root
             .canonicalize()
             .with_context(|| format!("无法解析隔离工作目录: {}", work_root.display()))?;
         policy.work_dir = canonical.clone();
 
-        let sandbox = match (self.sandbox.status(), policy.mode) {
-            (_, SandboxMode::Off) => Arc::new(DisabledSandbox) as Arc<dyn ProcessSandbox>,
-            (SandboxStatus::Disabled, _) => create_sandbox(&policy),
-            _ if cfg!(target_os = "linux")
-                && (policy.mode == SandboxMode::ReadOnly || !policy.allow_network)
-                && self.sandbox_policy.mode != SandboxMode::ReadOnly
-                && self.sandbox_policy.allow_network =>
-            {
-                create_sandbox(&policy)
-            }
-            _ => Arc::clone(&self.sandbox),
-        };
+        let sandbox = self.resolve_sandbox_for_policy(&policy);
 
         Ok(Self {
             root: canonical,
@@ -226,6 +251,11 @@ impl ToolBox {
                             "type": "integer",
                             "minimum": 1,
                             "description": "结束行号（包含该行），可选"
+                        },
+                        "byte_offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "当单行超过单次输出上限时，从起始行（start_line）内的指定字节偏移继续读取，可选（按提示值传入）"
                         }
                     },
                     "required": ["path"]
@@ -1957,11 +1987,140 @@ mod tests {
         let cursor = std::io::Cursor::new(big);
         let limit = 2 * 1024 * 1024;
         let captured = bash::read_stream_head_tail(cursor, limit).await;
-        let text = captured.into_string(limit);
-        assert!(text.contains("STREAM_HEAD_BEGIN"));
-        assert!(text.contains("STREAM_TAIL_FATAL_ERROR"));
-        assert!(text.contains("流中间已丢弃约"));
-        assert!(text.len() <= limit + 256, "len={}", text.len());
+        assert!(captured.dropped_bytes > 0);
+        assert!(captured.text.contains("STREAM_HEAD_BEGIN"));
+        assert!(captured.text.contains("STREAM_TAIL_FATAL_ERROR"));
+        assert!(captured.text.contains("流中间已丢弃约"));
+        assert!(
+            captured.text.len() <= limit,
+            "编码后字节数不得超过单流上限: {} > {}",
+            captured.text.len(),
+            limit
+        );
+
+        // 非法 UTF-8 字节替换膨胀场景也必须严格守住字节上限
+        let invalid_utf8 = vec![0xffu8; 4096];
+        let small_limit = 512;
+        let decoded = bash::read_stream_head_tail(std::io::Cursor::new(invalid_utf8), small_limit).await;
+        assert!(
+            decoded.text.len() <= small_limit,
+            "UTF-8 替换膨胀后仍不得超过上限: {} > {}",
+            decoded.text.len(),
+            small_limit
+        );
+        assert!(decoded.dropped_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn bash_dual_large_streams_preserve_both_tails_and_mark_partial_above_cap() {
+        let dir = make_temp_dir("dual_stream");
+        let outputs_dir = make_temp_dir("dual_stream_out");
+        let mut tools = ToolBox::new(dir.clone()).unwrap();
+        tools.set_outputs_dir(Some(outputs_dir.clone()));
+        let cancel = CancellationToken::new();
+
+        // stdout 与 stderr 均超过 8KB，且各自携带独立开头/末尾标记
+        let cmd = "i=1; while [ $i -le 320 ]; do echo \"STDOUT_LINE_$i abcdefghijklmnopqrstuvwxyz\"; i=$((i+1)); done; echo STDOUT_FINAL_FAIL_SUMMARY; j=1; while [ $j -le 320 ]; do echo \"STDERR_LINE_$j abcdefghijklmnopqrstuvwxyz\" >&2; j=$((j+1)); done; echo STDERR_FINAL_DIAG >&2";
+        let res = tools
+            .execute("bash", &json!({ "command": cmd }).to_string(), &cancel)
+            .await;
+
+        assert!(res.contains("STDOUT_LINE_1 "), "{res}");
+        assert!(res.contains("STDOUT_FINAL_FAIL_SUMMARY"), "{res}");
+        assert!(res.contains("STDERR_LINE_1 "), "{res}");
+        assert!(res.contains("STDERR_FINAL_DIAG"), "{res}");
+        assert!(res.contains("完整输出已保存至"), "{res}");
+
+        // 超过单流 2MB 采集上限时，外层必须标注“部分采集输出”而非“完整输出”
+        let over_cap_cmd = "python3 -c 'import sys; sys.stdout.write(\"HEAD_CAP\\n\"); sys.stdout.write(\"x\" * (2 * 1024 * 1024 + 65536)); sys.stdout.write(\"\\nTAIL_CAP\\n\")'";
+        let over_cap = tools
+            .execute("bash", &json!({ "command": over_cap_cmd }).to_string(), &cancel)
+            .await;
+        if over_cap.contains("exit_code: 0") {
+            assert!(over_cap.contains("HEAD_CAP"), "{over_cap}");
+            assert!(over_cap.contains("TAIL_CAP"), "{over_cap}");
+            assert!(over_cap.contains("部分采集输出"), "{over_cap}");
+            assert!(!over_cap.contains("完整输出已保存至"), "{over_cap}");
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(outputs_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bash_pipe_drain_timeout_keeps_captured_output() {
+        let dir = make_temp_dir("drain_timeout");
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        // 父 shell 打印后立刻退出，子进程继续占用 stdout 管道触发收尾超时
+        let started = Instant::now();
+        let res = tools
+            .execute(
+                "bash",
+                r#"{"command":"echo BEFORE_ORPHAN_EXIT; (sleep 5 &) ; exit 0","timeout_secs":5}"#,
+                &cancel,
+            )
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(elapsed < Duration::from_secs(4), "elapsed={elapsed:?}");
+        assert!(res.contains("BEFORE_ORPHAN_EXIT"), "{res}");
+        assert!(res.contains("管道收尾超时"), "{res}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_file_paginates_single_line_over_8kb_via_byte_offset() {
+        let dir = make_temp_dir("single_long_line");
+        let mut line = String::from("START_TOKEN_");
+        for i in 0..600 {
+            line.push_str(&format!("段{i:03}_abcdefghijklmnopqrstuvwxyz|"));
+        }
+        line.push_str("END_TOKEN_FINAL");
+        assert!(line.len() > MAX_OUTPUT_BYTES * 2);
+        std::fs::write(dir.join("one_line.log"), &line).unwrap();
+
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        let mut offset = 0usize;
+        let mut recovered = String::new();
+        for _ in 0..10 {
+            let args = if offset == 0 {
+                json!({ "path": "one_line.log", "start_line": 1 }).to_string()
+            } else {
+                json!({ "path": "one_line.log", "start_line": 1, "byte_offset": offset }).to_string()
+            };
+            let chunk = tools.execute("read_file", &args, &cancel).await;
+            assert!(!chunk.starts_with("Error:"), "{chunk}");
+
+            let first = chunk.lines().next().unwrap();
+            let content = if offset == 0 {
+                first.strip_prefix("   1 | ").unwrap()
+            } else {
+                first
+                    .split_once(&format!("[offset={offset}] "))
+                    .unwrap()
+                    .1
+            };
+            recovered.push_str(content);
+
+            if let Some(rest) = chunk.split("byte_offset=").nth(1) {
+                offset = rest
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+            } else {
+                break;
+            }
+        }
+
+        assert_eq!(recovered, line);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2166,7 +2325,8 @@ mod tests {
         let dir = make_temp_dir("search_spill");
         let outputs_dir = make_temp_dir("search_spill_out");
         let mut lines = Vec::new();
-        for i in 1..=95 {
+        // 超过旧 100 条上限，确保完整采集真实尾部并归档
+        for i in 1..=120 {
             lines.push(format!(
                 "NEEDLE_ROW_{i:03} {}",
                 "padding_token_value_".repeat(6)
@@ -2176,7 +2336,8 @@ mod tests {
 
         let nested_dir = dir.join("very_long_nested_directory_segment_alpha_beta_gamma");
         std::fs::create_dir_all(&nested_dir).unwrap();
-        for i in 1..=140 {
+        // 超过旧 200 个文件上限，确保完整采集真实尾部并归档
+        for i in 1..=220 {
             std::fs::write(
                 nested_dir.join(format!("generated_module_source_file_entry_{i:03}.rs")),
                 "",
@@ -2192,7 +2353,7 @@ mod tests {
             .execute("grep", r#"{"pattern":"NEEDLE_ROW_"}"#, &cancel)
             .await;
         assert!(grep_res.contains("NEEDLE_ROW_001"), "{grep_res}");
-        assert!(grep_res.contains("NEEDLE_ROW_095"), "{grep_res}");
+        assert!(grep_res.contains("NEEDLE_ROW_120"), "{grep_res}");
         assert!(grep_res.contains("grep_"), "{grep_res}");
         assert!(grep_res.contains("完整输出已保存至"), "{grep_res}");
 
@@ -2200,12 +2361,94 @@ mod tests {
             .execute("find_files", r#"{"pattern":"*.rs"}"#, &cancel)
             .await;
         assert!(find_res.contains("entry_001.rs"), "{find_res}");
-        assert!(find_res.contains("entry_140.rs"), "{find_res}");
+        assert!(find_res.contains("entry_220.rs"), "{find_res}");
         assert!(find_res.contains("find_files_"), "{find_res}");
         assert!(find_res.contains("完整输出已保存至"), "{find_res}");
 
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(outputs_dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn bash_bg_enforces_workspace_write_and_readonly_sandbox_policies() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = PathBuf::from("/var/tmp").join(format!("hac_tools_bg_sb_{nanos}"));
+        let work = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let tools = ToolBox::new(work.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        // WorkspaceWrite 下后台命令同样禁止写入工作区外
+        let outside_target = outside.join("bg_escape.txt");
+        let start_outside = tools
+            .execute(
+                "bash_bg",
+                &json!({ "command": format!("echo bad > '{}'", outside_target.display()) })
+                    .to_string(),
+                &cancel,
+            )
+            .await;
+        assert!(start_outside.contains("bg_1"), "{start_outside}");
+
+        let mut status_outside = String::new();
+        for _ in 0..60 {
+            status_outside = tools
+                .execute("bg_status", r#"{"task_id":"bg_1"}"#, &cancel)
+                .await;
+            if status_outside.contains("exited") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            status_outside.contains("Operation not permitted"),
+            "{status_outside}"
+        );
+        assert!(!outside_target.exists());
+
+        // ReadOnly 隔离副本的后台命令禁止写入工作区内
+        let ro_tools = tools
+            .with_isolation(
+                work.clone(),
+                SandboxPolicy {
+                    mode: SandboxMode::ReadOnly,
+                    work_dir: work.clone(),
+                    memory_write_dir: None,
+                    extra_writable: Vec::new(),
+                    allow_network: false,
+                },
+            )
+            .unwrap();
+        let start_ro = ro_tools
+            .execute(
+                "bash_bg",
+                r#"{"command":"echo nope > bg_ro_blocked.txt"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(start_ro.contains("bg_1"), "{start_ro}");
+
+        let mut status_ro = String::new();
+        for _ in 0..60 {
+            status_ro = ro_tools
+                .execute("bg_status", r#"{"task_id":"bg_1"}"#, &cancel)
+                .await;
+            if status_ro.contains("exited") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(status_ro.contains("Operation not permitted"), "{status_ro}");
+        assert!(!work.join("bg_ro_blocked.txt").exists());
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(target_os = "macos")]

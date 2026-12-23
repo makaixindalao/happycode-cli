@@ -8,12 +8,12 @@ use std::fs;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-use super::output::format_large_output;
+use super::output::format_large_output_with_meta;
 use super::{MAX_OUTPUT_BYTES, ToolBox, is_inside_git_dir, is_sensitive_secret_file};
 
-/// 搜索结果条数、内存采集上限、单文件体积与单行显示上限
-const MAX_FIND_RESULTS: usize = 200;
-const MAX_GREP_MATCHES: usize = 100;
+/// 搜索归档硬采集上限（与 8KB 展示截断解耦，确保真实尾部进入归档）
+const MAX_FIND_CAPTURE_RESULTS: usize = 5_000;
+const MAX_GREP_CAPTURE_MATCHES: usize = 5_000;
 const MAX_SEARCH_CAPTURE_BYTES: usize = 512 * 1024;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_LINE_BYTES: usize = 240;
@@ -123,7 +123,7 @@ impl ToolBox {
 
             let rel_display = self.display_relative(path);
             let extra_len = rel_display.len() + usize::from(!out.is_empty());
-            if count >= MAX_FIND_RESULTS
+            if count >= MAX_FIND_CAPTURE_RESULTS
                 || (!out.is_empty() && out.len() + extra_len > MAX_SEARCH_CAPTURE_BYTES)
             {
                 truncated = true;
@@ -141,17 +141,21 @@ impl ToolBox {
             return Ok(format!("未找到匹配 \"{pattern}\" 的文件"));
         }
 
-        if truncated {
-            out.push_str(&format!(
-                "\n... (匹配结果已截断，仅显示前 {count} 个；请使用更具体的 pattern 或 path 缩小范围)"
-            ));
-        }
+        let capture_note = if truncated {
+            let note = format!(
+                "达到硬采集上限（已采集 {count} 个文件），归档仅包含前序结果；请使用更具体的 pattern 或 path 缩小范围"
+            );
+            Some(note)
+        } else {
+            None
+        };
 
-        Ok(format_large_output(
+        Ok(format_large_output_with_meta(
             "find_files",
             &out,
             MAX_OUTPUT_BYTES,
             self.outputs_dir.as_deref(),
+            capture_note.as_deref(),
         ))
     }
 
@@ -253,22 +257,25 @@ impl ToolBox {
             return Ok(format!("未找到匹配 \"{}\" 的内容", args.pattern));
         }
 
-        if state.truncated_by_matches {
-            state.out.push_str(&format!(
-                "\n... (匹配数超过 {MAX_GREP_MATCHES} 条，已截断；请使用更精确的 pattern、path 或 glob)"
-            ));
+        let capture_note = if state.truncated_by_matches {
+            Some(format!(
+                "达到硬采集上限（{MAX_GREP_CAPTURE_MATCHES} 条匹配），归档仅包含前序结果；请使用更精确的 pattern、path 或 glob"
+            ))
         } else if state.truncated_by_bytes {
-            state.out.push_str(&format!(
-                "\n... (输出已达到 {MAX_SEARCH_CAPTURE_BYTES} 字节采集上限，已显示 {} 条匹配；请缩小搜索范围)",
+            Some(format!(
+                "达到硬采集上限（{MAX_SEARCH_CAPTURE_BYTES} 字节，已采集 {} 条匹配），归档仅包含前序结果；请缩小搜索范围",
                 state.match_count
-            ));
-        }
+            ))
+        } else {
+            None
+        };
 
-        Ok(format_large_output(
+        Ok(format_large_output_with_meta(
             "grep",
             &state.out,
             MAX_OUTPUT_BYTES,
             self.outputs_dir.as_deref(),
+            capture_note.as_deref(),
         ))
     }
 
@@ -297,7 +304,7 @@ impl ToolBox {
             if !regex.is_match(line) {
                 continue;
             }
-            if state.match_count >= MAX_GREP_MATCHES {
+            if state.match_count >= MAX_GREP_CAPTURE_MATCHES {
                 state.truncated_by_matches = true;
                 return;
             }
