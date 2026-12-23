@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::inbox::SendMode;
 use crate::permission::{AgentMode, PermissionConfig};
@@ -138,16 +138,22 @@ pub struct FileConfig {
 
 impl FileConfig {
     /// 解析 TOML 配置文本；若不包含任何 hac 识别字段（例如其他工具的 `config.toml`），返回 `Ok(None)`
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(raw: &str) -> Result<Option<Self>> {
+        Ok(Self::parse_with_keys(raw)?.map(|(cfg, _)| cfg))
+    }
+
+    /// 解析 TOML 配置文本并同时返回顶层显式出现的键集合（单次解析，供项目层覆写判断）
+    pub fn parse_with_keys(raw: &str) -> Result<Option<(Self, BTreeSet<String>)>> {
         let table: toml::Table = toml::from_str(raw).context("解析 TOML 配置文件失败")?;
         if !table.keys().any(|key| KNOWN_KEYS.contains(&key.as_str())) {
             return Ok(None);
         }
+        let keys = table.keys().cloned().collect();
         let cfg = table
             .try_into::<Self>()
             .context("解析 TOML 配置文件失败")?;
-        Ok(Some(cfg))
+        Ok(Some((cfg, keys)))
     }
 }
 

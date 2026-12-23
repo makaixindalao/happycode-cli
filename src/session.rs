@@ -428,7 +428,9 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
     let mut meta: Option<SessionMeta> = None;
     let mut updated_at_secs: u64 = 0;
     let mut message_count: usize = 0;
-    let mut preview = String::new();
+    // 与 active_messages 位置对齐的用户消息预览槽位；压缩摘要槽位为 None，避免污染预览
+    let mut active_previews: Vec<Option<String>> = Vec::new();
+    let mut fallback_preview: Option<String> = None;
     let mut pending_parse_failed = false;
 
     for line_res in BufReader::new(file).lines() {
@@ -450,24 +452,30 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
             Ok(SessionEntry::Message { message, ts }) => {
                 message_count += 1;
                 updated_at_secs = updated_at_secs.max(ts);
-                if preview.is_empty()
-                    && message.role == "user"
-                    && let Some(content) = message.content.as_deref()
-                {
-                    let candidate = make_preview(content);
-                    if !candidate.is_empty() {
-                        preview = candidate;
-                    }
-                }
+                let preview_opt = (message.role == "user")
+                    .then_some(message.content.as_deref())
+                    .flatten()
+                    .map(make_preview)
+                    .filter(|s| !s.is_empty());
+                active_previews.push(preview_opt);
             }
             Ok(SessionEntry::Compaction(rec)) => {
                 updated_at_secs = updated_at_secs.max(rec.created_at_secs);
+                if fallback_preview.is_none() {
+                    fallback_preview = active_previews.iter().flatten().next().cloned();
+                }
+                active_previews.clear();
+                active_previews.resize(2 + rec.kept_messages.len(), None);
             }
             Ok(SessionEntry::Rewind {
                 keep_messages, ts, ..
             }) => {
                 updated_at_secs = updated_at_secs.max(ts);
                 message_count = message_count.min(keep_messages);
+                active_previews.truncate(keep_messages);
+                if keep_messages == 0 {
+                    fallback_preview = None;
+                }
             }
             Err(_) => {
                 pending_parse_failed = true;
@@ -477,6 +485,12 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
 
     let meta = meta?;
     let updated_at_secs = updated_at_secs.max(meta.created_at_secs);
+    let preview = active_previews
+        .into_iter()
+        .flatten()
+        .next()
+        .or(fallback_preview)
+        .unwrap_or_default();
 
     Some(IndexedSummary {
         summary: SessionSummary {
@@ -956,6 +970,34 @@ mod tests {
 
         let summaries = SessionStore::list_sessions(dir.path(), None, 5).unwrap();
         assert_eq!(summaries[0].message_count, 0);
+        assert_eq!(summaries[0].preview, "");
+
+        // 回退到 0 后重新追加新用户消息，摘要预览必须更新为新消息
+        let fresh = Message::user("全新的首条消息");
+        store.append_message(&fresh).unwrap();
+        let summaries = SessionStore::list_sessions(dir.path(), None, 5).unwrap();
+        assert_eq!(summaries[0].message_count, 1);
+        assert_eq!(summaries[0].preview, "全新的首条消息");
+
+        // 非零回退仅撤回首条用户消息所在位置时，预览同步清空并在追加新消息后更新
+        let dir2 = TestDir::new("rewind_partial_preview");
+        let s2 = SessionStore::create(
+            dir2.path().to_path_buf(),
+            "sess_rewind_p".to_string(),
+            dir2.path(),
+            "deepseek-chat",
+        )
+        .unwrap();
+        s2.append_message(&assistant_msg("开场白")).unwrap();
+        s2.append_message(&Message::user("待撤回问题")).unwrap();
+        s2.append_rewind(1, None).unwrap();
+        let sum2 = SessionStore::list_sessions(dir2.path(), None, 5).unwrap();
+        assert_eq!(sum2[0].message_count, 1);
+        assert_eq!(sum2[0].preview, "");
+        s2.append_message(&Message::user("替换问题")).unwrap();
+        let sum2 = SessionStore::list_sessions(dir2.path(), None, 5).unwrap();
+        assert_eq!(sum2[0].message_count, 2);
+        assert_eq!(sum2[0].preview, "替换问题");
     }
 
     #[test]

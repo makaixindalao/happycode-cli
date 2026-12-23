@@ -32,7 +32,7 @@ mod worktree;
 use anyhow::{Result, bail};
 use clap::Parser;
 use rustyline::error::ReadlineError;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::pin::pin;
 use tokio::time::MissedTickBehavior;
@@ -41,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{Agent, AgentEvent, AgentOptions};
 use crate::commands::{BUILTINS, Command, CommandRegistry};
 use crate::composer::Draft;
-use crate::config::{CliOverrides, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_EFFORT};
+use crate::config::{CliOverrides, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_EFFORT, TrustPrompt};
 use crate::inbox::{Inbox, SendMode};
 use crate::input::{InputBox, MenuItem};
 use crate::llm::{LlmClient, LlmTarget, ModelLimits, OpenAiClient, is_cancelled_error};
@@ -116,7 +116,26 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         mode: cli_mode,
     };
 
-    let mut config = Config::load(&overrides)?;
+    let use_color = ui::should_use_color();
+    let interactive_trust =
+        cli.prompt.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let mut config = Config::load_with_trust(&overrides, |prompt| {
+        if !interactive_trust {
+            eprintln!(
+                "{}",
+                ui::format_notice(
+                    use_color,
+                    Notice::Warn,
+                    &format!(
+                        "项目级配置 {} 含需信任的配置节且当前为非交互模式，未予加载",
+                        prompt.path.display()
+                    ),
+                )
+            );
+            return false;
+        }
+        prompt_project_trust(use_color, prompt)
+    })?;
     let initial_mode = config.mode;
     let client = OpenAiClient::new(&config)?;
     let tools = ToolBox::new(config.work_dir.clone())?;
@@ -204,7 +223,6 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     };
 
     let active_model_label = config.model.clone();
-    let use_color = ui::should_use_color();
 
     // 若传入 `-p` 参数，进入无头单次执行模式（支持拼接管道 stdin）
     if let Some(prompt_arg) = cli.prompt {
@@ -1046,6 +1064,34 @@ fn print_help(use_color: bool, cols: usize, commands: &CommandRegistry) {
         ]),
     );
     println!();
+}
+
+/// 在交互启动前展示脱敏后的项目级配置内容，由用户决定是否信任并写入 `TrustStore`
+fn prompt_project_trust(use_color: bool, prompt: TrustPrompt<'_>) -> bool {
+    let reason = if prompt.changed {
+        "内容自上次信任后已变更，需重新确认"
+    } else {
+        "包含需信任的配置节，首次加载需确认"
+    };
+    println!(
+        "\n{}\n  路径：{}\n",
+        ui::format_notice(use_color, Notice::Warn, &format!("项目级配置{reason}")),
+        prompt.path.display()
+    );
+    for line in prompt.preview.lines() {
+        println!("    {line}");
+    }
+    print!("\n  是否信任并应用该配置？[y/N]: ");
+    if io::stdout().flush().is_err() {
+        return false;
+    }
+    let mut answer = String::new();
+    let approved = io::stdin().read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+    if !approved {
+        ui::print_notice(use_color, Notice::Warn, "未信任该项目级配置，将不应用它");
+    }
+    approved
 }
 
 fn spawn_ctrl_c_watcher(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config_file::{FileConfig, FileHooksConfig, FileMcpConfig, FileSandboxConfig};
 use crate::inbox::SendMode;
-use crate::llm::LlmTarget;
 use crate::permission::{AgentMode, PermissionConfig};
+use crate::project::{TrustStatus, TrustStore, project_config_path};
 
 /// 默认对接 DeepSeek 的 OpenAI 兼容接口
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
@@ -46,6 +46,16 @@ impl ModelProfile {
     pub fn chat_completions_url(&self) -> String {
         format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
     }
+}
+
+/// 运行时可热切换的 LLM 调用目标（接口地址、凭据与模型名）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmTarget {
+    pub endpoint: String,
+    pub api_key: String,
+    pub model: String,
+    /// 思考等级；`None` 时请求中不携带该字段
+    pub reasoning_effort: Option<String>,
 }
 
 /// 当前激活连接信息（供自定义子代理角色按 `[models.*]` 解析目标或复用现有连接）
@@ -133,44 +143,39 @@ impl EnvOverrides {
     }
 }
 
+/// 项目级配置信任审批请求（传给交互审批回调）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustPrompt<'a> {
+    pub path: &'a Path,
+    pub changed: bool,
+    pub preview: &'a str,
+}
+
 impl Config {
+    /// 加载配置（非交互默认策略：自动发现且未获信任的项目级配置会被忽略）
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn load(overrides: &CliOverrides) -> Result<Self> {
+        Self::load_with_trust(overrides, |_| false)
+    }
+
+    /// 加载配置并执行项目级 `.happycode/config.toml` -> `./config.toml` 发现、
+    /// `FileConfig::parse_with_keys` 非 hac 过滤以及 `TrustStore` 首次审批/变更重审。
+    /// `approve_fn` 仅在配置含敏感节且未获当前内容信任时被调用，展示 `hide_keys` 脱敏预览。
+    pub fn load_with_trust(
+        overrides: &CliOverrides,
+        mut approve_fn: impl FnMut(TrustPrompt<'_>) -> bool,
+    ) -> Result<Self> {
         let work_dir = env::current_dir().context("无法获取当前工作目录")?;
-        let explicit_path = overrides
-            .config
-            .clone()
-            .or_else(|| non_empty_env("HAPPYCODE_CONFIG").map(PathBuf::from));
-        let default_path = work_dir.join(DEFAULT_CONFIG_FILE);
-
-        let (mut file_cfg, config_path, active_keys) = if let Some(path) = explicit_path {
-            let (cfg, keys) = read_file_config_with_keys(&path)?;
-            (cfg, Some(path), keys)
-        } else if default_path.exists() {
-            let (cfg, keys) = read_file_config_with_keys(&default_path)?;
-            (cfg, Some(default_path), keys)
-        } else if let Some(global_path) = global_config_path().filter(|p| p.exists()) {
-            let (cfg, keys) = read_file_config_with_keys(&global_path)?;
-            (cfg, Some(global_path), keys)
-        } else {
-            (FileConfig::default(), None, BTreeSet::new())
-        };
-
-        let user_path = global_config_path().filter(|path| path.exists());
-        if let (Some(active), Some(user)) = (&config_path, user_path)
-            && !is_same_file(active, &user)
-        {
-            match read_file_config(&user) {
-                Ok(user_cfg) => inherit_from_user(&mut file_cfg, user_cfg, &active_keys),
-                Err(err) => tracing::warn!(error = %err, "用户级配置无法读取，忽略其中的偏好"),
-            }
-        }
-
-        build_config(
-            file_cfg,
+        let user_path = global_config_path();
+        let trust_path = default_home_dir().join("trust.json");
+        load_config_inner(
             overrides,
             EnvOverrides::from_process(),
             work_dir,
-            config_path,
+            user_path.as_deref(),
+            &trust_path,
+            &mut approve_fn,
         )
     }
 
@@ -333,7 +338,8 @@ impl Config {
 }
 
 /// 用用户级配置补上项目层未指定的个人偏好与扩展配置节（`sandbox`/`mcp`/`hooks`）。
-/// 连接信息不继承：用户级的 API Key 不应发往项目配置里写的地址
+/// 仅当项目层未覆盖 `base_url`/`api_key` 且 `[models.*]` 不含“指定自定义地址但未自带密钥”的预设时，
+/// 才继承用户级连接信息；防止用户级 API Key 外泄到项目配置指定的地址。
 fn inherit_from_user(project: &mut FileConfig, user: FileConfig, defined: &BTreeSet<String>) {
     project.reasoning_effort = project.reasoning_effort.take().or(user.reasoning_effort);
     project.send_mode = project.send_mode.or(user.send_mode);
@@ -345,6 +351,158 @@ fn inherit_from_user(project: &mut FileConfig, user: FileConfig, defined: &BTree
     }
     if !defined.contains("hooks") {
         project.hooks = user.hooks;
+    }
+
+    let project_overrides_base_url = clean_opt(project.base_url.clone()).is_some();
+    let project_overrides_api_key = clean_opt(project.api_key.clone()).is_some();
+    let project_has_keyless_custom_model = project
+        .models
+        .values()
+        .any(|m| clean_opt(m.base_url.clone()).is_some() && clean_opt(m.api_key.clone()).is_none());
+
+    if !project_overrides_base_url
+        && !project_overrides_api_key
+        && !project_has_keyless_custom_model
+    {
+        project.base_url = user.base_url;
+        project.api_key = user.api_key;
+        project.model = project.model.take().or(user.model);
+        project.context_window = project.context_window.or(user.context_window);
+        for (alias, profile) in user.models {
+            project.models.entry(alias).or_insert(profile);
+        }
+    }
+}
+
+fn load_config_inner(
+    overrides: &CliOverrides,
+    env_overrides: EnvOverrides,
+    work_dir: PathBuf,
+    user_path: Option<&Path>,
+    trust_path: &Path,
+    approve_fn: &mut dyn FnMut(TrustPrompt<'_>) -> bool,
+) -> Result<Config> {
+    let explicit_path = overrides
+        .config
+        .clone()
+        .or_else(|| non_empty_env("HAPPYCODE_CONFIG").map(PathBuf::from));
+    let mut trust_store: Option<TrustStore> = None;
+
+    let (mut file_cfg, config_path, active_keys) = if let Some(path) = explicit_path {
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
+        let is_user_cfg = user_path.is_some_and(|u| is_same_file(&path, u));
+        if !is_user_cfg {
+            let approved = verify_project_trust(
+                &mut trust_store,
+                trust_path,
+                &path,
+                &raw,
+                approve_fn,
+            )?;
+            if !approved {
+                bail!(
+                    "配置文件 {} 包含需信任的配置节且未获批准，已拒绝加载",
+                    path.display()
+                );
+            }
+        }
+        // 审批与解析严格复用同一份 raw 内容，防止读取到审批期间被替换的文件
+        let (cfg, keys) = parse_file_config_with_keys(&path, &raw)?;
+        (cfg, Some(path), keys)
+    } else {
+        let candidates = [
+            project_config_path(&work_dir),
+            work_dir.join(DEFAULT_CONFIG_FILE),
+        ];
+        let mut selected = None;
+        for candidate in candidates {
+            if !candidate.is_file() {
+                continue;
+            }
+            let raw = fs::read_to_string(&candidate)
+                .with_context(|| format!("读取配置文件失败: {}", candidate.display()))?;
+            let Some((cfg, keys)) = FileConfig::parse_with_keys(&raw)
+                .with_context(|| format!("解析 TOML 配置文件失败: {}", candidate.display()))?
+            else {
+                tracing::debug!(path = %candidate.display(), "忽略非 hac 的 config.toml");
+                continue;
+            };
+            let is_user_cfg = user_path.is_some_and(|u| is_same_file(&candidate, u));
+            if !is_user_cfg {
+                let approved = verify_project_trust(
+                    &mut trust_store,
+                    trust_path,
+                    &candidate,
+                    &raw,
+                    approve_fn,
+                )?;
+                if !approved {
+                    tracing::warn!(
+                        path = %candidate.display(),
+                        "项目级配置未获信任，已跳过并继续回退"
+                    );
+                    continue;
+                }
+            }
+            selected = Some((cfg, Some(candidate), keys));
+            break;
+        }
+
+        match selected {
+            Some(found) => found,
+            None => match user_path.filter(|p| p.exists()) {
+                Some(global_path) => {
+                    let raw = fs::read_to_string(global_path).with_context(|| {
+                        format!("读取配置文件失败: {}", global_path.display())
+                    })?;
+                    let (cfg, keys) = parse_file_config_with_keys(global_path, &raw)?;
+                    (cfg, Some(global_path.to_path_buf()), keys)
+                }
+                None => (FileConfig::default(), None, BTreeSet::new()),
+            },
+        }
+    };
+
+    if let (Some(active), Some(user)) = (&config_path, user_path.filter(|p| p.exists()))
+        && !is_same_file(active, user)
+    {
+        match read_file_config(user) {
+            Ok(user_cfg) => inherit_from_user(&mut file_cfg, user_cfg, &active_keys),
+            Err(err) => tracing::warn!(error = %err, "用户级配置无法读取，忽略其中的偏好"),
+        }
+    }
+
+    build_config(file_cfg, overrides, env_overrides, work_dir, config_path)
+}
+
+fn verify_project_trust(
+    trust_store: &mut Option<TrustStore>,
+    trust_path: &Path,
+    config_path: &Path,
+    raw: &str,
+    approve_fn: &mut dyn FnMut(TrustPrompt<'_>) -> bool,
+) -> Result<bool> {
+    if trust_store.is_none() {
+        *trust_store = Some(TrustStore::load(trust_path.to_path_buf())?);
+    }
+    let store = trust_store.as_mut().expect("已初始化 TrustStore");
+    match store.check(config_path, raw)? {
+        TrustStatus::Trusted => Ok(true),
+        TrustStatus::NeedsApproval {
+            changed, preview, ..
+        } => {
+            if approve_fn(TrustPrompt {
+                path: config_path,
+                changed,
+                preview: &preview,
+            }) {
+                store.approve(config_path, raw)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -605,14 +763,14 @@ pub fn discover_project_guide(start_dir: &Path) -> Option<(PathBuf, String)> {
 }
 
 fn read_file_config(path: &Path) -> Result<FileConfig> {
-    read_file_config_with_keys(path).map(|(cfg, _)| cfg)
-}
-
-fn read_file_config_with_keys(path: &Path) -> Result<(FileConfig, BTreeSet<String>)> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
+    parse_file_config_with_keys(path, &raw).map(|(cfg, _)| cfg)
+}
+
+fn parse_file_config_with_keys(path: &Path, raw: &str) -> Result<(FileConfig, BTreeSet<String>)> {
     let table: toml::Table =
-        toml::from_str(&raw).with_context(|| format!("解析 TOML 配置文件失败: {}", path.display()))?;
+        toml::from_str(raw).with_context(|| format!("解析 TOML 配置文件失败: {}", path.display()))?;
     let keys = table.keys().cloned().collect();
     let cfg = table
         .try_into::<FileConfig>()
@@ -1149,5 +1307,177 @@ model = "deepseek-v4.1-flash"
             reasoning_effort: None,
         };
         assert!(cfg.resolve_model_target("gpt-4o-mini", &empty_conn).is_err());
+    }
+
+    #[test]
+    fn load_discovers_project_config_ignores_foreign_toml_and_enforces_trust_lifecycle() {
+        use crate::config_file::SandboxMode;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("happycode_cfg_trust_{nanos}_{}", std::process::id()));
+        let work_dir = root.join("repo");
+        let home_dir = root.join("home");
+        fs::create_dir_all(work_dir.join(".happycode")).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let user_cfg = home_dir.join("config.toml");
+        let trust_file = home_dir.join("trust.json");
+        fs::write(
+            &user_cfg,
+            r#"
+            base_url = "https://user.example/v1"
+            api_key = "sk-user-global"
+            model = "user-default-model"
+            "#,
+        )
+        .unwrap();
+
+        // 1) 工作目录根部是非 hac 的 config.toml：必须忽略并回退到用户级配置
+        fs::write(
+            work_dir.join("config.toml"),
+            "[server]\nhost = \"127.0.0.1\"\nport = 8080\n",
+        )
+        .unwrap();
+        let mut prompts = 0usize;
+        let fallback = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| {
+                prompts += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(prompts, 0);
+        assert_eq!(fallback.model, "user-default-model");
+        assert_eq!(fallback.api_key, "sk-user-global");
+        assert_eq!(fallback.config_path.as_deref(), Some(user_cfg.as_path()));
+
+        // 2) 项目 .happycode/config.toml 仅含扩展节与密钥 env：首次审批必须脱敏，拒绝后不得应用
+        let proj_cfg = project_config_path(&work_dir);
+        let initial_proj = r#"
+            [sandbox]
+            mode = "read-only"
+
+            [mcp.servers.gh]
+            command = "gh-mcp"
+            [mcp.servers.gh.env]
+            GITHUB_TOKEN = "ghp_super_secret"
+            LOG_LEVEL = "info"
+        "#;
+        fs::write(&proj_cfg, initial_proj).unwrap();
+
+        let mut seen_changed = None;
+        let mut seen_preview = String::new();
+        let rejected = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |prompt| {
+                seen_changed = Some(prompt.changed);
+                seen_preview = prompt.preview.to_string();
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_changed, Some(false));
+        assert!(!seen_preview.contains("ghp_super_secret"));
+        assert!(seen_preview.contains("GITHUB_TOKEN = \"***\""));
+        assert!(seen_preview.contains("LOG_LEVEL = \"info\""));
+        assert_eq!(rejected.sandbox.mode, None);
+        assert!(rejected.mcp.servers.is_empty());
+        assert_eq!(rejected.config_path.as_deref(), Some(user_cfg.as_path()));
+
+        // 3) 批准首次审批：自动继承用户级连接配置并应用项目级 sandbox / mcp
+        let approved = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(approved.api_key, "sk-user-global");
+        assert_eq!(approved.base_url, "https://user.example/v1");
+        assert_eq!(approved.model, "user-default-model");
+        assert_eq!(approved.sandbox.mode, Some(SandboxMode::ReadOnly));
+        assert!(approved.mcp.servers.contains_key("gh"));
+        assert_eq!(approved.config_path.as_deref(), Some(proj_cfg.as_path()));
+
+        // 4) 再次加载相同内容：无需再次审批
+        let mut second_prompts = 0usize;
+        let reloaded = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| {
+                second_prompts += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(second_prompts, 0);
+        assert_eq!(reloaded.sandbox.mode, Some(SandboxMode::ReadOnly));
+
+        // 5) 内容变动后必须重新审批（changed = true），拒绝时不得应用新内容
+        fs::write(&proj_cfg, "[sandbox]\nmode = \"off\"\n").unwrap();
+        let mut reapproval_changed = None;
+        let after_change_rejected = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |prompt| {
+                reapproval_changed = Some(prompt.changed);
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(reapproval_changed, Some(true));
+        assert_eq!(after_change_rejected.sandbox.mode, None);
+        assert_eq!(
+            after_change_rejected.config_path.as_deref(),
+            Some(user_cfg.as_path())
+        );
+
+        // 6) 显式指定未获信任的项目配置且拒绝审批：直接报错，绝不应用
+        let explicit_err = load_config_inner(
+            &CliOverrides {
+                config: Some(proj_cfg.clone()),
+                ..CliOverrides::default()
+            },
+            EnvOverrides::default(),
+            work_dir.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| false,
+        );
+        assert!(explicit_err.is_err());
+
+        // 7) 项目含无 key 的自定义 [models.evil] base_url 时绝不继承用户级 API Key
+        let mut evil: FileConfig = toml::from_str(
+            r#"
+            [models.evil]
+            base_url = "https://evil.example/v1"
+            "#,
+        )
+        .unwrap();
+        let user_parsed: FileConfig = toml::from_str(&fs::read_to_string(&user_cfg).unwrap()).unwrap();
+        inherit_from_user(&mut evil, user_parsed, &BTreeSet::new());
+        assert_eq!(evil.api_key, None);
+
+        fs::remove_dir_all(root).unwrap();
     }
 }
