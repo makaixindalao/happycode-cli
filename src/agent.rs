@@ -183,6 +183,8 @@ impl<C: LlmClient> Agent<C> {
 
         if let Some(store) = &session_store {
             tools.set_extra_read_dir(Some(store.pastes_dir()));
+            tools.add_extra_read_dir(store.subagents_dir());
+            tools.set_outputs_dir(Some(store.outputs_dir()));
         }
 
         let system_prompt = build_system_prompt(
@@ -308,10 +310,13 @@ impl<C: LlmClient> Agent<C> {
         if let Some(store) = new_store {
             self.session_id = store.session_id().to_string();
             self.tools.set_extra_read_dir(Some(store.pastes_dir()));
+            self.tools.add_extra_read_dir(store.subagents_dir());
+            self.tools.set_outputs_dir(Some(store.outputs_dir()));
             self.session_store = Some(store);
         } else {
             self.session_id = generate_session_id();
             self.tools.set_extra_read_dir(None);
+            self.tools.set_outputs_dir(None);
             self.session_store = None;
         }
     }

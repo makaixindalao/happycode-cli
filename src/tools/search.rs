@@ -8,11 +8,13 @@ use std::fs;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
+use super::output::format_large_output;
 use super::{MAX_OUTPUT_BYTES, ToolBox, is_inside_git_dir, is_sensitive_secret_file};
 
-/// 搜索结果条数、单文件体积与单行显示上限
+/// 搜索结果条数、内存采集上限、单文件体积与单行显示上限
 const MAX_FIND_RESULTS: usize = 200;
 const MAX_GREP_MATCHES: usize = 100;
+const MAX_SEARCH_CAPTURE_BYTES: usize = 512 * 1024;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_LINE_BYTES: usize = 240;
 
@@ -122,7 +124,7 @@ impl ToolBox {
             let rel_display = self.display_relative(path);
             let extra_len = rel_display.len() + usize::from(!out.is_empty());
             if count >= MAX_FIND_RESULTS
-                || (!out.is_empty() && out.len() + extra_len > MAX_OUTPUT_BYTES)
+                || (!out.is_empty() && out.len() + extra_len > MAX_SEARCH_CAPTURE_BYTES)
             {
                 truncated = true;
                 break;
@@ -145,7 +147,12 @@ impl ToolBox {
             ));
         }
 
-        Ok(out)
+        Ok(format_large_output(
+            "find_files",
+            &out,
+            MAX_OUTPUT_BYTES,
+            self.outputs_dir.as_deref(),
+        ))
     }
 
     pub(super) fn exec_grep(
@@ -252,12 +259,17 @@ impl ToolBox {
             ));
         } else if state.truncated_by_bytes {
             state.out.push_str(&format!(
-                "\n... (输出已达到 {MAX_OUTPUT_BYTES} 字节上限，已显示 {} 条匹配；请缩小搜索范围)",
+                "\n... (输出已达到 {MAX_SEARCH_CAPTURE_BYTES} 字节采集上限，已显示 {} 条匹配；请缩小搜索范围)",
                 state.match_count
             ));
         }
 
-        Ok(state.out)
+        Ok(format_large_output(
+            "grep",
+            &state.out,
+            MAX_OUTPUT_BYTES,
+            self.outputs_dir.as_deref(),
+        ))
     }
 
     fn grep_file(&self, path: &Path, regex: &Regex, state: &mut GrepState) {
@@ -301,9 +313,9 @@ impl ToolBox {
 
             let formatted = format!("{rel_path}:{line_no}: {display_line}");
             let extra_len = formatted.len() + usize::from(!state.out.is_empty());
-            if state.out.len() + extra_len > MAX_OUTPUT_BYTES {
+            if state.out.len() + extra_len > MAX_SEARCH_CAPTURE_BYTES {
                 if state.out.is_empty() {
-                    let cut = formatted.floor_char_boundary(MAX_OUTPUT_BYTES);
+                    let cut = formatted.floor_char_boundary(MAX_SEARCH_CAPTURE_BYTES);
                     state.out.push_str(&formatted[..cut]);
                     state.match_count += 1;
                 }

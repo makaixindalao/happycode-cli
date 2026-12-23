@@ -5,7 +5,6 @@
 //!   （预留后续 Landlock 后端接入位点），绝不静默伪装已沙箱化
 //! - 其他平台：显式返回 `SandboxStatus::Degraded`
 
-#![allow(dead_code)]
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result, bail};
@@ -21,6 +20,7 @@ use crate::permission::AgentMode;
 /// macOS Seatbelt 执行器默认路径
 const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
 /// Linux bubblewrap 可执行文件名
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const BWRAP_EXECUTABLE: &str = "bwrap";
 /// Unix 下受沙箱封装的子 Shell（探测与正式执行共用同一真值源）
 const SHELL_EXECUTABLE: &str = "/bin/bash";
@@ -59,6 +59,7 @@ impl SandboxPolicy {
     /// - `Plan` 模式下即使用户配置了 `WorkspaceWrite` 也自动收紧为 `ReadOnly`
     /// - `Off` 显式关闭沙箱
     /// - `ReadOnly` 下强制禁用网络出站
+    #[allow(dead_code)]
     pub fn from_config(
         cfg: &FileSandboxConfig,
         agent_mode: AgentMode,
@@ -74,6 +75,7 @@ impl SandboxPolicy {
         )
     }
 
+    #[allow(dead_code)]
     fn from_config_with_home(
         cfg: &FileSandboxConfig,
         agent_mode: AgentMode,
@@ -126,6 +128,7 @@ pub enum SandboxStatus {
     /// OS 级沙箱已激活
     Active { backend: &'static str },
     /// 用户显式关闭（`SandboxMode::Off`）
+    #[allow(dead_code)]
     Disabled,
     /// 当前环境不支持或探测失败，显式降级运行
     Degraded { reason: String },
@@ -133,6 +136,7 @@ pub enum SandboxStatus {
 
 /// 跨平台进程沙箱抽象
 pub trait ProcessSandbox: Send + Sync {
+    #[allow(dead_code)]
     fn status(&self) -> SandboxStatus;
     fn wrap_shell_command(&self, command: &str, policy: &SandboxPolicy) -> Result<Command>;
 }
@@ -179,6 +183,7 @@ impl ProcessSandbox for DisabledSandbox {
 }
 
 /// 非支持平台的显式降级后端
+#[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 struct UnsupportedSandbox {
     reason: String,
@@ -270,12 +275,14 @@ impl ProcessSandbox for SeatbeltSandbox {
 }
 
 /// Linux 进程沙箱：优先使用 bubblewrap（`bwrap`），预留后续 Landlock 后端位点
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 pub struct LinuxSandbox {
     executable: Option<PathBuf>,
     status: SandboxStatus,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl LinuxSandbox {
     pub fn detect() -> Self {
         let executable = find_executable_in_path(BWRAP_EXECUTABLE);
@@ -373,6 +380,7 @@ impl ProcessSandbox for LinuxSandbox {
 }
 
 /// 后续 Landlock 后端探测位点（当前未接入，始终返回 `None` 以避免伪装沙箱化）
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn detect_landlock_backend() -> Option<&'static str> {
     None
 }
@@ -431,6 +439,7 @@ fn probe_bwrap_usable(bwrap_path: &Path, unshare_net: bool) -> Result<()> {
 /// 必须同时传入 `--unshare-pid` 与 `--new-session`：调用方（`tools/bash.rs` / `tools/bg.rs`）会通过
 /// `process_group(0)` 将子进程设为进程组长，若缺少 `--unshare-pid`，`bwrap` 会在原进程直接执行
 /// `setsid()` 触发 `EPERM`，且 `--proc /proc` 会回退绑定宿主机 procfs。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn bwrap_base_args(unshare_net: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "--die-with-parent".into(),
@@ -451,6 +460,7 @@ fn bwrap_base_args(unshare_net: bool) -> Vec<OsString> {
 }
 
 /// 构造与正式执行路径一致的 `bwrap` 探测参数
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn build_bwrap_probe_args(unshare_net: bool) -> Vec<OsString> {
     let mut args = bwrap_base_args(unshare_net);
     args.push("--".into());
@@ -554,7 +564,17 @@ fn build_sbpl_profile_with_env(
     Ok(lines.join("\n"))
 }
 
+#[cfg(test)]
+pub(crate) fn build_sbpl_profile_for_test(
+    policy: &SandboxPolicy,
+    home: Option<&Path>,
+) -> Result<String> {
+    let tmpdir = resolve_temp_dir();
+    build_sbpl_profile_with_env(policy, home, tmpdir.as_deref())
+}
+
 /// 构造 Linux bubblewrap (`bwrap`) 参数列表（只读根 + 按需可写绑定 + 可选 `--unshare-net` + 敏感路径遮蔽）
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn build_bwrap_args(
     command: &str,
     policy: &SandboxPolicy,
@@ -717,6 +737,7 @@ fn resolve_temp_dir() -> Option<PathBuf> {
         .or_else(|| Some(std::env::temp_dir()))
 }
 
+#[allow(dead_code)]
 fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     if raw == "~" {
         return home
@@ -756,6 +777,7 @@ fn resolve_policy_paths(policy: &SandboxPolicy) -> ResolvedPolicyPaths {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_under_sensitive_home(target: &Path, home: Option<&Path>) -> Result<bool> {
     let Some(home_dir) = home else {
         return Ok(false);
@@ -782,6 +804,7 @@ fn is_under_sensitive_home(target: &Path, home: Option<&Path>) -> Result<bool> {
 }
 
 /// 确保 `bwrap` 显式声明的可写目录在宿主侧就绪（首次运行自动创建；失败、断链或落入敏感目录时明确报错）
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn ensure_writable_dir(target: &Path, home: Option<&Path>) -> Result<()> {
     match std::fs::symlink_metadata(target) {
         Ok(meta) => {
@@ -932,6 +955,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
