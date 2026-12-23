@@ -358,6 +358,7 @@ impl HookRunner {
 
         let mut timed_out_during_drain = false;
         if drain_timed_out {
+            let hit_overall_deadline = tokio::time::Instant::now() >= deadline;
             tracing::warn!(
                 event = %event.as_str(),
                 command = %rule.command,
@@ -366,7 +367,7 @@ impl HookRunner {
             terminate_process_tree(pid, None).await;
             abort_handle(&stdout_abort);
             abort_handle(&stderr_abort);
-            timed_out_during_drain = tokio::time::Instant::now() >= deadline;
+            timed_out_during_drain = hit_overall_deadline;
         }
 
         let (stdout_bytes, stdout_capped) = snapshot_capture(&stdout_capture);
@@ -489,7 +490,7 @@ fn interpret_hook_status(
 }
 
 fn interpret_exit_zero(event: HookEvent, stdout: &str, stdout_capped: bool) -> HookOutcome {
-    let trimmed = stdout.trim();
+    let trimmed = stdout.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return HookOutcome::Allow;
     }
@@ -598,6 +599,72 @@ fn build_shell_command(command: &str) -> Command {
     cmd
 }
 
+fn escape_ps_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// 构造带 UTF-8 BOM 与末尾执行哨兵的 PowerShell 钩子脚本（跨平台纯函数以便在 Unix 下编译测试）。
+fn build_windows_hook_script(command: &str) -> String {
+    let separator = if command.ends_with('\n') { "" } else { "\n" };
+    format!(
+        "\u{FEFF}{command}{separator}\
+         $global:__hc_last_ok = $?\n\
+         $global:__hc_reached_end = $true\n"
+    )
+}
+
+/// 构造 Windows 保活包装脚本：统一无 BOM UTF-8 流编码、避免 Out-Default 80 列折行，
+/// 并通过末尾哨兵区分显式 `exit` 与中间原生命令残留的 `$LASTEXITCODE`。
+fn build_windows_wrapper_script(hook_ps1: &str, exit_tmp: &str, exit_file: &str) -> String {
+    let hook_esc = escape_ps_single_quoted(hook_ps1);
+    let tmp_esc = escape_ps_single_quoted(exit_tmp);
+    let exit_esc = escape_ps_single_quoted(exit_file);
+    format!(
+        "\u{FEFF}$__hc_utf8 = New-Object System.Text.UTF8Encoding($false)\n\
+         [Console]::InputEncoding = $__hc_utf8\n\
+         [Console]::OutputEncoding = $__hc_utf8\n\
+         $OutputEncoding = $__hc_utf8\n\
+         $global:LASTEXITCODE = 0\n\
+         $global:__hc_reached_end = $false\n\
+         $global:__hc_last_ok = $true\n\
+         $__hc_code = 0\n\
+         try {{\n\
+             & '{hook_esc}' | ForEach-Object {{\n\
+                 if ($_ -is [string]) {{\n\
+                     [Console]::Out.WriteLine($_)\n\
+                 }} elseif ($null -ne $_) {{\n\
+                     [Console]::Out.Write(($_ | Out-String -Width 4096))\n\
+                 }}\n\
+             }}\n\
+             if ($global:__hc_reached_end) {{\n\
+                 if (-not $global:__hc_last_ok) {{\n\
+                     if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) {{\n\
+                         $__hc_code = [int]$global:LASTEXITCODE\n\
+                     }} else {{\n\
+                         $__hc_code = 1\n\
+                     }}\n\
+                 }} else {{\n\
+                     $__hc_code = 0\n\
+                 }}\n\
+             }} else {{\n\
+                 if ($global:LASTEXITCODE -is [int]) {{\n\
+                     $__hc_code = [int]$global:LASTEXITCODE\n\
+                 }} else {{\n\
+                     $__hc_code = 0\n\
+                 }}\n\
+             }}\n\
+         }} catch {{\n\
+             [Console]::Error.WriteLine($_.ToString())\n\
+             $__hc_code = 1\n\
+         }}\n\
+         [Console]::Out.Flush()\n\
+         [Console]::Error.Flush()\n\
+         [System.IO.File]::WriteAllText('{tmp_esc}', $__hc_code.ToString(), $__hc_utf8)\n\
+         [System.IO.File]::Move('{tmp_esc}', '{exit_esc}')\n\
+         Start-Sleep -Seconds 180\n"
+    )
+}
+
 #[cfg(windows)]
 struct WindowsHookFiles {
     dir: PathBuf,
@@ -609,11 +676,6 @@ impl Drop for WindowsHookFiles {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-#[cfg(windows)]
-fn escape_ps_single_quoted(value: &str) -> String {
-    value.replace('\'', "''")
 }
 
 #[cfg(windows)]
@@ -638,27 +700,11 @@ fn prepare_windows_wrapper(command: &str) -> std::io::Result<(Command, WindowsHo
     let exit_tmp = dir.join("exit.tmp");
     let exit_file = dir.join("exit.code");
 
-    // 写入 UTF-8 BOM，确保 Windows PowerShell 5.1 正确解码中文脚本内容
-    std::fs::write(&hook_ps1, format!("\u{FEFF}{command}"))?;
-
-    let hook_esc = escape_ps_single_quoted(&hook_ps1.to_string_lossy());
-    let tmp_esc = escape_ps_single_quoted(&exit_tmp.to_string_lossy());
-    let exit_esc = escape_ps_single_quoted(&exit_file.to_string_lossy());
-    let wrapper_script = format!(
-        "\u{FEFF}$global:LASTEXITCODE = 0\n\
-         $__hc_code = 0\n\
-         try {{\n\
-             & '{hook_esc}' | Out-Default\n\
-             if ($null -ne $LASTEXITCODE) {{ $__hc_code = [int]$LASTEXITCODE }}\n\
-         }} catch {{\n\
-             [Console]::Error.WriteLine($_.ToString())\n\
-             $__hc_code = 1\n\
-         }}\n\
-         [Console]::Out.Flush()\n\
-         [Console]::Error.Flush()\n\
-         [System.IO.File]::WriteAllText('{tmp_esc}', $__hc_code.ToString())\n\
-         [System.IO.File]::Move('{tmp_esc}', '{exit_esc}')\n\
-         Start-Sleep -Seconds 180\n"
+    std::fs::write(&hook_ps1, build_windows_hook_script(command))?;
+    let wrapper_script = build_windows_wrapper_script(
+        &hook_ps1.to_string_lossy(),
+        &exit_tmp.to_string_lossy(),
+        &exit_file.to_string_lossy(),
     );
     std::fs::write(&wrapper_ps1, wrapper_script)?;
 
@@ -698,11 +744,27 @@ async fn kill_process_group(pid: u32) {
 async fn kill_process_group_with_candidates(pid: u32, candidates: &[&str]) {
     let pgid = format!("-{pid}");
     let mut last_err: Option<String> = None;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let kill_args: &[&str] = &["-9", &pgid];
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let kill_args: &[&str] = &["-9", "--", &pgid];
 
     for bin in candidates {
         match Command::new(bin)
             .env("LC_ALL", "C")
-            .args(["-9", "--", &pgid])
+            .args(kill_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -811,9 +873,12 @@ async fn kill_process_group(pid: u32) {
             .await
         {
             Ok(output) => {
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    let detail = stderr.trim();
+                if output.status.success() {
+                    return;
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = stderr.trim();
+                if output.status.code() == Some(128) {
                     // 包装进程正常情况下保持存活；若仍返回 128 说明根 PID 已先退出，须告警提示无法确认后代是否清理
                     tracing::warn!(
                         pid,
@@ -822,8 +887,20 @@ async fn kill_process_group(pid: u32) {
                         detail,
                         "taskkill 终止钩子进程树返回非零状态"
                     );
+                    return;
                 }
-                return;
+                last_err = Some(format!(
+                    "{}: exit {:?} ({detail})",
+                    bin.display(),
+                    output.status.code()
+                ));
+                tracing::warn!(
+                    pid,
+                    bin = %bin.display(),
+                    status = ?output.status.code(),
+                    detail,
+                    "taskkill 终止钩子进程树返回非零状态，继续尝试回退候选"
+                );
             }
             Err(err) => {
                 last_err = Some(format!("{}: {err}", bin.display()));
@@ -1539,6 +1616,48 @@ mod tests {
             HookOutcome::Feedback(msg) => assert!(msg.contains("超过 32KB 采集上限已截断")),
             other => panic!("期望带截断提示的 Feedback，实际 {other:?}"),
         }
+
+        assert_eq!(
+            interpret_exit_zero(
+                HookEvent::PreToolUse,
+                "\u{FEFF}{\"decision\":\"block\",\"reason\":\"BOM 阻断\"}",
+                false
+            ),
+            HookOutcome::Block("BOM 阻断".to_string())
+        );
+    }
+
+    #[test]
+    fn windows_scripts_preserve_exit_semantics_utf8_and_escaping() {
+        let hook_comment = build_windows_hook_script("Write-Output 'ok' # trailing comment");
+        assert!(hook_comment.starts_with("\u{FEFF}Write-Output 'ok' # trailing comment\n"));
+        assert!(hook_comment.ends_with("$global:__hc_last_ok = $?\n$global:__hc_reached_end = $true\n"));
+
+        let hook_newline = build_windows_hook_script("Write-Output 'ok'\n");
+        assert!(hook_newline.starts_with("\u{FEFF}Write-Output 'ok'\n$global:__hc_last_ok = $?"));
+
+        let wrapper = build_windows_wrapper_script(
+            r"C:\Users\O'Brien\hook.ps1",
+            r"C:\tmp\e'1.tmp",
+            r"C:\tmp\e'1.code",
+        );
+        assert!(wrapper.starts_with('\u{FEFF}'));
+        assert!(wrapper.contains("New-Object System.Text.UTF8Encoding($false)"));
+        assert!(!wrapper.contains("[System.Text.Encoding]::UTF8"));
+        assert!(!wrapper.contains("| Out-Default"));
+        assert!(!wrapper.contains("$input |"));
+        assert!(!wrapper.contains("powershell.exe"));
+        assert!(wrapper.contains("& 'C:\\Users\\O''Brien\\hook.ps1' | ForEach-Object"));
+        assert!(wrapper.contains("[Console]::Out.WriteLine($_)"));
+        assert!(wrapper.contains("Out-String -Width 4096"));
+        assert!(wrapper.contains("$global:__hc_reached_end"));
+        assert!(wrapper.contains("$global:__hc_last_ok"));
+        assert!(wrapper.contains("$global:LASTEXITCODE"));
+        assert!(wrapper.contains(
+            "[System.IO.File]::WriteAllText('C:\\tmp\\e''1.tmp', $__hc_code.ToString(), $__hc_utf8)"
+        ));
+        assert!(wrapper.contains("[System.IO.File]::Move('C:\\tmp\\e''1.tmp', 'C:\\tmp\\e''1.code')"));
+        assert!(wrapper.contains("Start-Sleep -Seconds 180"));
     }
 
     #[cfg(unix)]
@@ -1814,6 +1933,78 @@ mod tests {
             wait_for_process_exit(pid).await,
             "Windows 脚本提前退出且触发取消后后台后代仍存活"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_native_failure_then_long_utf8_json_block_is_preserved() {
+        let dir = TempDir::new("win_native_then_block");
+        let reason = "禁止修改受保护的生成文件，请先完成架构评审并补齐单元测试、跨平台编码验证与回归说明文档，确认不会破坏主干构建流程、输出解析稳定性与子进程树清理保证后再重新执行本次工具调用。";
+        assert!(reason.chars().count() > 80);
+        let cmd = format!(
+            "cmd /c \"exit 1\"; Write-Output '{{\"decision\":\"block\",\"reason\":\"{reason}\"}}'"
+        );
+        let cfg = FileHooksConfig {
+            pre_tool_use: vec![rule("*", &cmd, Some(5), false)],
+            ..Default::default()
+        };
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("edit_file"));
+        assert_eq!(
+            HookRunner::new(&cfg, dir.path())
+                .run(&input, &CancellationToken::new())
+                .await,
+            HookOutcome::Block(reason.to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_explicit_exit_2_blocks_with_utf8_stderr() {
+        let dir = TempDir::new("win_exit2");
+        let cmd = "[Console]::Error.WriteLine('明确退出码2阻断：禁止执行'); exit 2";
+        let cfg = FileHooksConfig {
+            pre_tool_use: vec![rule("*", cmd, Some(5), false)],
+            ..Default::default()
+        };
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("bash"));
+        assert_eq!(
+            HookRunner::new(&cfg, dir.path())
+                .run(&input, &CancellationToken::new())
+                .await,
+            HookOutcome::Block("明确退出码2阻断：禁止执行".to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_trailing_native_failure_respects_strict_flag() {
+        let dir = TempDir::new("win_trailing_fail");
+        let cmd = r#"cmd /c "exit 1""#;
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("bash"));
+
+        let cfg_non_strict = FileHooksConfig {
+            pre_tool_use: vec![rule("*", cmd, Some(5), false)],
+            ..Default::default()
+        };
+        match HookRunner::new(&cfg_non_strict, dir.path())
+            .run(&input, &CancellationToken::new())
+            .await
+        {
+            HookOutcome::Feedback(msg) => assert!(msg.contains("exit_code: 1")),
+            other => panic!("期望非严格告警 Feedback，实际 {other:?}"),
+        }
+
+        let cfg_strict = FileHooksConfig {
+            pre_tool_use: vec![rule("*", cmd, Some(5), true)],
+            ..Default::default()
+        };
+        match HookRunner::new(&cfg_strict, dir.path())
+            .run(&input, &CancellationToken::new())
+            .await
+        {
+            HookOutcome::Block(msg) => assert!(msg.contains("exit_code: 1")),
+            other => panic!("期望严格 Block，实际 {other:?}"),
+        }
     }
 
     #[cfg(unix)]
