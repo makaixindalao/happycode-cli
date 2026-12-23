@@ -1,15 +1,23 @@
-# HappyCode 配置模板
-# 复制本文件为 config.toml 并填入你的真实 API Key（config.toml 已加入 .gitignore，不会提交到 Git）
+# HappyCode (hac) 配置模板
+# 复制本文件为 config.toml（项目级）或 ~/.happycode/config.toml（全局默认）
+# 注意：config.toml 已加入 .gitignore，不会提交到 Git
 
 # 方式一：DeepSeek 官方 OpenAI 兼容接口
 base_url = "https://api.deepseek.com/v1"
 api_key = ""
 model = "deepseek-chat"
-# 可选：手动指定上下文窗口。不填则启动时从接口 /models 自动获取，获取不到时按 128000 处理。
-# 想更早压缩以节省 token，可在这里填一个更小的值（60% 折叠 / 80% 自动压缩）
+# 可选：留空时启动会自动从 `/models` 探测真实上下文窗口（失败时兜底 128000）
 # context_window = 200000
 
 # 方式二：OpenCode Go 订阅接口（按需取消注释并替换上面三行）
 # base_url = "https://opencode.ai/inference/go/openai/v1"
 # api_key = ""
 # model = "deepseek-v4.1-flash"
+
+# 可选：命名模型预设，支持运行时通过 `/model <别名>` 或 `hac -m <别名>` 热切换
+# 省略的字段会自动继承上面的顶层配置
+# [models.flash]
+# model = "deepseek-v4.1-flash"
+#
+# [models.pro]
+# model = "deepseek-v4-pro"

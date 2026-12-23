@@ -1,33 +1,46 @@
 mod agent;
+mod commands;
 mod compact;
 mod config;
 mod llm;
+mod logging;
 mod session;
 mod tools;
+mod ui;
 
 use anyhow::{Result, bail};
 use clap::Parser;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentEvent, AgentOptions};
+use crate::commands::CommandRegistry;
 use crate::config::{CliOverrides, Config, DEFAULT_CONTEXT_WINDOW};
-use crate::llm::{ModelLimits, OpenAiClient, is_cancelled_error};
+use crate::llm::{LlmTarget, ModelLimits, OpenAiClient, is_cancelled_error};
 use crate::session::{SessionStore, default_sessions_dir, generate_session_id};
-use crate::tools::ToolBox;
+use crate::tools::{AgentMode, ToolBox};
+use crate::ui::{ApprovalDecision, StreamRenderer, WelcomeInfo};
 
-/// 极简 Rust 命令行 Coding Agent
+/// 极简 Rust 命令行 Coding Agent（全局命令 `hac`）
 #[derive(Parser, Debug)]
-#[command(name = "happycode", version, about = "极简 Rust 命令行 Coding Agent")]
+#[command(name = "hac", version, about = "极简 Rust 命令行 Coding Agent")]
 struct Cli {
-    /// 指定配置文件路径（覆盖默认 config.toml）
+    /// 无头单次执行模式：执行一条任务（可配合管道 stdin 输入）后直接退出
+    #[arg(short = 'p', long)]
+    prompt: Option<String>,
+
+    /// 工作模式：auto（默认自动执行）、plan（只读规划）、ask（写入与命令前审批）
+    #[arg(long, default_value = "auto")]
+    mode: String,
+
+    /// 指定配置文件路径（覆盖默认 config.toml 与 ~/.happycode/config.toml）
     #[arg(short = 'c', long)]
     config: Option<PathBuf>,
 
-    /// 覆盖使用的模型名称
+    /// 覆盖使用的模型名称或 config.toml 中的 `[models.*]` 别名
     #[arg(short = 'm', long)]
     model: Option<String>,
 
@@ -42,14 +55,22 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    if let Err(err) = run().await {
+    let _log_guard = logging::init_file_logging();
+    if let Err(err) = run(_log_guard.as_ref().map(|g| g.log_dir.clone())).await {
         eprintln!("\n[错误] {err:#}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
+async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     let cli = Cli::parse();
+    let initial_mode = AgentMode::parse(&cli.mode).ok_or_else(|| {
+        anyhow::anyhow!(
+            "无效的工作模式 `{}`，可选值：auto、plan、ask",
+            cli.mode
+        )
+    })?;
+
     let overrides = CliOverrides {
         config: cli.config,
         model: cli.model,
@@ -58,28 +79,45 @@ async fn run() -> Result<()> {
 
     let config = Config::load(&overrides)?;
     let client = OpenAiClient::new(&config)?;
-    let (limits, limits_source) = resolve_model_limits(config.context_window, &client).await;
-    let compact_at = compact::auto_compact_threshold(limits);
     let tools = ToolBox::new(config.work_dir.clone())?;
+    let commands = CommandRegistry::load(tools.root());
     let sessions_dir = default_sessions_dir();
 
-    // 根据是否传入 --resume 决定打开已有会话还是创建全新 `.jsonl` 会话
+    // 优先使用显式配置窗口，否则从接口 `/models` 自动探测（含最大输出预留），失败退回默认 128k
+    let model_limits = match config.context_window {
+        Some(w) => ModelLimits {
+            context_window: w,
+            max_output: None,
+        },
+        None => client.fetch_model_limits().await.unwrap_or(ModelLimits {
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            max_output: None,
+        }),
+    };
+    let context_window = model_limits.context_window;
+
     let (store, restored_messages, resumed_notice) = match cli.resume.as_deref() {
         Some("latest") => {
             match SessionStore::find_latest_session_id(&sessions_dir, Some(tools.root()))? {
                 Some(id) => {
-                    let (store, _meta, msgs) = SessionStore::open_existing(sessions_dir.clone(), &id)?;
+                    let (store, _meta, msgs) =
+                        SessionStore::open_existing(sessions_dir.clone(), &id)?;
                     let count = msgs.len();
-                    (store, msgs, Some(format!("已恢复最近会话 {id}（{count} 条活跃消息）")))
+                    (
+                        store,
+                        msgs,
+                        Some(format!("已恢复最近会话 {id}（{count} 条活跃消息）")),
+                    )
                 }
                 None => bail!(
-                    "当前目录 {} 下暂无可恢复的历史会话，请直接不带 --resume 启动新会话。",
+                    "当前目录 {} 下暂无可恢复的历史会话，请先不带 --resume 启动一次会话。",
                     tools.root().display()
                 ),
             }
         }
         Some(target_id) => {
-            let (store, _meta, msgs) = SessionStore::open_existing(sessions_dir.clone(), target_id)?;
+            let (store, _meta, msgs) =
+                SessionStore::open_existing(sessions_dir.clone(), target_id)?;
             let count = msgs.len();
             (
                 store,
@@ -95,43 +133,55 @@ async fn run() -> Result<()> {
         }
     };
 
-    let session_file = store.file_path().to_path_buf();
+    let work_dir = tools.root().to_path_buf();
+    tracing::info!(
+        session_id = %store.session_id(),
+        session_file = %store.file_path().display(),
+        model = %config.model,
+        context_window = model_limits.context_window,
+        mode = initial_mode.as_str(),
+        "hac 会话已就绪"
+    );
     let options = AgentOptions {
-        limits,
+        model_limits,
+        mode: initial_mode,
         project_guide: config.project_guide.clone(),
         session_id: Some(store.session_id().to_string()),
     };
 
-    println!("==========================================");
-    println!(" HappyCode (M3 Auto 模式：流式 / 搜索 / 持久化 / 压缩)");
-    if let Some(path) = &config.config_path {
-        println!(" 配置: {}", path.display());
-    }
-    println!(" 模型: {}", config.model);
-    println!(
-        " 窗口: {} ({limits_source})，约 {} 时自动压缩",
-        format_tokens(limits.context_window),
-        format_tokens(compact_at)
-    );
-    println!(" 接口: {}", config.chat_completions_url());
-    println!(" 目录: {}", tools.root().display());
-    if let Some((guide_path, _)) = &config.project_guide {
-        println!(" 规范: 已自动加载 {}", guide_path.display());
-    }
-    println!(" 会话: {} ({})", store.session_id(), session_file.display());
-    if let Some(notice) = resumed_notice {
-        println!(" 恢复: {notice}");
-    }
-    println!(" 命令: /help 帮助 | /compact 压缩 | /sessions 历史 | /clear 新会话 | /exit 退出");
-    println!(" 提示: 执行中按 Ctrl+C 可随时打断当前轮次而不退出程序");
-    println!("==========================================\n");
+    let active_model_label = config.model.clone();
+    let use_color = ui::should_use_color();
 
-    let work_dir = tools.root().to_path_buf();
+    // 若传入 `-p` 参数，进入无头单次执行模式（支持拼接管道 stdin）
+    if let Some(prompt_arg) = cli.prompt {
+        let mut agent = Agent::new(client, tools, options, Some(store), restored_messages);
+        let full_prompt = compose_headless_prompt(&prompt_arg, &commands)?;
+        return run_headless(&mut agent, &full_prompt, use_color).await;
+    }
+
+    ui::print_welcome(
+        &WelcomeInfo {
+            version: env!("CARGO_PKG_VERSION"),
+            model: &active_model_label,
+            context_window,
+            mode: initial_mode,
+            work_dir: &work_dir,
+            session_id: store.session_id(),
+            config_path: config.config_path.as_deref(),
+            guide_path: config.project_guide.as_ref().map(|(p, _)| p.as_path()),
+            resumed_notice: resumed_notice.as_deref(),
+            custom_command_count: commands.list().len(),
+            log_dir: log_dir.as_deref(),
+        },
+        use_color,
+    );
+
+    let mut current_model = active_model_label;
     let mut agent = Agent::new(client, tools, options, Some(store), restored_messages);
     let mut rl = DefaultEditor::new()?;
 
     loop {
-        let input = match rl.readline("你 > ") {
+        let input = match rl.readline(ui::format_prompt(agent.mode())) {
             Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
                 println!("^C");
@@ -150,7 +200,7 @@ async fn run() -> Result<()> {
         }
         let _ = rl.add_history_entry(trimmed);
 
-        if trimmed == "/exit" || trimmed == "/quit" || trimmed == "exit" || trimmed == "quit" {
+        if matches!(trimmed, "/exit" | "/quit" | "exit" | "quit") {
             println!("再见！");
             break;
         }
@@ -158,7 +208,7 @@ async fn run() -> Result<()> {
         if trimmed == "/clear" {
             let new_id = generate_session_id();
             let new_store =
-                SessionStore::create(sessions_dir.clone(), new_id, &work_dir, &config.model)?;
+                SessionStore::create(sessions_dir.clone(), new_id, &work_dir, &current_model)?;
             let shown_id = new_store.session_id().to_string();
             agent.clear_history(Some(new_store));
             println!("(已开启新会话：{shown_id})\n");
@@ -168,9 +218,9 @@ async fn run() -> Result<()> {
         if trimmed == "/sessions" {
             let list = SessionStore::list_sessions(&sessions_dir, Some(&work_dir), 10)?;
             if list.is_empty() {
-                println!("(当前目录暂无已保存会话)\n");
+                println!("(当前目录暂无已保存会话；发送第一条消息后将自动写入 ~/.happycode/sessions/)\n");
             } else {
-                println!("当前目录最近会话（使用 `happycode --resume <ID>` 恢复）：");
+                println!("当前目录最近会话（使用 `hac --resume <ID>` 恢复）：");
                 for item in list {
                     let mark = if item.session_id == agent.session_id() {
                         "*"
@@ -192,31 +242,100 @@ async fn run() -> Result<()> {
             continue;
         }
 
+        if trimmed == "/commands" {
+            let list = commands.list();
+            if list.is_empty() {
+                println!(
+                    "(尚未发现自定义命令；可在 `.happycode/commands/<名称>.md` 或 `~/.happycode/commands/<名称>.md` 新建模板，支持 `$ARGUMENTS` 占位符)\n"
+                );
+            } else {
+                println!("可用自定义快捷命令：");
+                for cmd in list {
+                    println!(
+                        "  /{:<14} {}  ({})",
+                        cmd.name,
+                        cmd.description,
+                        ui::shorten_home(&cmd.source_path)
+                    );
+                }
+                println!();
+            }
+            continue;
+        }
+
+        if trimmed == "/mode" || trimmed.starts_with("/mode ") {
+            let arg = trimmed.strip_prefix("/mode").unwrap_or("").trim();
+            if arg.is_empty() {
+                println!(
+                    "当前工作模式：{}（可选：`/mode auto` 自动执行 | `/mode plan` 只读规划 | `/mode ask` 写入与命令前审批）\n",
+                    agent.mode().as_str()
+                );
+            } else if let Some(next_mode) = AgentMode::parse(arg) {
+                agent.set_mode(next_mode);
+                println!("已切换工作模式为：{}\n", next_mode.as_str());
+            } else {
+                println!("未知模式 `{arg}`，可选值：auto、plan、ask\n");
+            }
+            continue;
+        }
+
+        if trimmed == "/model" || trimmed.starts_with("/model ") {
+            let arg = trimmed.strip_prefix("/model").unwrap_or("").trim();
+            if arg.is_empty() {
+                println!(
+                    "当前模型：{current_model}（窗口预算 {}）",
+                    ui::format_tokens(agent.context_window())
+                );
+                if config.models.is_empty() {
+                    println!(
+                        "未在 config.toml 配置 `[models.*]` 预设；可直接输入 `/model <模型名>` 临时切换。\n"
+                    );
+                } else {
+                    println!("已配置模型预设（使用 `/model <别名或模型名>` 热切换）：");
+                    for (alias, profile) in &config.models {
+                        println!(
+                            "  {:<12} -> {}  (窗口 {})",
+                            alias,
+                            profile.model,
+                            ui::format_tokens(profile.context_window)
+                        );
+                    }
+                    println!();
+                }
+            } else {
+                let profile = config.resolve_model(arg);
+                let target = LlmTarget {
+                    endpoint: profile.chat_completions_url(),
+                    api_key: profile.api_key.clone(),
+                    model: profile.model.clone(),
+                };
+                agent.switch_model(
+                    target,
+                    ModelLimits {
+                        context_window: profile.context_window,
+                        max_output: None,
+                    },
+                );
+                current_model = profile.model.clone();
+                println!(
+                    "已热切换模型为：{}（接口 {}，窗口预算 {}，保留当前会话历史）\n",
+                    profile.model,
+                    profile.base_url,
+                    ui::format_tokens(profile.context_window)
+                );
+            }
+            continue;
+        }
+
         if trimmed == "/help" {
-            println!("内置命令：");
-            println!("  /compact [重点]  手动压缩早期上下文（保留用户意图原话与文件改动追踪）");
-            println!("  /sessions        查看当前目录最近保存的会话列表");
-            println!("  /clear           清空上下文并创建新会话");
-            println!("  /exit            退出程序");
-            println!("启动参数：");
-            println!("  --resume [ID]    恢复最近或指定历史会话");
-            println!("  -m <model>       临时切换模型   -c <path>  指定配置文件");
-            println!(
-                "可用工具（Auto 自动执行）：list_dir、read_file、find_files、grep、write_file、edit_file、bash"
-            );
-            println!(
-                "当前估算上下文：{} / {}（约 {} 时自动压缩）\n",
-                format_tokens(agent.estimated_context_tokens()),
-                format_tokens(limits.context_window),
-                format_tokens(compact_at)
-            );
+            print_help(&agent, &current_model, &commands);
             continue;
         }
 
         if trimmed == "/compact" || trimmed.starts_with("/compact ") {
             let focus = trimmed.strip_prefix("/compact").unwrap_or("").trim();
             let focus_opt = if focus.is_empty() { None } else { Some(focus) };
-            println!("\n[正在压缩上下文（按 Ctrl+C 可取消）...]");
+            println!("\n… 正在压缩上下文（按 Ctrl+C 可取消）");
 
             let cancel = CancellationToken::new();
             let sig_task = spawn_ctrl_c_watcher(cancel.clone());
@@ -226,11 +345,11 @@ async fn run() -> Result<()> {
             match res {
                 Ok(Some(info)) => {
                     println!(
-                        "[压缩完成] 已摘要 {} 条旧消息，保留 {} 条近期消息；估算上下文 {} -> {}（已读文件 {} 个，已改文件 {} 个）\n",
+                        "[压缩完成] 已摘要 {} 条旧消息，保留 {} 条近期消息；估算上下文 {} -> {}（已读 {} / 已改 {} 文件）\n",
                         info.summarized_count,
                         info.kept_count,
-                        format_tokens(info.before_tokens),
-                        format_tokens(info.after_tokens),
+                        ui::format_tokens(info.before_tokens),
+                        ui::format_tokens(info.after_tokens),
                         info.read_files.len(),
                         info.modified_files.len(),
                     );
@@ -248,12 +367,25 @@ async fn run() -> Result<()> {
             continue;
         }
 
+        // 检查是否命中 `.happycode/commands/*.md` 自定义快捷命令
+        let prompt_to_send = if let Some(expanded) = expand_if_custom_command(trimmed, &commands) {
+            println!("  (已展开自定义命令 `{}`)", trimmed.split_whitespace().next().unwrap_or(trimmed));
+            expanded
+        } else {
+            trimmed.to_string()
+        };
+
         let cancel = CancellationToken::new();
         let sig_task = spawn_ctrl_c_watcher(cancel.clone());
-        let mut renderer = StreamRenderer::default();
+        let mut renderer = StreamRenderer::new(use_color, false);
 
         let turn_res = agent
-            .run_turn(trimmed, &cancel, |event| renderer.render(event))
+            .run_turn(
+                &prompt_to_send,
+                &cancel,
+                |event| dispatch_event(&mut renderer, event),
+                |req| ui::prompt_approval(req.name, req.preview),
+            )
             .await;
 
         sig_task.abort();
@@ -271,226 +403,147 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-/// 确定模型容量及其来源说明，优先级：用户显式配置 > 接口 `/models` > 内置默认值。
-/// 获取失败不影响启动，仅在来源中注明原因
-async fn resolve_model_limits(
-    configured: Option<u64>,
-    client: &OpenAiClient,
-) -> (ModelLimits, String) {
-    if let Some(context_window) = configured {
-        let limits = ModelLimits {
-            context_window,
-            max_output: None,
-        };
-        return (limits, "手动配置".to_string());
-    }
+/// 组装无头 `-p` 模式的输入：支持展开自定义命令以及拼接管道 stdin
+fn compose_headless_prompt(prompt_arg: &str, commands: &CommandRegistry) -> Result<String> {
+    let base = expand_if_custom_command(prompt_arg.trim(), commands)
+        .unwrap_or_else(|| prompt_arg.trim().to_string());
 
-    match client.fetch_model_limits().await {
-        Ok(limits) => (limits, "API".to_string()),
-        Err(err) => {
-            let limits = ModelLimits {
-                context_window: DEFAULT_CONTEXT_WINDOW,
-                max_output: None,
-            };
-            (limits, format!("默认值，自动获取失败：{err}"))
+    let piped = if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
         }
+    } else {
+        None
+    };
+
+    match (base.is_empty(), piped) {
+        (true, None) => bail!("`-p` 提示词为空且未检测到标准输入管道内容"),
+        (true, Some(stdin_text)) => Ok(stdin_text),
+        (false, None) => Ok(base),
+        (false, Some(stdin_text)) => Ok(format!("{base}\n\n<stdin>\n{stdin_text}\n</stdin>")),
     }
 }
 
-/// 在本轮执行期间监听 Ctrl+C，触发 CancellationToken 而不杀进程
+async fn run_headless(
+    agent: &mut Agent<OpenAiClient>,
+    prompt: &str,
+    use_color: bool,
+) -> Result<()> {
+    let cancel = CancellationToken::new();
+    let sig_task = spawn_ctrl_c_watcher(cancel.clone());
+    let mut renderer = StreamRenderer::new(use_color, true);
+
+    let res = agent
+        .run_turn(
+            prompt,
+            &cancel,
+            |event| dispatch_event(&mut renderer, event),
+            |_| {
+                // 无头模式无法交互确认：若用户显式传了 `--mode ask` 则保守拒绝
+                ApprovalDecision::Deny
+            },
+        )
+        .await;
+
+    sig_task.abort();
+    renderer.finish_if_open();
+    res
+}
+
+fn expand_if_custom_command(input: &str, commands: &CommandRegistry) -> Option<String> {
+    let without_slash = input.strip_prefix('/')?;
+    let mut parts = without_slash.splitn(2, char::is_whitespace);
+    let name = parts.next()?.trim();
+    let args = parts.next().unwrap_or("").trim();
+    commands.expand(name, args)
+}
+
+fn dispatch_event(renderer: &mut StreamRenderer, event: AgentEvent<'_>) {
+    match event {
+        AgentEvent::Thinking { step } => renderer.on_thinking(step),
+        AgentEvent::ReasoningDelta(s) => renderer.on_reasoning_delta(s),
+        AgentEvent::TextDelta(s) => renderer.on_text_delta(s),
+        AgentEvent::ToolCall { name, arguments } => renderer.on_tool_call(name, arguments),
+        AgentEvent::ToolResult { name, output } => renderer.on_tool_result(name, output),
+        AgentEvent::SubagentStart { id, role, prompt } => {
+            renderer.on_subagent_start(id, role, prompt);
+        }
+        AgentEvent::SubagentStep {
+            id,
+            tool_name,
+            arguments,
+        } => renderer.on_subagent_step(id, tool_name, arguments),
+        AgentEvent::SubagentDone {
+            id,
+            role,
+            steps,
+            elapsed_ms,
+            ok,
+        } => renderer.on_subagent_done(id, role, steps, elapsed_ms, ok),
+        AgentEvent::TurnUsage {
+            usage,
+            context_window,
+        } => renderer.on_usage(usage, context_window),
+        AgentEvent::AutoPruned {
+            pruned_count,
+            saved_chars,
+        } => renderer.on_auto_pruned(pruned_count, saved_chars),
+        AgentEvent::AutoCompacted {
+            before_tokens,
+            after_tokens,
+            summarized_count,
+            kept_count,
+        } => renderer.on_auto_compacted(before_tokens, after_tokens, summarized_count, kept_count),
+        AgentEvent::PasteArchived {
+            path,
+            line_count,
+            char_count,
+        } => renderer.on_paste_archived(path, line_count, char_count),
+        AgentEvent::ModeChanged(mode) => renderer.on_mode_changed(mode),
+        AgentEvent::AwaitingApproval => renderer.finish_if_open(),
+        AgentEvent::AssistantDone => renderer.on_assistant_done(),
+    }
+}
+
+fn print_help(agent: &Agent<OpenAiClient>, current_model: &str, commands: &CommandRegistry) {
+    println!("内置命令：");
+    println!("  /mode [auto|plan|ask]  查看或切换工作模式（当前：{}）", agent.mode().as_str());
+    println!("  /model [别名|模型名]    查看预设或热切换模型（当前：{current_model}）");
+    println!("  /compact [重点]        手动压缩上下文（保留用户意图原话与文件追踪）");
+    println!("  /sessions              查看当前目录历史会话");
+    println!("  /commands              查看 `.happycode/commands/*.md` 自定义快捷命令");
+    println!("  /clear                 清空上下文并开启新会话");
+    println!("  /exit                  退出程序");
+    println!("启动参数：");
+    println!("  hac -p \"任务\"          无头单次执行（支持管道输入，例如 `git diff | hac -p \"review\"`）");
+    println!("  hac --mode plan        以只读规划模式启动（可选 auto / plan / ask）");
+    println!("  hac --resume [ID]      恢复最近或指定历史会话");
+    println!("  hac -m <模型> -c <配置> 临时覆盖模型或配置文件");
+    println!("内置工具：list_dir / read_file / find_files / grep / write_file / edit_file / bash / bash_bg / bg_status / bg_kill / spawn_subagent");
+    if !commands.is_empty() {
+        let names: Vec<String> = commands
+            .list()
+            .into_iter()
+            .map(|c| format!("/{}", c.name))
+            .collect();
+        println!("已加载自定义命令：{}", names.join("  "));
+    }
+    println!(
+        "当前估算上下文：{} / {}\n",
+        ui::format_tokens(agent.estimated_context_tokens()),
+        ui::format_tokens(agent.context_window())
+    );
+}
+
 fn spawn_ctrl_c_watcher(cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             cancel.cancel();
         }
     })
-}
-
-/// 【交互层】流式终端渲染器：管理思考过程（淡灰）与正文打字机状态
-#[derive(Default)]
-struct StreamRenderer {
-    in_reasoning: bool,
-    in_text: bool,
-}
-
-impl StreamRenderer {
-    fn render(&mut self, event: AgentEvent<'_>) {
-        match event {
-            AgentEvent::Thinking { step } => {
-                self.close_streams();
-                if step == 1 {
-                    println!("\n[思考中...]");
-                } else {
-                    println!("[继续思考 (第 {step} 步)...]");
-                }
-            }
-            AgentEvent::ReasoningDelta(chunk) => {
-                if self.in_text {
-                    println!();
-                    self.in_text = false;
-                }
-                if !self.in_reasoning {
-                    print!("\x1b[90m[推理] ");
-                    self.in_reasoning = true;
-                }
-                print!("{chunk}");
-                let _ = io::stdout().flush();
-            }
-            AgentEvent::TextDelta(chunk) => {
-                if self.in_reasoning {
-                    println!("\x1b[0m");
-                    self.in_reasoning = false;
-                }
-                if !self.in_text {
-                    println!("\nAgent >");
-                    self.in_text = true;
-                }
-                print!("{chunk}");
-                let _ = io::stdout().flush();
-            }
-            AgentEvent::ToolCall { name, arguments } => {
-                self.close_streams();
-                println!("  -> 调用工具 {name}({})", compact_inline(arguments, 140));
-            }
-            AgentEvent::ToolResult { name, output } => {
-                self.close_streams();
-                match name {
-                    "edit_file" => {
-                        println!("  <- {name} 返回：");
-                        for line in output.lines() {
-                            println!("     {line}");
-                        }
-                    }
-                    "bash" | "grep" | "find_files" => {
-                        println!("  <- {name} 返回：");
-                        let lines: Vec<&str> = output.lines().collect();
-                        for line in lines.iter().take(8) {
-                            println!("     {line}");
-                        }
-                        if lines.len() > 8 {
-                            println!("     ... (共 {} 行，其余已折叠)", lines.len());
-                        }
-                    }
-                    _ => {
-                        println!("  <- {name} 返回：{}", preview_output(output));
-                    }
-                }
-            }
-            AgentEvent::TurnUsage {
-                usage,
-                context_window,
-            } => {
-                self.close_streams();
-                let pct = usage
-                    .prompt_tokens
-                    .saturating_mul(100)
-                    .checked_div(context_window)
-                    .unwrap_or(0);
-                if usage.cached_tokens > 0 {
-                    println!(
-                        "\x1b[90m[tokens: 输入 {} (缓存 {}) | 输出 {} | 窗口 {}/{} ({pct}%)]\x1b[0m",
-                        format_tokens(usage.prompt_tokens),
-                        format_tokens(usage.cached_tokens),
-                        format_tokens(usage.completion_tokens),
-                        format_tokens(usage.prompt_tokens),
-                        format_tokens(context_window),
-                    );
-                } else {
-                    println!(
-                        "\x1b[90m[tokens: 输入 {} | 输出 {} | 窗口 {}/{} ({pct}%)]\x1b[0m",
-                        format_tokens(usage.prompt_tokens),
-                        format_tokens(usage.completion_tokens),
-                        format_tokens(usage.prompt_tokens),
-                        format_tokens(context_window),
-                    );
-                }
-            }
-            AgentEvent::AutoPruned {
-                pruned_count,
-                saved_chars,
-            } => {
-                self.close_streams();
-                println!(
-                    "\x1b[90m[自动瘦身] 已折叠 {pruned_count} 条早期大工具输出（节省约 {saved_chars} 字符）\x1b[0m"
-                );
-            }
-            AgentEvent::AutoCompacted {
-                before_tokens,
-                after_tokens,
-                summarized_count,
-                kept_count,
-            } => {
-                self.close_streams();
-                println!(
-                    "\x1b[90m[自动压缩] 已摘要 {summarized_count} 条旧消息、保留 {kept_count} 条近期消息（{} -> {}）\x1b[0m",
-                    format_tokens(before_tokens),
-                    format_tokens(after_tokens),
-                );
-            }
-            AgentEvent::PasteArchived {
-                path,
-                line_count,
-                char_count,
-            } => {
-                self.close_streams();
-                println!(
-                    "\x1b[90m[大粘贴已归档] 共 {line_count} 行 / {char_count} 字符 -> {}（压缩后仍可按需回读）\x1b[0m",
-                    path.display()
-                );
-            }
-            AgentEvent::AssistantDone => {
-                self.close_streams();
-                println!();
-            }
-        }
-    }
-
-    fn close_streams(&mut self) {
-        if self.in_reasoning {
-            println!("\x1b[0m");
-            self.in_reasoning = false;
-        }
-        if self.in_text {
-            println!();
-            self.in_text = false;
-        }
-    }
-
-    fn finish_if_open(&mut self) {
-        self.close_streams();
-    }
-}
-
-fn format_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.2}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
-fn compact_inline(text: &str, max_bytes: usize) -> String {
-    let single_line = text.replace('\n', "\\n");
-    if single_line.len() <= max_bytes {
-        return single_line;
-    }
-    let cut = single_line.floor_char_boundary(max_bytes);
-    format!("{}...", &single_line[..cut])
-}
-
-/// 工具返回可能很长，在终端只打印精简摘要，完整内容会直接发给模型
-fn preview_output(output: &str) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    if lines.is_empty() {
-        return "(空)".to_string();
-    }
-
-    let first = compact_inline(lines[0].trim(), 80);
-    if lines.len() == 1 {
-        first
-    } else {
-        format!("共 {} 行（首行：{first}）", lines.len())
-    }
 }
