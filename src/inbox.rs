@@ -71,6 +71,14 @@ impl Inbox {
         items.drain(..ready).collect()
     }
 
+    /// 放回已取走、但没能得到答复的内容，仍排在最前面
+    pub fn put_back(&self, taken: Vec<Pending>) {
+        let mut items = self.lock();
+        for item in taken.into_iter().rev() {
+            items.push_front(item);
+        }
+    }
+
     pub fn has_ready(&self) -> bool {
         self.lock().front().is_some_and(|item| item.prompt.is_some())
     }

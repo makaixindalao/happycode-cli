@@ -10,6 +10,8 @@ use crate::inbox::Inbox;
 pub struct Draft {
     text: String,
     at: usize,
+    /// 已经提交过、又放回来等待确认的内容：直接回车应当原样发出
+    resubmit: bool,
 }
 
 impl From<String> for Draft {
@@ -17,7 +19,22 @@ impl From<String> for Draft {
         Self {
             at: text.len(),
             text,
+            resubmit: false,
         }
+    }
+}
+
+impl Draft {
+    /// 把提交过的内容放回来
+    pub fn returned(text: String) -> Self {
+        Self {
+            resubmit: true,
+            ..Self::from(text)
+        }
+    }
+
+    pub fn is_resubmit(&self) -> bool {
+        self.resubmit
     }
 }
 
@@ -31,15 +48,8 @@ impl Draft {
         self.text.split_at(self.at)
     }
 
-    /// 把没来得及处理的内容放回草稿之前，每条一行
-    pub fn restore(self, mut unsent: Vec<String>) -> Self {
-        if unsent.is_empty() {
-            return self;
-        }
-        if !self.is_empty() {
-            unsent.push(self.text);
-        }
-        Self::from(unsent.join("\n"))
+    pub fn into_text(self) -> String {
+        self.text
     }
 
     /// 在 `room` 列内显示光标附近的内容，返回可见文本与光标所在列
@@ -258,6 +268,10 @@ fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
                 0xc0.. => 2,
                 _ => 1,
             };
+            // U+0085 也是换行
+            if bytes.get(..len)? == [0xc2, 0x85] {
+                return Some((Key::Enter, len));
+            }
             let ch = std::str::from_utf8(bytes.get(..len)?)
                 .ok()
                 .and_then(|s| s.chars().next())
@@ -382,15 +396,5 @@ mod tests {
                 assert!(text.width() <= room && cursor <= room, "{room} {at} {text}");
             }
         }
-    }
-
-    #[test]
-    fn unsent_messages_return_to_the_draft_in_order() {
-        let draft = Draft::from("草稿".to_string());
-        assert_eq!(draft.clone().restore(Vec::new()), draft);
-        let restored = draft.restore(vec!["一".into(), "二".into()]);
-        assert_eq!(restored.split(), ("一\n二\n草稿", ""));
-        let only = Draft::default().restore(vec!["一".into()]);
-        assert_eq!(only.split(), ("一", ""));
     }
 }

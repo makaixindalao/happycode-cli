@@ -8,7 +8,8 @@ use std::fs;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-use super::{MAX_OUTPUT_BYTES, ToolBox, is_inside_git_dir, is_sensitive_secret_file};
+use super::{MAX_OUTPUT_BYTES, ToolBox, is_inside_git_dir};
+use crate::project::is_secret_file;
 
 /// 搜索结果条数、单文件体积与单行显示上限
 const MAX_FIND_RESULTS: usize = 200;
@@ -60,6 +61,7 @@ impl ToolBox {
     pub(super) fn exec_find_files(
         &self,
         arguments_json: &str,
+        may_include: &(dyn Fn(&str) -> bool + Sync),
         cancel: &CancellationToken,
     ) -> Result<String> {
         let args: FindFilesArgs =
@@ -77,7 +79,7 @@ impl ToolBox {
             .compile_matcher();
 
         let raw_path = args.path.as_deref().unwrap_or(".");
-        let search_root = self.resolve_safe_path(raw_path)?;
+        let search_root = self.resolve_safe_read_path(raw_path)?;
         if !search_root.is_dir() {
             bail!("目标路径不是目录: {raw_path}");
         }
@@ -93,6 +95,7 @@ impl ToolBox {
         let mut out = String::new();
         let mut count = 0usize;
         let mut truncated = false;
+        let mut skipped = 0usize;
 
         for entry in walker.build() {
             if cancel.is_cancelled() {
@@ -109,7 +112,7 @@ impl ToolBox {
             }
 
             let path = entry.path();
-            if is_inside_git_dir(path, &self.root) || is_sensitive_secret_file(path) {
+            if is_inside_git_dir(path, &self.root) || is_secret_file(path) {
                 continue;
             }
 
@@ -120,6 +123,11 @@ impl ToolBox {
             }
 
             let rel_display = self.display_relative(path);
+            let perm_target = self.permission_target_for_path(path);
+            if !may_include(&perm_target) {
+                skipped += 1;
+                continue;
+            }
             let extra_len = rel_display.len() + usize::from(!out.is_empty());
             if count >= MAX_FIND_RESULTS
                 || (!out.is_empty() && out.len() + extra_len > MAX_OUTPUT_BYTES)
@@ -136,7 +144,7 @@ impl ToolBox {
         }
 
         if count == 0 {
-            return Ok(format!("未找到匹配 \"{pattern}\" 的文件"));
+            return Ok(format!("未找到匹配 \"{pattern}\" 的文件{}", skipped_note(skipped)));
         }
 
         if truncated {
@@ -144,6 +152,7 @@ impl ToolBox {
                 "\n... (匹配结果已截断，仅显示前 {count} 个；请使用更具体的 pattern 或 path 缩小范围)"
             ));
         }
+        out.push_str(&skipped_note(skipped));
 
         Ok(out)
     }
@@ -151,6 +160,7 @@ impl ToolBox {
     pub(super) fn exec_grep(
         &self,
         arguments_json: &str,
+        may_include: &(dyn Fn(&str) -> bool + Sync),
         cancel: &CancellationToken,
     ) -> Result<String> {
         let args: GrepArgs =
@@ -186,6 +196,7 @@ impl ToolBox {
         let search_target = self.resolve_safe_read_path(raw_path)?;
 
         let mut state = GrepState::new();
+        let mut skipped = 0usize;
 
         if search_target.is_file() {
             let rel_to_root = search_target
@@ -194,7 +205,9 @@ impl ToolBox {
             let allowed_by_glob = glob_matcher.as_ref().is_none_or(|m| {
                 matches_glob(m, Path::new(""), rel_to_root, search_target.file_name())
             });
-            if allowed_by_glob {
+            if !may_include(&self.permission_target_for_path(&search_target)) {
+                skipped += 1;
+            } else if allowed_by_glob {
                 self.grep_file(&search_target, &regex, &mut state);
             }
         } else if search_target.is_dir() {
@@ -224,7 +237,7 @@ impl ToolBox {
                 }
 
                 let path = entry.path();
-                if is_inside_git_dir(path, &self.root) || is_sensitive_secret_file(path) {
+                if is_inside_git_dir(path, &self.root) || is_secret_file(path) {
                     continue;
                 }
 
@@ -236,6 +249,10 @@ impl ToolBox {
                     }
                 }
 
+                if !may_include(&self.permission_target_for_path(path)) {
+                    skipped += 1;
+                    continue;
+                }
                 self.grep_file(path, &regex, &mut state);
             }
         } else {
@@ -243,7 +260,7 @@ impl ToolBox {
         }
 
         if state.match_count == 0 {
-            return Ok(format!("未找到匹配 \"{}\" 的内容", args.pattern));
+            return Ok(format!("未找到匹配 \"{}\" 的内容{}", args.pattern, skipped_note(skipped)));
         }
 
         if state.truncated_by_matches {
@@ -256,6 +273,7 @@ impl ToolBox {
                 state.match_count
             ));
         }
+        state.out.push_str(&skipped_note(skipped));
 
         Ok(state.out)
     }
@@ -317,6 +335,14 @@ impl ToolBox {
             state.out.push_str(&formatted);
             state.match_count += 1;
         }
+    }
+}
+
+/// 说明结果不完整，避免模型把「没搜到」当成「不存在」
+fn skipped_note(skipped: usize) -> String {
+    match skipped {
+        0 => String::new(),
+        _ => format!("\n... (有 {skipped} 个文件因权限规则未包含在内)"),
     }
 }
 

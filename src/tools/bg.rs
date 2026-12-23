@@ -313,6 +313,12 @@ impl BgManager {
 
 impl Drop for BgManager {
     fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+impl BgManager {
+    pub(super) fn stop_all(&self) {
         let states: Vec<Arc<BgTaskState>> = {
             let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
             tasks.values().cloned().collect()

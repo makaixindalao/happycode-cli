@@ -12,14 +12,26 @@
 //!   - 命中规则时直接覆盖当前模式结果（既可收紧也可按需放宽，如为 Plan 放行只读 `git status *`）
 //! - 会话级动态放行（交互审批选 `a`）：
 //!   - 仅当静态策略判定为 `ask` 时生效，绝不绕过任何 `deny` 规则
+//!
+//! 同一层里多条规则命中时，写法越具体的越优先（完整字面量 > 通配符 > `*`）；
+//! 但针对具体工具的规则更严格时，不会被类别规则放宽。
+//!
+//! Shell 命令先由 [`crate::shell`] 解析：允许规则只认命令本身的写法，禁止与询问规则还会对照
+//! 实际运行的命令（如 `/bin/rm`、`sudo rm`、`$(rm …)`）。解析不了时，只要配置了具体的禁止规则就询问
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::shell::Script;
+
 /// Plan 模式下默认允许写入/编辑的计划文档匹配模式
 pub const PLAN_GLOB_PATTERN: &str = ".happycode/plans/*.md";
+/// 主项目记忆目录的规范虚拟目标前缀（用于权限引擎与规则匹配）
+pub const MEMORY_TARGET_PREFIX: &str = "@memory/";
+/// 外部只读兼容记忆（Claude / Codex / Gemini）的规范虚拟目标前缀
+pub const MEMORY_EXT_TARGET_PREFIX: &str = "@memory-ext/";
 
 /// 权限模式：仅保留 OpenCode 风格的 `build`（默认）与 `plan`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
@@ -100,12 +112,76 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+/// 会话放行的范围
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantScope {
+    /// 只放行完全相同的内容；其中的 `*` 只是普通字符
+    Exact(String),
+    /// 放行匹配通配符模式的一类操作
+    Pattern(String),
+}
+
+impl fmt::Display for GrantScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact(text) => write!(f, "仅 {text}"),
+            Self::Pattern(pattern) => f.write_str(pattern),
+        }
+    }
+}
+
 /// 会话级动态放行记录（用于 `/mode` 展示与运行时匹配）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionGrant {
     pub mode: AgentMode,
-    pub key: String,
-    pub pattern: String,
+    pub key: &'static str,
+    pub scope: GrantScope,
+}
+
+/// 使某个目标需要询问的一条规则
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AskingRule<'a> {
+    key: &'static str,
+    /// 写在这个工具自己的名下，而不是类别或 `*`
+    names_tool: bool,
+    pattern: &'a str,
+}
+
+impl SessionGrant {
+    /// 放行相当于把触发询问的规则临时改为允许：这条规则与比它更宽的规则不再询问，
+    /// 更具体的，以及管着别的内容的规则（如放行 `git push *` 之后的 `*--force*`）仍然有效
+    fn relaxes(&self, rule: &AskingRule<'_>, path_mode: bool) -> bool {
+        // 单独为某个工具写的规则，不因放行整个类别而失效；放行记忆目录时与用哪个工具无关
+        if rule.names_tool && self.key != rule.key && self.key != "memory" {
+            return false;
+        }
+        match &self.scope {
+            GrantScope::Exact(_) => true,
+            GrantScope::Pattern(granted) => {
+                // 把放行范围当作目标来匹配，判断规则是否更宽。`**` 可跨任意多层或 0 层目录，
+                // 单个 `*` 包不住，分别用展开多段与折叠 0 段的样本检验；`?` 只代表一个字符，不能这样判断
+                is_catch_all(rule.pattern)
+                    || granted == rule.pattern
+                    || (!rule.pattern.contains('?')
+                        && if path_mode && granted.contains("**") {
+                            let segments = rule.pattern.matches('/').count() + 2;
+                            let deep = granted.replace("**", &vec!["*"; segments].join("/"));
+                            let mut collapsed = granted.clone();
+                            while collapsed.contains("/**/") {
+                                collapsed = collapsed.replace("/**/", "/");
+                            }
+                            let shallow = collapsed
+                                .strip_prefix("**/")
+                                .unwrap_or(&collapsed)
+                                .replace("**", "*");
+                            matches_any(rule.pattern, &[deep], true)
+                                && matches_any(rule.pattern, &[shallow], true)
+                        } else {
+                            matches_any(rule.pattern, std::slice::from_ref(granted), path_mode)
+                        })
+            }
+        }
+    }
 }
 
 /// 单层权限规则集：key 为工具类别或具体工具名（或 `*`），value 为 `pattern -> action`
@@ -170,15 +246,26 @@ impl PermissionEngine {
     ///   - `bg_kill`：后台任务 ID
     ///   - `spawn_subagent`：子代理角色（`research` / `worker`）
     pub fn evaluate(&self, mode: AgentMode, tool_name: &str, target: &str) -> PermissionAction {
-        let static_action = self.evaluate_static(mode, tool_name, target);
-        if static_action != PermissionAction::Ask {
-            return static_action;
-        }
-
-        if self.matches_session_grant(mode, tool_name, target) {
+        let (action, granted) = if is_bash_tool(tool_name) {
+            let verdict = self.judge_shell(mode, tool_name, target);
+            let granted = || self.grants_cover(mode, tool_name, target, &verdict);
+            (
+                verdict.action,
+                verdict.action == PermissionAction::Ask && granted(),
+            )
+        } else {
+            let target = [normalize_target(tool_name, target)];
+            let verdict = self.judge(mode, tool_name, &target);
+            let granted = || self.granted(mode, tool_name, &target);
+            (
+                verdict.action,
+                verdict.action == PermissionAction::Ask && granted(),
+            )
+        };
+        if granted {
             PermissionAction::Allow
         } else {
-            PermissionAction::Ask
+            action
         }
     }
 
@@ -190,30 +277,59 @@ impl PermissionEngine {
         target: &str,
     ) -> PermissionAction {
         if is_bash_tool(tool_name) {
-            return self.evaluate_bash_static(mode, tool_name, target);
+            return self.judge_shell(mode, tool_name, target).action;
         }
-
-        let path_mode = is_path_tool(tool_name);
-        let normalized_target = if path_mode {
-            normalize_rel_path(target)
-        } else {
-            target.trim().to_string()
-        };
-        self.evaluate_single_static(mode, tool_name, &normalized_target, path_mode)
+        let target = normalize_target(tool_name, target);
+        self.judge(mode, tool_name, &[target]).action
     }
 
-    /// 记录一次会话级同类放行（审批选择 `a` 后调用）
-    pub fn grant_session(&mut self, mode: AgentMode, tool_name: &str, pattern: impl Into<String>) {
-        let key = grant_key_for_tool(tool_name).to_string();
-        let pattern = pattern.into();
-        if self
-            .session_grants
-            .iter()
-            .any(|g| g.mode == mode && g.key == key && g.pattern == pattern)
-        {
-            return;
+    /// 记录一次会话级放行，键与范围由 `suggest_session_grant` 给出
+    pub fn grant_session(&mut self, mode: AgentMode, key: &'static str, scope: GrantScope) {
+        let grant = SessionGrant { mode, key, scope };
+        if !self.session_grants.contains(&grant) {
+            self.session_grants.push(grant);
         }
-        self.session_grants.push(SessionGrant { mode, key, pattern });
+    }
+
+    /// 已获准执行的读取类工具，能否把其中某个文件交给模型。
+    /// 搜索只对 `searched` 整体裁决过一次，单个文件的规则更严格时须跳过
+    pub fn may_include(
+        &self,
+        mode: AgentMode,
+        tool_name: &str,
+        searched: &str,
+        path: &str,
+    ) -> bool {
+        let searched = [normalize_rel_path(searched)];
+        // 规则要求询问而仍在执行，说明用户同意过（这一次，或本会话）
+        let approved = self.judge(mode, tool_name, &searched).action == PermissionAction::Ask;
+        let searched_asks = if approved {
+            self.asking_rules(mode, tool_name, &searched)
+        } else {
+            Vec::new()
+        };
+        let path_norm = [normalize_rel_path(path)];
+        let allows = |reader: &str| match self.evaluate(mode, reader, path) {
+            PermissionAction::Allow => true,
+            PermissionAction::Deny => false,
+            PermissionAction::Ask => {
+                let mut specific = self
+                    .asking_rules(mode, reader, &path_norm)
+                    .into_iter()
+                    .filter(|rule| !is_catch_all(rule.pattern))
+                    .peekable();
+                if specific.peek().is_some() {
+                    // 同意搜索不等于同意读取写明要询问的文件，除非搜索正是因同一批规则而询问的
+                    specific.all(|rule| searched_asks.contains(&rule))
+                } else {
+                    // 笼统的 `read_file = "ask"` 不算：搜索已经按自己的规则裁决过，
+                    // 不能因此变得什么都搜不到
+                    approved || reader != tool_name
+                }
+            }
+        };
+        // 搜索结果带有文件内容，等同于读取
+        allows(tool_name) && (tool_name != "grep" || allows("read_file"))
     }
 
     /// 清空全部会话级动态放行（`/clear` 开启新会话时调用）
@@ -229,30 +345,51 @@ impl PermissionEngine {
             .collect()
     }
 
-    /// 生成审批提示中展示的「本会话同类放行」建议规则，返回 `(显示键, 匹配模式)`
-    pub fn suggest_session_grant(&self, tool_name: &str, target: &str) -> (String, String) {
-        let key = grant_key_for_tool(tool_name).to_string();
-        let pattern = match key.as_str() {
-            "bash" | "bash_bg" => suggest_bash_grant_pattern(target),
-            "edit" => {
-                let norm = normalize_rel_path(target);
-                if is_plan_file_path(&norm) {
-                    PLAN_GLOB_PATTERN.to_string()
-                } else {
-                    "*".to_string()
-                }
+    /// 审批时选「本会话放行」会放行的范围，返回 `(键, 范围)`。
+    /// 从宽到窄尝试，取第一个确实能放行当前这一次的
+    pub fn suggest_session_grant(
+        &self,
+        mode: AgentMode,
+        tool_name: &str,
+        target: &str,
+    ) -> (&'static str, GrantScope) {
+        let keys = grant_keys(tool_name, target);
+        let everything = || GrantScope::Pattern("*".to_string());
+        let this_one = normalize_target(tool_name, target);
+        let usual = match keys[0] {
+            "bash" | "bash_bg" => suggest_bash_grant(target),
+            "memory" if is_writable_memory_target(target) => {
+                GrantScope::Pattern(format!("{MEMORY_TARGET_PREFIX}**"))
             }
-            "task" => {
-                let role = target.trim().to_ascii_lowercase();
-                if role.is_empty() {
-                    "*".to_string()
-                } else {
-                    role
-                }
+            "memory" => GrantScope::Pattern(format!("{MEMORY_EXT_TARGET_PREFIX}**")),
+            "edit" if is_plan_file_path(target) => {
+                GrantScope::Pattern(PLAN_GLOB_PATTERN.to_string())
             }
-            _ => "*".to_string(),
+            "task" => match target.trim().to_ascii_lowercase() {
+                role if role.is_empty() => everything(),
+                role => GrantScope::Exact(role),
+            },
+            _ => everything(),
         };
-        (key, pattern)
+        let mut scopes = vec![usual];
+        if !is_bash_tool(tool_name) {
+            let rule = self.judge(mode, tool_name, std::slice::from_ref(&this_one));
+            scopes.extend(
+                rule.pattern
+                    .map(|pattern| GrantScope::Pattern(pattern.to_string())),
+            );
+        }
+        scopes.push(GrantScope::Exact(this_one.clone()));
+        for scope in scopes {
+            for &key in &keys {
+                let mut after = self.clone();
+                after.grant_session(mode, key, scope.clone());
+                if after.evaluate(mode, tool_name, target) == PermissionAction::Allow {
+                    return (key, scope);
+                }
+            }
+        }
+        (keys[0], GrantScope::Exact(this_one))
     }
 
     /// 判断某工具在指定模式下是否被彻底禁用（没有任何路径/命令/角色可能被放行或审批）。
@@ -269,11 +406,13 @@ impl PermissionEngine {
             return false;
         }
 
-        // 检查内置特例（Plan 模式的计划文件与 research 子代理）是否仍处于非 Deny 状态
+        // 检查内置特例（Plan 模式的计划文件、项目记忆文件与 research 子代理）是否仍处于非 Deny 状态
         match tool_name {
             "write_file" | "edit_file"
                 if self.evaluate_static(mode, tool_name, ".happycode/plans/__probe__.md")
-                    != PermissionAction::Deny =>
+                    != PermissionAction::Deny
+                    || self.evaluate_static(mode, tool_name, "@memory/__probe__.md")
+                        != PermissionAction::Deny =>
             {
                 return false;
             }
@@ -319,15 +458,30 @@ impl PermissionEngine {
                 edit_plan.as_str()
             )
         };
-        rows.push(("read".to_string(), self.evaluate(mode, "read_file", "src/main.rs").as_str().to_string()));
+        rows.push((
+            "read".to_string(),
+            self.evaluate(mode, "read_file", "src/main.rs")
+                .as_str()
+                .to_string(),
+        ));
         rows.push(("edit".to_string(), edit_desc));
+        let mem_read = self.evaluate(mode, "read_file", "@memory/note.md");
+        let mem_write = self.evaluate(mode, "write_file", "@memory/note.md");
+        let mem_desc = if mem_read == mem_write {
+            mem_write.as_str().to_string()
+        } else {
+            format!("读 {} · 写 {}", mem_read.as_str(), mem_write.as_str())
+        };
+        rows.push(("memory".to_string(), mem_desc));
         rows.push((
             "bash".to_string(),
             describe_category_summary(self, mode, "bash", "__other__"),
         ));
         rows.push((
             "bash_bg".to_string(),
-            self.evaluate(mode, "bash_bg", "__other__").as_str().to_string(),
+            self.evaluate(mode, "bash_bg", "__other__")
+                .as_str()
+                .to_string(),
         ));
         rows.push((
             "bg_kill".to_string(),
@@ -337,7 +491,11 @@ impl PermissionEngine {
         let worker = self.evaluate(mode, "spawn_subagent", "worker");
         rows.push((
             "task".to_string(),
-            format!("research {} · worker {}", research.as_str(), worker.as_str()),
+            format!(
+                "research {} · worker {}",
+                research.as_str(),
+                worker.as_str()
+            ),
         ));
         rows
     }
@@ -349,127 +507,216 @@ impl PermissionEngine {
         }
     }
 
-    fn evaluate_single_static(
-        &self,
-        mode: AgentMode,
-        tool_name: &str,
-        target: &str,
-        path_mode: bool,
-    ) -> PermissionAction {
+    /// 按各层规则裁决一个目标；`spellings` 是同一目标的几种写法，规则命中任意一种即可
+    fn judge(&self, mode: AgentMode, tool_name: &str, spellings: &[String]) -> Verdict<'_> {
+        let path_mode = is_path_tool(tool_name);
+        let target = spellings.first().map_or("", String::as_str);
         let base = builtin_default(mode, tool_name, target);
-        let global = eval_ruleset(&self.config.global, tool_name, target, path_mode);
-        let after_global = match (mode, global) {
-            (_, None) => base,
-            (AgentMode::Build, Some(g)) => g,
-            (AgentMode::Plan, Some(g)) => base.strictest(g),
+        let global = eval_ruleset(&self.config.global, tool_name, spellings, path_mode);
+        let own = eval_ruleset(self.mode_ruleset(mode), tool_name, spellings, path_mode);
+        // Plan 默认禁止后台命令：针对 `bash` 的规则只能收紧它，放宽须写明 `bash_bg`
+        let own = own.map(|verdict| match (mode, tool_name) {
+            (AgentMode::Plan, "bash_bg") => verdict.tightened(verdict.named.unwrap_or(base)),
+            _ => verdict,
+        });
+        let inherited = || match (mode, global) {
+            (_, None) => Verdict::unspecific(base),
+            (AgentMode::Build, Some(verdict)) => verdict,
+            (AgentMode::Plan, Some(verdict)) => verdict.tightened(base),
         };
-        let mode_override = eval_ruleset(self.mode_ruleset(mode), tool_name, target, path_mode);
-        mode_override.unwrap_or(after_global)
+        own.unwrap_or_else(inherited)
     }
 
-    /// 评估 `bash` / `bash_bg` 命令权限：
-    /// 1. 先检查整条命令与拆分后的每个子命令，任一命中 `deny` 即返回 `deny`；
-    /// 2. 对存在未加引号的输出重定向或命令替换的命令，禁止仅靠前缀白名单（非 `*` 规则）自动放行，
-    ///    防止 `git status > src/main.rs` 或 `git status $(rm -rf /)` 绕过限制；
-    /// 3. 复合命令取全部子命令中最严格的结果（`deny > ask > allow`）。
-    fn evaluate_bash_static(
+    /// 裁决一条 Shell 命令行：取其中全部命令的最严格结果（`deny > ask > allow`），
+    /// 并记下询问是由哪些命令引起的
+    fn judge_shell(&self, mode: AgentMode, tool_name: &str, command: &str) -> ShellVerdict {
+        let command = command.trim();
+        let script = Script::parse(command);
+        let judge = |spellings: &[String]| self.judge(mode, tool_name, spellings);
+        let mut verdict = ShellVerdict {
+            action: PermissionAction::Allow,
+            asks: Vec::new(),
+            asks_whole: false,
+        };
+        let mut used = Vec::new();
+        let mut apply = |rule: Verdict<'_>, spellings: Vec<String>| {
+            verdict.action = verdict.action.strictest(rule.action);
+            if rule.action == PermissionAction::Ask {
+                verdict.asks.push(spellings);
+            }
+        };
+
+        for (invocation, delegated) in (script.commands.iter().map(|command| (command, false)))
+            .chain(script.delegated.iter().map(|command| (command, true)))
+        {
+            // 允许规则只认命令本身的写法；由别的程序代为运行的命令，写出来的那条已经裁决过，
+            // 这里只看有没有针对它的禁止或询问
+            let written = judge(&invocation.spellings());
+            if !delegated || written.rank.is_specific {
+                used.extend(written.pattern);
+                apply(written, invocation.spellings());
+            }
+            // 换个目录或大小写仍是同一个程序，除非用户为原写法写了更具体的规则
+            let generic = judge(&invocation.generic_spellings());
+            if generic.rank.is_specific && generic.rank >= written.rank {
+                used.extend(generic.pattern);
+                apply(generic, invocation.generic_spellings());
+            }
+        }
+
+        // 针对整条命令的规则（如 `* | sh`）只用来收紧：放行 `git *` 不等于放行 `git status && rm …`
+        let whole = judge(&[command.to_string()]);
+        let spans_commands = whole
+            .pattern
+            .is_some_and(|pattern| !used.contains(&pattern));
+        if script.commands.is_empty()
+            || whole.action == PermissionAction::Deny
+            || (whole.rank.is_specific && spans_commands)
+        {
+            verdict.ask_whole(whole.action);
+        }
+        if !script.plain {
+            // 重定向、命令替换等可能做命令名之外的事，不能靠某条允许规则放行，按兜底策略处理
+            verdict.ask_whole(judge(&["__happycode_unsafe_probe__".to_string()]).action);
+        }
+        if !script.resolved && self.restricts_specific_commands(mode, tool_name) {
+            verdict.ask_whole(PermissionAction::Ask);
+        }
+        verdict
+    }
+
+    /// 是否配置了针对具体命令的禁止或询问规则
+    fn restricts_specific_commands(&self, mode: AgentMode, tool_name: &str) -> bool {
+        let (exact_key, category_key) = tool_permission_keys(tool_name);
+        [&self.config.global, self.mode_ruleset(mode)]
+            .into_iter()
+            .flat_map(|ruleset| [exact_key, category_key, "*"].map(|key| ruleset.entries.get(key)))
+            .flatten()
+            .flatten()
+            .any(|(pattern, action)| *action != PermissionAction::Allow && !is_catch_all(pattern))
+    }
+
+    /// 本会话的放行是否覆盖了一条命令行里每一处需要询问的地方
+    fn grants_cover(
         &self,
         mode: AgentMode,
         tool_name: &str,
         command: &str,
-    ) -> PermissionAction {
-        let trimmed = command.trim();
-        if trimmed.is_empty() {
-            return self.evaluate_single_static(mode, tool_name, "", false);
-        }
+        verdict: &ShellVerdict,
+    ) -> bool {
+        let command = GrantScope::Exact(command.trim().to_string());
+        let mut asks = verdict.asks.iter();
+        self.grants(mode, tool_name, "")
+            .any(|grant| grant.scope == command)
+            || (!verdict.asks_whole && asks.all(|asked| self.granted(mode, tool_name, asked)))
+    }
 
-        let whole_action = self.evaluate_single_static(mode, tool_name, trimmed, false);
-        if whole_action == PermissionAction::Deny {
-            return PermissionAction::Deny;
-        }
+    /// 本会话的放行是否覆盖了这个目标，并放宽了要求询问它的每一条规则
+    fn granted(&self, mode: AgentMode, tool_name: &str, spellings: &[String]) -> bool {
+        let path_mode = is_path_tool(tool_name);
+        let covers = |grant: &&SessionGrant| match &grant.scope {
+            GrantScope::Exact(text) => spellings.contains(text),
+            GrantScope::Pattern(pattern) => matches_any(pattern, spellings, path_mode),
+        };
+        let grants = self.grants(
+            mode,
+            tool_name,
+            spellings.first().map_or("", String::as_str),
+        );
+        let grants: Vec<_> = grants.filter(covers).collect();
+        let relaxed =
+            |rule: &AskingRule<'_>| grants.iter().any(|grant| grant.relaxes(rule, path_mode));
+        !grants.is_empty()
+            && self
+                .asking_rules(mode, tool_name, spellings)
+                .iter()
+                .all(relaxed)
+    }
 
-        let parsed = parse_shell_command(trimmed);
-        let mut combined = PermissionAction::Allow;
-
-        if parsed.subcommands.is_empty() {
-            combined = whole_action;
-        } else {
-            for sub in &parsed.subcommands {
-                let sub_action = self.evaluate_single_static(mode, tool_name, sub, false);
-                combined = combined.strictest(sub_action);
-                if combined == PermissionAction::Deny {
-                    return PermissionAction::Deny;
+    /// 命中这个目标的全部生效询问规则，不只是胜出的那条；分模式有规则命中时覆盖全局规则，
+    /// 由内置默认要求询问时为空
+    fn asking_rules(
+        &self,
+        mode: AgentMode,
+        tool_name: &str,
+        spellings: &[String],
+    ) -> Vec<AskingRule<'_>> {
+        let path_mode = is_path_tool(tool_name);
+        // 与 `judge` 一致：分模式规则集有任意规则命中时整体取代全局规则
+        let ruleset = match eval_ruleset(self.mode_ruleset(mode), tool_name, spellings, path_mode) {
+            Some(_) => self.mode_ruleset(mode),
+            None => &self.config.global,
+        };
+        let (exact_key, category_key) = tool_permission_keys(tool_name);
+        let target = spellings.first().map_or("", String::as_str);
+        let memory_key = (path_mode && is_memory_target(target)).then_some("memory");
+        let keys = [
+            Some(exact_key),
+            Some(category_key).filter(|key| *key != exact_key),
+            Some("*"),
+        ];
+        let mut found = Vec::new();
+        for key in memory_key.into_iter().chain(keys.into_iter().flatten()) {
+            let matching: Vec<_> = ruleset
+                .entries
+                .get(key)
+                .into_iter()
+                .flatten()
+                .filter(|(pattern, _)| matches_any(pattern, spellings, path_mode))
+                .collect();
+            let best_allow = matching
+                .iter()
+                .filter(|(_, action)| *action == PermissionAction::Allow)
+                .map(|(pattern, _)| pattern_rank(pattern))
+                .max();
+            for (pattern, action) in matching {
+                if *action == PermissionAction::Ask
+                    && best_allow.is_none_or(|allow| pattern_rank(pattern) >= allow)
+                {
+                    found.push(AskingRule {
+                        key,
+                        names_tool: key == exact_key,
+                        pattern,
+                    });
                 }
             }
         }
-
-        // 若整条命令本身有更严格的显式规则（例如针对整条命令的 ask），同样纳入最严格值
-        if parsed.subcommands.len() <= 1 {
-            combined = combined.strictest(whole_action);
-        }
-
-        if parsed.has_unsafe_syntax && combined == PermissionAction::Allow {
-            // 若通配默认规则本身就是 allow（例如默认 build 模式），仍允许正常重定向与管道；
-            // 仅当默认策略并非 allow、只是被前缀白名单放行时，收紧回默认策略（通常是 ask）
-            let wildcard_fallback =
-                self.evaluate_single_static(mode, tool_name, "__happycode_unsafe_probe__", false);
-            if wildcard_fallback != PermissionAction::Allow {
-                return wildcard_fallback;
-            }
-        }
-
-        combined
+        found
     }
 
-    fn matches_session_grant(&self, mode: AgentMode, tool_name: &str, target: &str) -> bool {
-        let (exact_key, category_key) = tool_permission_keys(tool_name);
-        let is_bash = is_bash_tool(tool_name);
-        let path_mode = is_path_tool(tool_name);
-
-        let matching_grants: Vec<&SessionGrant> = self
-            .session_grants
+    fn grants(
+        &self,
+        mode: AgentMode,
+        tool_name: &str,
+        target: &str,
+    ) -> impl Iterator<Item = &SessionGrant> {
+        let keys = grant_keys(tool_name, target);
+        self.session_grants
             .iter()
-            .filter(|g| g.mode == mode && (g.key == exact_key || g.key == category_key || g.key == "*"))
-            .collect();
+            .filter(move |grant| grant.mode == mode && keys.contains(&grant.key))
+    }
+}
 
-        if matching_grants.is_empty() {
-            return false;
-        }
+/// 一条 Shell 命令行的裁决
+struct ShellVerdict {
+    action: PermissionAction,
+    /// 需要用户同意的各条命令，每条带几种写法；本会话的放行须逐条覆盖
+    asks: Vec<Vec<String>>,
+    /// 需要询问的是命令行整体，只有放行过完全相同的一条才算数
+    asks_whole: bool,
+}
 
-        if is_bash {
-            let trimmed = target.trim();
-            // 精确匹配整条命令的授权（例如复合命令或高危命令只授精确值）
-            if matching_grants
-                .iter()
-                .any(|g| g.pattern == trimmed || g.pattern == "*")
-            {
-                return true;
-            }
-            let parsed = parse_shell_command(trimmed);
-            if parsed.has_unsafe_syntax || parsed.subcommands.is_empty() {
-                return false;
-            }
-            // 所有子命令都必须已获授权（静态 Allow 或命中会话放行）
-            return parsed.subcommands.iter().all(|sub| {
-                self.evaluate_single_static(mode, tool_name, sub, false) == PermissionAction::Allow
-                    || matching_grants
-                        .iter()
-                        .any(|g| wildcard_match_cmd(&g.pattern, sub))
-            });
-        }
+impl ShellVerdict {
+    fn ask_whole(&mut self, action: PermissionAction) {
+        self.action = self.action.strictest(action);
+        self.asks_whole |= action == PermissionAction::Ask;
+    }
+}
 
-        let norm = if path_mode {
-            normalize_rel_path(target)
-        } else {
-            target.trim().to_string()
-        };
-        matching_grants.iter().any(|g| {
-            if path_mode {
-                wildcard_match_path(&g.pattern, &norm)
-            } else {
-                wildcard_match_cmd(&g.pattern, &norm)
-            }
-        })
+fn normalize_target(tool_name: &str, target: &str) -> String {
+    match is_path_tool(tool_name) {
+        true => normalize_rel_path(target),
+        false => target.trim().to_string(),
     }
 }
 
@@ -498,6 +745,24 @@ pub fn normalize_rel_path(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// 判断规整后的虚拟目标是否指向项目记忆或外部兼容记忆
+pub fn is_memory_target(target: &str) -> bool {
+    let norm = normalize_rel_path(target);
+    norm == "@memory"
+        || norm.starts_with(MEMORY_TARGET_PREFIX)
+        || norm == "@memory-ext"
+        || norm.starts_with(MEMORY_EXT_TARGET_PREFIX)
+}
+
+/// 判断规整后的虚拟目标是否指向主项目可写记忆文件（`@memory/*.md`）
+pub fn is_writable_memory_target(target: &str) -> bool {
+    let norm = normalize_rel_path(target);
+    let Some(rest) = norm.strip_prefix(MEMORY_TARGET_PREFIX) else {
+        return false;
+    };
+    !rest.is_empty() && rest.ends_with(".md")
+}
+
 /// 返回工具的 `(精确键, 类别键)` 映射
 pub fn tool_permission_keys(tool_name: &str) -> (&'static str, &'static str) {
     match tool_name {
@@ -516,15 +781,16 @@ pub fn tool_permission_keys(tool_name: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn grant_key_for_tool(tool_name: &str) -> &'static str {
-    match tool_name {
-        "write_file" | "edit_file" => "edit",
-        "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" => "read",
-        "bash" => "bash",
-        "bash_bg" => "bash_bg",
-        "bg_kill" => "bg_kill",
-        "spawn_subagent" => "task",
-        _ => "unknown",
+/// 放行可以记在哪些键下，由宽到窄；前台与后台命令分别放行，记忆目录不随其他文件放行
+fn grant_keys(tool_name: &str, target: &str) -> Vec<&'static str> {
+    let (exact_key, category_key) = tool_permission_keys(tool_name);
+    if is_path_tool(tool_name) && is_memory_target(target) {
+        return vec!["memory"];
+    }
+    if is_bash_tool(tool_name) {
+        vec![exact_key]
+    } else {
+        vec![category_key, exact_key]
     }
 }
 
@@ -548,7 +814,7 @@ fn builtin_default(mode: AgentMode, tool_name: &str, target: &str) -> Permission
                 PermissionAction::Allow
             }
             "write_file" | "edit_file" => {
-                if is_plan_file_path(target) {
+                if is_plan_file_path(target) || is_writable_memory_target(target) {
                     PermissionAction::Allow
                 } else {
                     PermissionAction::Deny
@@ -568,82 +834,127 @@ fn builtin_default(mode: AgentMode, tool_name: &str, target: &str) -> Permission
     }
 }
 
-/// 在单层规则集中按「最高具体度优先（精确 > 类别 > `*`；同分取更严格）」匹配目标
-fn eval_ruleset(
-    ruleset: &PermissionRuleset,
-    tool_name: &str,
-    target: &str,
-    path_mode: bool,
-) -> Option<PermissionAction> {
-    let (exact_key, category_key) = tool_permission_keys(tool_name);
-    let mut best: Option<(MatchRank, PermissionAction)> = None;
-
-    let mut consider = |key: &str, key_priority: u8| {
-        let Some(rules) = ruleset.entries.get(key) else {
-            return;
-        };
-        for (pattern, action) in rules {
-            let matched = if path_mode {
-                wildcard_match_path(pattern, target)
-            } else {
-                wildcard_match_cmd(pattern, target)
-            };
-            if !matched {
-                continue;
-            }
-            let rank = pattern_rank(pattern, key_priority);
-            match best {
-                None => best = Some((rank, *action)),
-                Some((best_rank, best_action)) => {
-                    if rank > best_rank {
-                        best = Some((rank, *action));
-                    } else if rank == best_rank {
-                        best = Some((best_rank, best_action.strictest(*action)));
-                    }
-                }
-            }
-        }
-    };
-
-    consider(exact_key, 2);
-    if category_key != exact_key {
-        consider(category_key, 1);
-    }
-    consider("*", 0);
-
-    best.map(|(_, action)| action)
+/// 一层或几层规则的裁决
+#[derive(Debug, Clone, Copy)]
+struct Verdict<'a> {
+    action: PermissionAction,
+    /// 胜出规则的具体程度与写法；由内置默认得出时没有写法
+    rank: MatchRank,
+    pattern: Option<&'a str>,
+    /// 只看写明这个工具名的规则（不看类别与 `*`）会得出的动作
+    named: Option<PermissionAction>,
 }
 
+impl Verdict<'_> {
+    fn unspecific(action: PermissionAction) -> Self {
+        Self {
+            action,
+            rank: pattern_rank("*"),
+            pattern: None,
+            named: None,
+        }
+    }
+
+    /// 与另一个动作取更严格的
+    fn tightened(self, other: PermissionAction) -> Self {
+        Self {
+            action: self.action.strictest(other),
+            ..self
+        }
+    }
+}
+
+/// 在单层规则集中裁决：写法最具体的规则胜出（同样具体时取更严格的）；
+/// 但针对更具体的键（工具名 > 类别 > `*`）的规则若更严格，不会被它放宽
+fn eval_ruleset<'a>(
+    ruleset: &'a PermissionRuleset,
+    tool_name: &str,
+    spellings: &[String],
+    path_mode: bool,
+) -> Option<Verdict<'a>> {
+    let target = spellings.first().map_or("", String::as_str);
+    let (exact_key, category_key) = tool_permission_keys(tool_name);
+    let memory_key = (is_path_tool(tool_name) && is_memory_target(target)).then_some("memory");
+    // 由具体到宽泛：记忆目标优先匹配 memory，再回退到具体工具名 > 类别 > `*`
+    let keys = [
+        memory_key,
+        Some(exact_key),
+        Some(category_key).filter(|key| *key != exact_key),
+        Some("*"),
+    ];
+    let mut stricter_keys: Option<PermissionAction> = None;
+    let mut winner: Option<Verdict<'a>> = None;
+    let mut named = None;
+    for key in keys.into_iter().flatten() {
+        let rules = ruleset.entries.get(key).into_iter().flatten();
+        let best = rules
+            .filter(|(pattern, _)| matches_any(pattern, spellings, path_mode))
+            .map(|(pattern, action)| Verdict {
+                action: *action,
+                rank: pattern_rank(pattern),
+                pattern: Some(pattern.as_str()),
+                named: None,
+            })
+            .max_by_key(|rule| (rule.rank, rule.action.severity()));
+        let Some(rule) = best else {
+            continue;
+        };
+        let action = rule.action;
+        if key == exact_key {
+            named = Some(action);
+        }
+        // 同样具体时，先看到的键更具体，保持不变
+        if winner.is_none_or(|best| rule.rank > best.rank) {
+            winner = Some(stricter_keys.map_or(rule, |other| rule.tightened(other)));
+        }
+        stricter_keys = Some(stricter_keys.map_or(action, |other| other.strictest(action)));
+    }
+    winner.map(|winner| Verdict { named, ..winner })
+}
+
+fn matches_any(pattern: &str, spellings: &[String], path_mode: bool) -> bool {
+    spellings.iter().any(|spelling| match path_mode {
+        true => wildcard_match_path(pattern, spelling),
+        false => wildcard_match_cmd(pattern, spelling),
+    })
+}
+
+/// 规则写法的具体程度，按字段顺序比较
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct MatchRank {
     /// 非通配规则优先于 `"*"` 兜底规则
-    is_specific: u8,
+    is_specific: bool,
+    /// 完全字面量（无 `*` / `?`）优先于通配符模式
+    is_exact: bool,
     /// 字面量字符数越多越具体（如 `git push --force *` > `git push *` > `git *`）
     literal_chars: usize,
-    /// 完全字面量（无 `*` / `?`）优先于通配符模式
-    is_exact: u8,
-    /// 同等模式具体度时，具体工具名优先于类别名优先于全局 `*`
-    key_priority: u8,
 }
 
-fn pattern_rank(pattern: &str, key_priority: u8) -> MatchRank {
-    let trimmed = pattern.trim();
-    let is_catch_all = trimmed == "*" || trimmed == "**";
-    let literal_chars = trimmed.chars().filter(|&c| c != '*' && c != '?').count();
-    let is_exact = u8::from(!trimmed.contains('*') && !trimmed.contains('?'));
+fn is_catch_all(pattern: &str) -> bool {
+    matches!(pattern.trim(), "*" | "**")
+}
+
+fn pattern_rank(pattern: &str) -> MatchRank {
+    let pattern = pattern.trim();
+    // 开头的 `**/` 只表示任意目录，其中的 `/` 不增加具体程度
+    let counted = pattern.strip_prefix("**/").unwrap_or(pattern);
     MatchRank {
-        is_specific: u8::from(!is_catch_all),
-        literal_chars,
-        is_exact,
-        key_priority,
+        is_specific: !is_catch_all(pattern),
+        is_exact: !pattern.contains(['*', '?']),
+        literal_chars: counted.chars().filter(|&c| c != '*' && c != '?').count(),
     }
 }
 
 fn candidate_non_deny_patterns(ruleset: &PermissionRuleset, tool_name: &str) -> Vec<String> {
     let (exact_key, category_key) = tool_permission_keys(tool_name);
     let mut out = Vec::new();
-    for key in [exact_key, category_key, "*"] {
-        if let Some(rules) = ruleset.entries.get(key) {
+    let keys: &[&str] = if is_path_tool(tool_name) {
+        &[exact_key, category_key, "memory", "*"]
+    } else {
+        &[exact_key, category_key, "*"]
+    };
+    for key in keys {
+        if let Some(rules) = ruleset.entries.get(*key) {
             for (pattern, action) in rules {
                 if *action != PermissionAction::Deny {
                     out.push(pattern.clone());
@@ -828,251 +1139,110 @@ fn wildcard_dp(pattern: &str, text: &str, path_mode: bool) -> bool {
     prev[n]
 }
 
-struct ParsedShell {
-    subcommands: Vec<String>,
-    has_unsafe_syntax: bool,
-}
+/// 子命令决定要做什么的命令行工具：按「命令 + 子命令」放行
+const SUBCOMMAND_TOOLS: [&str; 17] = [
+    "git",
+    "cargo",
+    "rustup",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "go",
+    "docker",
+    "kubectl",
+    "gh",
+    "pip",
+    "pip3",
+    "uv",
+    "brew",
+    "systemctl",
+    "mise",
+];
+/// 只说明对象、不说明动作的子命令：再加一个词才能判断后果，如 `git stash list`
+const SUBCOMMAND_GROUPS: [&str; 14] = [
+    "stash",
+    "remote",
+    "worktree",
+    "submodule",
+    "compose",
+    "container",
+    "image",
+    "pr",
+    "issue",
+    "repo",
+    "release",
+    "workflow",
+    "pip",
+    "services",
+];
+/// 做什么完全取决于后面参数的子命令：只放行原样的一条
+const OPEN_ENDED_SUBCOMMANDS: [&str; 13] = [
+    "foreach",
+    "run",
+    "exec",
+    "x",
+    "dlx",
+    "config",
+    "api",
+    "bisect",
+    "rebase",
+    "filter-branch",
+    "tool",
+    "alias",
+    "extension",
+];
+/// 参数不会让它写文件或运行别的程序的命令：可以按命令名放行
+const HARMLESS_TOOLS: [&str; 14] = [
+    "ls", "cat", "head", "tail", "wc", "echo", "printf", "pwd", "stat", "file", "which", "du",
+    "df", "grep",
+];
 
-/// 轻量级 Shell 命令拆分器：按顶层 `&&` / `||` / `;` / `|` / `&` / `\n` 拆分，
-/// 并标记可能绕过前缀白名单的未引用重定向与命令替换（`$(...)`、`` `...` ``、`>`、`<(`）。
-fn parse_shell_command(command: &str) -> ParsedShell {
-    let chars: Vec<char> = command.chars().collect();
-    let len = chars.len();
-    let mut subcommands = Vec::new();
-    let mut current = String::new();
-    let mut has_unsafe_syntax = false;
-
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < len {
-        let ch = chars[i];
-
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if ch == '\\' && i + 1 < len {
-            current.push(ch);
-            current.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-
-        if in_double {
-            // 双引号内依然会触发命令替换 $(...) 和反引号
-            if (ch == '$' && i + 1 < len && chars[i + 1] == '(') || ch == '`' {
-                has_unsafe_syntax = true;
-            }
-            current.push(ch);
-            if ch == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        match ch {
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-                i += 1;
-            }
-            '"' => {
-                in_double = true;
-                current.push(ch);
-                i += 1;
-            }
-            '`' => {
-                has_unsafe_syntax = true;
-                current.push(ch);
-                i += 1;
-            }
-            '$' if i + 1 < len && chars[i + 1] == '(' => {
-                has_unsafe_syntax = true;
-                current.push(ch);
-                i += 1;
-            }
-            '(' => {
-                has_unsafe_syntax = true;
-                current.push(ch);
-                i += 1;
-            }
-            '<' if i + 1 < len && chars[i + 1] == '(' => {
-                has_unsafe_syntax = true;
-                current.push(ch);
-                i += 1;
-            }
-            '>' => {
-                if !is_benign_redirect(&chars, i) {
-                    has_unsafe_syntax = true;
-                }
-                current.push(ch);
-                i += 1;
-            }
-            ';' | '\n' => {
-                push_subcommand(&mut subcommands, &mut current);
-                i += 1;
-            }
-            '|' => {
-                push_subcommand(&mut subcommands, &mut current);
-                if i + 1 < len && chars[i + 1] == '|' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            '&' => {
-                if i + 1 < len && chars[i + 1] == '&' {
-                    push_subcommand(&mut subcommands, &mut current);
-                    i += 2;
-                } else if i + 1 < len && chars[i + 1] == '>' {
-                    has_unsafe_syntax = true;
-                    current.push('&');
-                    current.push('>');
-                    i += 2;
-                } else if i > 0 && chars[i - 1] == '>' {
-                    // 如 2>&1 中的 `&` 不是后台分隔符
-                    current.push(ch);
-                    i += 1;
-                } else {
-                    push_subcommand(&mut subcommands, &mut current);
-                    i += 1;
-                }
-            }
-            _ => {
-                current.push(ch);
-                i += 1;
-            }
-        }
-    }
-
-    push_subcommand(&mut subcommands, &mut current);
-    ParsedShell {
-        subcommands,
-        has_unsafe_syntax,
-    }
-}
-
-/// 识别无文件写入风险的常见流合并/丢弃重定向：`2>&1`、`>&2`、`>/dev/null`
-fn is_benign_redirect(chars: &[char], gt_idx: usize) -> bool {
-    let rest: String = chars[gt_idx + 1..].iter().collect();
-    let trimmed = rest.trim_start();
-    if trimmed.starts_with("&1") || trimmed.starts_with("&2") {
-        return true;
-    }
-    if let Some(after) = trimmed.strip_prefix("/dev/null")
-        && (after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&')))
-    {
-        return true;
-    }
-    false
-}
-
-fn push_subcommand(out: &mut Vec<String>, current: &mut String) {
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_string());
-    }
-    current.clear();
-}
-
-/// 为审批弹窗推导合理的「本会话同类放行」Shell 模式：
-/// - 复合命令、重定向/命令替换、或高危/通用解释器命令仅授精确命令；
-/// - 常见二级子命令 CLI（如 `git status -sb`、`cargo test --lib`）推导为 `<cli> <subcmd> *`；
-/// - 其余简单命令推导为 `<cli> *`。
-fn suggest_bash_grant_pattern(command: &str) -> String {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return "*".to_string();
-    }
-    let parsed = parse_shell_command(trimmed);
-    if parsed.has_unsafe_syntax || parsed.subcommands.len() != 1 {
-        return trimmed.to_string();
-    }
-
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let Some(&first) = tokens.first() else {
-        return trimmed.to_string();
+/// 简单命令开头的几个词足以判断后果；`None` 表示只能看整条命令
+fn telling_words(words: &[String]) -> Option<usize> {
+    let word = |at: usize| words.get(at).map(String::as_str);
+    let is_name = |word: &str| {
+        word.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            && word
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':'))
     };
-
-    // 含环境变量前缀（FOO=1 cmd）或高危/通用解释器命令不做宽泛通配，防止越权
-    if first.contains('=') || is_exact_only_command(first) {
-        return trimmed.to_string();
+    let tool = word(0)?;
+    if HARMLESS_TOOLS.contains(&tool) {
+        return Some(1);
     }
-
-    if is_subcommand_cli(first)
-        && let Some(&second) = tokens.get(1)
-        && !second.starts_with('-')
-        && !second.contains(['/', '.', '*'])
-    {
-        return format!("{first} {second} *");
-    }
-
-    format!("{first} *")
+    let action = word(1).filter(|word| SUBCOMMAND_TOOLS.contains(&tool) && is_name(word))?;
+    let count = match (tool, action) {
+        // 运行的是项目自己的程序或脚本
+        ("cargo", "run") => 2,
+        ("npm" | "pnpm" | "yarn" | "bun", "run") => 3,
+        _ if OPEN_ENDED_SUBCOMMANDS.contains(&action) => return None,
+        _ if word(2).is_some_and(|word| OPEN_ENDED_SUBCOMMANDS.contains(&word)) => return None,
+        _ if SUBCOMMAND_GROUPS.contains(&action) => 3,
+        _ => 2,
+    };
+    words[..count.min(words.len())]
+        .iter()
+        .all(|word| is_name(word))
+        .then_some(count)
+        .filter(|count| *count <= words.len())
 }
 
-fn is_exact_only_command(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "eval"
-            | "exec"
-            | "sudo"
-            | "su"
-            | "rm"
-            | "rmdir"
-            | "mv"
-            | "dd"
-            | "chmod"
-            | "chown"
-            | "kill"
-            | "pkill"
-            | "killall"
-            | "curl"
-            | "wget"
-            | "python"
-            | "python3"
-            | "node"
-            | "deno"
-            | "perl"
-            | "ruby"
-            | "xargs"
-            | "env"
-            | "tee"
-    )
-}
-
-fn is_subcommand_cli(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "git"
-            | "cargo"
-            | "rustup"
-            | "npm"
-            | "pnpm"
-            | "yarn"
-            | "bun"
-            | "go"
-            | "docker"
-            | "kubectl"
-            | "gh"
-            | "pip"
-            | "pip3"
-            | "uv"
-            | "brew"
-            | "systemctl"
-            | "mise"
-    )
+/// 审批时「本会话放行」的范围。只有能从命令名判断后果的简单命令才放行一类，其余仅放行这一条：
+/// `find` 可以带 `-delete`，解释器与带路径的程序可以做任何事
+fn suggest_bash_grant(command: &str) -> GrantScope {
+    let command = command.trim();
+    let exact = || GrantScope::Exact(command.to_string());
+    let script = Script::parse(command);
+    let [invocation] = script.commands.as_slice() else {
+        return exact();
+    };
+    match telling_words(invocation.words()) {
+        Some(count) if script.plain => {
+            GrantScope::Pattern(format!("{} *", invocation.words()[..count].join(" ")))
+        }
+        _ => exact(),
+    }
 }
 
 /// 校验并归一化 `[permission]` 中允许的工具/类别键名
@@ -1088,6 +1258,7 @@ fn normalize_rule_key(raw: &str) -> Option<&'static str> {
         "edit" => Some("edit"),
         "write_file" => Some("write_file"),
         "edit_file" => Some("edit_file"),
+        "memory" => Some("memory"),
         "bash" => Some("bash"),
         "bash_bg" => Some("bash_bg"),
         "bg_kill" => Some("bg_kill"),
@@ -1134,7 +1305,9 @@ impl<'de> Deserialize<'de> for PermissionRuleset {
             type Value = PermissionRuleset;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("权限规则映射表（键为工具类别或工具名，值为 allow/ask/deny 或模式映射表）")
+                f.write_str(
+                    "权限规则映射表（键为工具类别或工具名，值为 allow/ask/deny 或模式映射表）",
+                )
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1266,7 +1439,11 @@ mod tests {
             PermissionAction::Allow
         );
         assert_eq!(
-            engine.evaluate(AgentMode::Plan, "write_file", ".happycode/plans/sub/auth.md"),
+            engine.evaluate(
+                AgentMode::Plan,
+                "write_file",
+                ".happycode/plans/sub/auth.md"
+            ),
             PermissionAction::Deny
         );
         assert_eq!(
@@ -1439,20 +1616,24 @@ mod tests {
         let mut engine = PermissionEngine::new(parsed.permission);
 
         assert_eq!(
-            engine.suggest_session_grant("bash", "cargo test --lib"),
-            ("bash".to_string(), "cargo test *".to_string())
+            engine.suggest_session_grant(AgentMode::Build, "bash", "cargo test --lib"),
+            ("bash", GrantScope::Pattern("cargo test *".to_string()))
         );
         // 高危命令与复合命令仅建议精确模式
         assert_eq!(
-            engine.suggest_session_grant("bash", "rm -f tmp.txt"),
-            ("bash".to_string(), "rm -f tmp.txt".to_string())
+            engine.suggest_session_grant(AgentMode::Build, "bash", "rm -f tmp.txt"),
+            ("bash", GrantScope::Exact("rm -f tmp.txt".to_string()))
         );
         assert_eq!(
-            engine.suggest_session_grant("bash", "git status && ls"),
-            ("bash".to_string(), "git status && ls".to_string())
+            engine.suggest_session_grant(AgentMode::Build, "bash", "git status && ls"),
+            ("bash", GrantScope::Exact("git status && ls".to_string()))
         );
 
-        engine.grant_session(AgentMode::Build, "bash", "cargo *");
+        engine.grant_session(
+            AgentMode::Build,
+            "bash",
+            GrantScope::Pattern("cargo *".into()),
+        );
         assert_eq!(
             engine.evaluate(AgentMode::Build, "bash", "cargo test --lib"),
             PermissionAction::Allow
@@ -1471,6 +1652,482 @@ mod tests {
         assert_eq!(
             engine.evaluate(AgentMode::Build, "bash", "cargo test --lib"),
             PermissionAction::Ask
+        );
+    }
+
+    fn engine(rules: &str) -> PermissionEngine {
+        PermissionEngine::new(toml::from_str(rules).unwrap())
+    }
+
+    #[test]
+    fn a_denied_command_is_caught_however_it_is_run() {
+        let engine = engine("[bash]\n\"rm *\" = \"deny\"\n");
+        let check = |command| engine.evaluate(AgentMode::Build, "bash", command);
+        for run in [
+            "rm x",
+            "(rm x)",
+            "X=1 rm x",
+            "/bin/rm x",
+            "$(rm x)",
+            "echo $(rm x)",
+            "rm\tx",
+            "'rm' x",
+            "sudo rm x",
+            "ls | xargs rm",
+            "find . -exec rm {} \\;",
+            "sh -c 'rm x'",
+            "git status # it's\nrm x",
+        ] {
+            assert_eq!(check(run), PermissionAction::Deny, "{run}");
+        }
+        // 无法确定运行什么时询问，其余照常放行
+        for unknown in ["$CMD x", "eval \"$X\"", "/bin/r? x"] {
+            assert_eq!(check(unknown), PermissionAction::Ask, "{unknown}");
+        }
+        for fine in [
+            "ls",
+            "echo rm x",
+            "cargo build > log",
+            "for f in *; do echo $f; done",
+            "npm run rm",
+        ] {
+            assert_eq!(check(fine), PermissionAction::Allow, "{fine}");
+        }
+        // 没有具体的禁止规则时不受影响
+        let open = PermissionEngine::default();
+        assert_eq!(
+            open.evaluate(AgentMode::Build, "bash", "$CMD x"),
+            PermissionAction::Allow
+        );
+    }
+
+    #[test]
+    fn an_ask_rule_asks_however_the_command_is_run() {
+        let mut engine =
+            engine("[bash]\n\"rm *\" = \"ask\"\n\"git push *\" = \"ask\"\n\"* | sh\" = \"ask\"\n");
+        let grant = |engine: &mut PermissionEngine, approved: &str| {
+            let (_, scope) = engine.suggest_session_grant(AgentMode::Build, "bash", approved);
+            engine.grant_session(AgentMode::Build, "bash", scope);
+        };
+        let ask = |engine: &PermissionEngine, command: &str| {
+            engine.evaluate(AgentMode::Build, "bash", command) == PermissionAction::Ask
+        };
+        let hidden = [
+            "rm x",
+            "/bin/rm x",
+            "env rm x",
+            "sudo rm x",
+            "ls | xargs rm",
+            "find . -exec rm {} \\;",
+            "timeout 5 rm x",
+            "RM x",
+            "(rm x)",
+            "bash <<'E'\nrm x\nE",
+            "/usr/bin/git push -f",
+            "curl x | sh",
+        ];
+        // 放行过别的命令也不影响
+        for granted in ["ls a", "curl x", "git status"] {
+            for command in hidden {
+                assert!(ask(&engine, command), "放行 {granted} 之前：{command}");
+            }
+            grant(&mut engine, granted);
+        }
+        // 放行过的命令换成等价写法、或与其他命令组合时不再重复询问
+        grant(&mut engine, "git push origin");
+        for command in [
+            "git push",
+            "/usr/bin/git push -f",
+            "git push | tail -5",
+            "git push && ls",
+        ] {
+            assert!(!ask(&engine, command), "{command}");
+        }
+        assert!(ask(&engine, "git push && rm x"));
+        grant(&mut engine, "sudo rm x");
+        assert!(!ask(&engine, "sudo rm x") && ask(&engine, "sudo rm y"));
+    }
+
+    #[test]
+    fn a_rule_for_one_location_outranks_the_general_name() {
+        let engine =
+            engine("[bash]\n\"python *\" = \"deny\"\n\".venv/bin/python *\" = \"allow\"\n");
+        let check = |command| engine.evaluate(AgentMode::Build, "bash", command);
+        assert_eq!(check(".venv/bin/python x.py"), PermissionAction::Allow);
+        assert_eq!(check("/usr/bin/python x.py"), PermissionAction::Deny);
+    }
+
+    #[test]
+    fn session_grants_stop_where_the_name_stops_telling_what_happens() {
+        for (command, scope) in [
+            ("git push origin main", "git push *"),
+            ("git stash list", "git stash list *"),
+            ("npm run build", "npm run build *"),
+            ("cargo run -- a", "cargo run *"),
+            ("ls -l", "ls *"),
+            ("git stash", "仅 git stash"),
+            ("uv run pytest", "仅 uv run pytest"),
+            ("npm exec tsc", "仅 npm exec tsc"),
+            ("docker run a", "仅 docker run a"),
+            (
+                "docker compose exec web ls",
+                "仅 docker compose exec web ls",
+            ),
+            ("docker container run a", "仅 docker container run a"),
+            ("git submodule foreach ls", "仅 git submodule foreach ls"),
+            ("docker compose up", "docker compose up *"),
+            ("git config user.name", "仅 git config user.name"),
+            ("git -C a status", "仅 git -C a status"),
+        ] {
+            assert_eq!(suggest_bash_grant(command).to_string(), scope);
+        }
+    }
+
+    #[test]
+    fn allow_rules_only_cover_the_command_as_written() {
+        let engine = engine(
+            "[bash]\n\"*\" = \"ask\"\n\"git status *\" = \"allow\"\n\"bash ci.sh\" = \"allow\"\n",
+        );
+        let check = |command| engine.evaluate(AgentMode::Build, "bash", command);
+        for fine in [
+            "git status",
+            "git  status\t-sb",
+            "git status 2>&1 | git status",
+            "git status # it's",
+            "bash ci.sh",
+        ] {
+            assert_eq!(check(fine), PermissionAction::Allow, "{fine}");
+        }
+        for other in [
+            "git status # it's\nrm x",
+            "git status >&1foo",
+            "GIT_PAGER=x git status",
+            "./git status",
+            "git 'status x'",
+            "git status $'\\'' ; rm x #'",
+            "sudo git status",
+            "git status `x`",
+        ] {
+            assert_eq!(check(other), PermissionAction::Ask, "{other}");
+        }
+    }
+
+    #[test]
+    fn specific_rules_and_tool_rules_are_not_loosened_by_broader_ones() {
+        let check =
+            |rules: &str, tool, target| engine(rules).evaluate(AgentMode::Build, tool, target);
+        let exact = "[edit]\n\"**/Cargo.toml\" = \"allow\"\n\"Cargo.toml\" = \"deny\"\n";
+        assert_eq!(
+            check(exact, "write_file", "Cargo.toml"),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            check(exact, "write_file", "a/Cargo.toml"),
+            PermissionAction::Allow
+        );
+
+        let tool = "write_file = \"deny\"\n[edit]\n\"src/**\" = \"allow\"\n";
+        assert_eq!(
+            check(tool, "write_file", "src/a.rs"),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            check(tool, "edit_file", "src/a.rs"),
+            PermissionAction::Allow
+        );
+        // 反过来，类别里针对具体内容的禁止不会被工具的整体放行盖过
+        let category = "write_file = \"allow\"\n[edit]\n\"*\" = \"ask\"\n\"keys/**\" = \"deny\"\n";
+        assert_eq!(
+            check(category, "write_file", "keys/a"),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            check(category, "write_file", "src/a.rs"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            check("\"*\" = \"deny\"\nread = \"allow\"\n", "grep", "."),
+            PermissionAction::Allow
+        );
+    }
+
+    #[test]
+    fn plan_rules_for_bash_do_not_unlock_background_commands() {
+        let plan = |rules: &str| {
+            let engine = engine(rules);
+            ["bash", "bash_bg"].map(|tool| engine.evaluate(AgentMode::Plan, tool, "git status"))
+        };
+        use PermissionAction::{Allow, Deny};
+        assert_eq!(
+            plan("[plan.bash]\n\"git status *\" = \"allow\"\n"),
+            [Allow, Deny]
+        );
+        assert_eq!(
+            plan("[plan]\nbash = \"allow\"\nbash_bg = \"allow\"\n"),
+            [Allow, Allow]
+        );
+    }
+
+    #[test]
+    fn session_grants_cover_exactly_what_was_shown() {
+        let allowed_after = |approved: &str, tool: &str, later: &str| {
+            let mut engine = engine("bash = \"ask\"\n");
+            let (_, scope) = engine.suggest_session_grant(AgentMode::Build, "bash", approved);
+            engine.grant_session(AgentMode::Build, "bash", scope);
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", approved),
+                PermissionAction::Allow
+            );
+            engine.evaluate(AgentMode::Build, tool, later) == PermissionAction::Allow
+        };
+        // 「仅此一条」里的 `*` 不是通配符
+        assert!(!allowed_after(
+            "rm -rf dist/*",
+            "bash",
+            "rm -rf dist/ /tmp/x"
+        ));
+        for (approved, later) in [
+            ("find . -name a", "find . -delete"),
+            ("awk 1 f", "awk 'BEGIN{system(\"x\")}'"),
+            ("./run a", "./run b"),
+            ("git status", "git status && rm x"),
+            ("git status", "git status $(rm x)"),
+            ("git status", "X=1 git status"),
+        ] {
+            assert!(!allowed_after(approved, "bash", later), "{later}");
+        }
+        assert!(allowed_after("cargo test a", "bash", "cargo test b 2>&1"));
+        assert!(allowed_after("ls a", "bash", "ls b | ls"));
+        // 前台与后台分别放行
+        assert!(!allowed_after("cargo test a", "bash_bg", "cargo test a"));
+    }
+
+    #[test]
+    fn searches_skip_files_with_stricter_rules() {
+        let rules = engine(
+            "[read]\n\"secrets/**\" = \"deny\"\n\"drafts/**\" = \"ask\"\n[read_file]\n\"notes.md\" = \"deny\"\n",
+        );
+        let include =
+            |tool, searched, path| rules.may_include(AgentMode::Build, tool, searched, path);
+        assert!(include("grep", ".", "src/a.rs"));
+        assert!(!include("grep", ".", "secrets/a"));
+        assert!(!include("find_files", ".", "secrets/a"));
+        // 同意搜索整个目录，不等于同意读取写明要询问的文件；搜索正是因它而询问的才算
+        assert!(!include("grep", ".", "drafts/a"));
+        assert!(include("grep", "drafts/a", "drafts/a"));
+        // 笼统的询问不会让搜索什么都搜不到；笼统的禁止仍然有效
+        let general = |rule: &str| {
+            let rules = engine(&format!("read_file = \"{rule}\"\n"));
+            rules.may_include(AgentMode::Build, "grep", ".", "src/a.rs")
+        };
+        assert!(general("ask") && !general("deny"));
+        // 搜索内容等同于读取；只列文件名不受 read_file 限制
+        assert!(!include("grep", ".", "notes.md"));
+        assert!(include("find_files", ".", "notes.md"));
+        // 单独写在 [read_file] 下的询问规则，同意或放行 grep 后都不会泄露，且前后一致
+        for cfg in [
+            "[grep]\n\"s/**\" = \"ask\"\n[read_file]\n\"s/**\" = \"ask\"\n",
+            "[read]\n\"s/**\" = \"ask\"\n[read_file]\n\"s/**\" = \"ask\"\n",
+        ] {
+            let mut rules = engine(cfg);
+            assert!(!rules.may_include(AgentMode::Build, "grep", "s/a", "s/a/b"));
+            let (key, scope) = rules.suggest_session_grant(AgentMode::Build, "grep", "s/a");
+            rules.grant_session(AgentMode::Build, key, scope);
+            assert!(!rules.may_include(AgentMode::Build, "grep", "s/a", "s/a/b"));
+        }
+        // 共用 [read] 规则（含交叉规则）时，允许一次与本会话放行后结果一致
+        let mut rules = engine("[read]\n\"s/**\" = \"ask\"\n\"**/tests/**\" = \"ask\"\n");
+        assert!(rules.may_include(AgentMode::Build, "grep", "s/tests/u", "s/tests/u/a.rs"));
+        assert!(!rules.may_include(AgentMode::Build, "grep", "s/a", "s/tests/u/a.rs"));
+        let (key, scope) = rules.suggest_session_grant(AgentMode::Build, "grep", "s/tests/u");
+        rules.grant_session(AgentMode::Build, key, scope);
+        assert!(rules.may_include(AgentMode::Build, "grep", "s/tests/u", "s/tests/u/a.rs"));
+    }
+
+    #[test]
+    fn session_grants_do_not_override_more_specific_rules() {
+        use PermissionAction::{Allow, Ask};
+        let mut rules = engine(
+            "list_dir = \"ask\"\n[read_file]\n\"secret.txt\" = \"ask\"\n[bash]\n\"*\" = \"ask\"\n\"cargo test --release *\" = \"ask\"\n",
+        );
+        let mode = AgentMode::Build;
+        let mut approve = |tool: &str, target: &str| {
+            let (key, scope) = rules.suggest_session_grant(mode, tool, target);
+            rules.grant_session(mode, key, scope.clone());
+            assert_eq!(rules.evaluate(mode, tool, target), Allow, "{tool} {target}");
+            (format!("{key}({scope})"), rules.clone())
+        };
+        let (shown, after) = approve("list_dir", ".");
+        assert_eq!(shown, "list_dir(*)");
+        assert_eq!(after.evaluate(mode, "read_file", "secret.txt"), Ask);
+        assert_eq!(
+            approve("read_file", "secret.txt").0,
+            "read_file(secret.txt)"
+        );
+
+        let (shown, after) = approve("bash", "cargo test a");
+        assert_eq!(shown, "bash(cargo test *)");
+        assert_eq!(after.evaluate(mode, "bash", "cargo test b"), Allow);
+        assert_eq!(after.evaluate(mode, "bash", "cargo test --release b"), Ask);
+        let (shown, after) = approve("bash", "cargo test --release b");
+        assert_eq!(shown, "bash(仅 cargo test --release b)");
+        assert_eq!(after.evaluate(mode, "bash", "cargo test --release c"), Ask);
+    }
+
+    #[test]
+    fn session_grants_leave_unrelated_ask_rules_alone() {
+        use PermissionAction::{Allow, Ask};
+        let mode = AgentMode::Build;
+        let approve = |rules: &mut PermissionEngine, tool: &str, target: &str| {
+            assert_eq!(rules.evaluate(mode, tool, target), Ask, "{tool} {target}");
+            let (key, scope) = rules.suggest_session_grant(mode, tool, target);
+            rules.grant_session(mode, key, scope.clone());
+            assert_eq!(rules.evaluate(mode, tool, target), Allow, "{tool} {target}");
+            format!("{key}({scope})")
+        };
+        // 字数更多不等于包含：放行 `git push *` 管不到 `*--force*`
+        for own in ["", "\"git push *\" = \"ask\"\n"] {
+            let mut rules = engine(&format!(
+                "[bash]\n\"*\" = \"ask\"\n\"*--force*\" = \"ask\"\n{own}"
+            ));
+            assert_eq!(
+                approve(&mut rules, "bash", "git push origin dev"),
+                "bash(git push *)"
+            );
+            assert_eq!(rules.evaluate(mode, "bash", "git push origin main"), Allow);
+            let forced = "git push --force origin main";
+            assert_eq!(
+                approve(&mut rules, "bash", forced),
+                format!("bash(仅 {forced})")
+            );
+            assert_eq!(
+                rules.evaluate(mode, "bash", "git push --force origin dev"),
+                Ask
+            );
+        }
+        // 比放行范围更宽的规则正是这次要放宽的
+        let mut rules = engine("[bash]\n\"git *\" = \"ask\"\n");
+        assert_eq!(
+            approve(&mut rules, "bash", "git push origin dev"),
+            "bash(git push *)"
+        );
+
+        // 两条规则各自放行过，都命中的目标不再询问；只管一层的规则比 `s/**` 更具体
+        let mut rules =
+            engine("[edit]\n\"s/**\" = \"ask\"\n\"**/*.toml\" = \"ask\"\n\"s/*\" = \"ask\"\n");
+        assert_eq!(approve(&mut rules, "write_file", "s/a/b.rs"), "edit(s/**)");
+        assert_eq!(rules.evaluate(mode, "write_file", "s/a/c.toml"), Ask);
+        assert_eq!(
+            approve(&mut rules, "write_file", "x.toml"),
+            "edit(**/*.toml)"
+        );
+        assert_eq!(rules.evaluate(mode, "write_file", "s/a/c.toml"), Allow);
+        assert_eq!(rules.evaluate(mode, "write_file", "s/a.rs"), Ask);
+
+        // 路径模式里 `**` 不能被单 `*`（无论几层）或必含中间层的 `src/*/**` 包住
+        let mut rules = engine(
+            "[edit]\n\"src/**/config.toml\" = \"ask\"\n\"src/*/*\" = \"ask\"\n\"src/*/*/*\" = \"ask\"\n\"src/*/**\" = \"ask\"\n",
+        );
+        assert_eq!(
+            approve(&mut rules, "edit_file", "src/a/b/c/config.toml"),
+            "edit(仅 src/a/b/c/config.toml)"
+        );
+        let mut rules = engine(
+            "[edit]\n\"src/**/config.toml\" = \"ask\"\n\"src/*/*\" = \"ask\"\n\"src/*/*/*\" = \"ask\"\n",
+        );
+        assert_eq!(
+            approve(&mut rules, "edit_file", "src/a/b/c/config.toml"),
+            "edit(src/**/config.toml)"
+        );
+        assert_eq!(
+            rules.evaluate(mode, "edit_file", "src/api/config.toml"),
+            Ask
+        );
+        assert_eq!(
+            rules.evaluate(mode, "edit_file", "src/a/b/config.toml"),
+            Ask
+        );
+
+        // 分模式覆盖全局规则时，已被覆盖的全局询问规则不会拖累放行
+        let mut rules = engine("[edit]\n\"src/**\" = \"ask\"\n[build]\nedit = \"ask\"\n");
+        assert_eq!(approve(&mut rules, "edit_file", "src/a.rs"), "edit(*)");
+        assert_eq!(rules.evaluate(mode, "edit_file", "src/b.rs"), Allow);
+
+        let mut rules = engine(
+            "[edit]\n\"**/*.rs\" = \"ask\"\n[build.edit]\n\"*\" = \"allow\"\n\"src/**\" = \"ask\"\n",
+        );
+        assert_eq!(
+            approve(&mut rules, "edit_file", "src/readme.md"),
+            "edit(src/**)"
+        );
+        assert_eq!(rules.evaluate(mode, "edit_file", "src/b.rs"), Allow);
+
+        let mut rules = engine("read_file = \"ask\"\n[build]\nread = \"ask\"\n");
+        assert_eq!(approve(&mut rules, "list_dir", "."), "read(*)");
+        assert_eq!(rules.evaluate(mode, "read_file", "src/a.rs"), Allow);
+
+        // 分别为列目录与读取写的规则，分别放行；写在类别上的一起放行
+        let mut rules = engine("[list_dir]\n\"s/**\" = \"ask\"\n[read_file]\n\"s/**\" = \"ask\"\n");
+        assert_eq!(approve(&mut rules, "list_dir", "s/a"), "list_dir(s/**)");
+        assert_eq!(rules.evaluate(mode, "read_file", "s/a/b"), Ask);
+        let mut rules = engine("read = \"ask\"\n");
+        assert_eq!(approve(&mut rules, "list_dir", "s"), "read(*)");
+        assert_eq!(rules.evaluate(mode, "read_file", "s/a"), Allow);
+    }
+
+    #[test]
+    fn memory_is_approved_separately_from_other_files() {
+        use PermissionAction::{Allow, Ask};
+        let mode = AgentMode::Build;
+        for own in [
+            "read = \"ask\"\n",
+            "read_file = \"ask\"\n",
+            "memory = \"ask\"\nread_file = \"ask\"\n",
+        ] {
+            let mut rules = engine(own);
+            let (key, scope) = rules.suggest_session_grant(mode, "read_file", "src/a.rs");
+            rules.grant_session(mode, key, scope);
+            assert_eq!(
+                rules.evaluate(mode, "read_file", "src/b.rs"),
+                Allow,
+                "{own}"
+            );
+            assert_eq!(
+                rules.evaluate(mode, "read_file", "@memory/a.md"),
+                Ask,
+                "{own}"
+            );
+            let (key, scope) = rules.suggest_session_grant(mode, "read_file", "@memory/a.md");
+            assert_eq!(format!("{key}({scope})"), "memory(@memory/**)");
+            rules.grant_session(mode, key, scope);
+            assert_eq!(
+                rules.evaluate(mode, "read_file", "@memory/b.md"),
+                Allow,
+                "{own}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_rules_do_not_undo_an_explicit_choice_for_background_commands() {
+        use PermissionAction::{Allow, Ask, Deny};
+        let judge = |rules: &str, command: &str| {
+            let rules =
+                format!("[plan.bash]\n\"git status *\" = \"allow\"\n\"rm *\" = \"deny\"\n{rules}");
+            engine(&rules).evaluate(AgentMode::Plan, "bash_bg", command)
+        };
+        assert_eq!(judge("", "git status"), Deny);
+        assert_eq!(
+            judge("[plan.bash_bg]\n\"npm *\" = \"allow\"\n", "git status"),
+            Deny
+        );
+        let allowed = "[plan.bash_bg]\n\"*\" = \"allow\"\n";
+        assert_eq!(judge(allowed, "git status"), Allow);
+        assert_eq!(judge(allowed, "npm start"), Allow);
+        assert_eq!(judge(allowed, "rm x"), Deny);
+        assert_eq!(
+            judge("[plan.bash_bg]\n\"*\" = \"ask\"\n", "git status"),
+            Ask
         );
     }
 
@@ -1508,7 +2165,13 @@ mod tests {
         assert!(wildcard_match_path("src/**/*.rs", "src/tools/fs.rs"));
         assert!(wildcard_match_path("src/*.rs", "src/main.rs"));
         assert!(!wildcard_match_path("src/*.rs", "src/tools/fs.rs"));
-        assert!(wildcard_match_path(".happycode/plans/*.md", ".happycode/plans/a.md"));
-        assert!(!wildcard_match_path(".happycode/plans/*.md", ".happycode/plans/sub/a.md"));
+        assert!(wildcard_match_path(
+            ".happycode/plans/*.md",
+            ".happycode/plans/a.md"
+        ));
+        assert!(!wildcard_match_path(
+            ".happycode/plans/*.md",
+            ".happycode/plans/sub/a.md"
+        ));
     }
 }

@@ -1,5 +1,5 @@
 # HappyCode (hac) 配置模板
-# 复制本文件为 config.toml（项目级）或 ~/.happycode/config.toml（全局默认）
+# 复制本文件为 ~/.happycode/config.toml（全局默认）或项目目录的 .happycode/config.toml（项目级，只需写要覆盖的字段；含地址、密钥或权限时首次使用须确认）
 # 注意：config.toml 已加入 .gitignore，不会提交到 Git
 
 # 方式一：DeepSeek 官方 OpenAI 兼容接口
@@ -15,6 +15,11 @@ model = "deepseek-chat"
 # 可选：模型运行期间按回车后的发送方式，也可在程序内用 /config 修改
 # now（默认）立刻发出，模型下一次被调用时就能看到；queue 排队，当前任务结束后再处理
 # send_mode = "now"
+# 可选：跨会话项目记忆自动召回策略（自动兼容只读 Claude / Codex / Gemini 记忆）
+# auto（默认）语义筛选并按需注入（失败时降级本地匹配）；local 仅本地匹配；off 关闭自动召回
+# memory_recall = "auto"
+# 可选：专门用于语义召回筛选的轻量模型预设别名或模型 ID（留空则复用当前模型，不含高思考等级）
+# memory_recall_model = "flash"
 
 # 方式二：OpenCode Go 订阅接口（按需取消注释并替换上面三行）
 # base_url = "https://opencode.ai/inference/go/openai/v1"
@@ -25,9 +30,11 @@ model = "deepseek-chat"
 # 内置默认：
 # - build：全部工具默认 allow
 # - plan ：只读工具 allow；edit 仅允许 .happycode/plans/*.md（其余源码 deny）；bash / bg_kill 为 ask；bash_bg 与 worker 子代理为 deny
+# 写得越具体的规则越优先。allow 只认命令本身的写法；deny / ask 按实际运行的命令判断，"rm *" 也管 sudo rm、/bin/rm、$(rm …)；看不懂的写法会先询问
 #
 # [permission]
 # edit = "ask"
+# memory = "allow"   # 记忆目录（~/.happycode/projects/<slug>/memory/ 及兼容只读记忆）默认 build/plan 均放行
 #
 # [permission.bash]
 # "*" = "ask"

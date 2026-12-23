@@ -1,0 +1,358 @@
+//! 编排辅助：会话历史。发给模型的消息与会话文件都由这里维护，两者的先后与内容保持一致。
+//!
+//! 历史以「一步」为单位增长：模型的一次回复，连同它发起的全部工具结果。
+//! - 一步提交后就是既成事实（文件可能已经改了），不再撤销；
+//! - 用户的内容得到回复之前只是「待答复」，本轮中断或失败时撤回，既不留给下一轮，也不写入文件。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::compact::{self, CompactionPlan, CompactionResult, PruneStats};
+use crate::llm::Message;
+use crate::session::{ArchivedPaste, CompactionRecord, SessionEntry, SessionStore, now_unix_secs};
+
+/// 恢复会话时，补给没有结果的工具调用
+const LOST_RESULT: &str =
+    "注意：会话在此处意外中断，没有留下结果；该操作可能没有执行，也可能已部分生效，请先核实现状。";
+
+pub struct History {
+    /// 第一条总是系统提示词，末尾是待答复的用户内容
+    messages: Vec<Message>,
+    /// 已成定局的消息数；其后都是待答复的用户内容
+    settled: usize,
+    /// 大段粘贴的归档位置，按消息下标索引
+    pastes: HashMap<usize, PathBuf>,
+    store: Option<SessionStore>,
+    /// 已成定局但还没写进文件的记录，下次一并补写
+    unsaved: Vec<SessionEntry>,
+    save_error: Option<anyhow::Error>,
+    /// 估算长度超过它才再次自动压缩，避免压缩效果不好时每一步都重来
+    pub compact_floor: u64,
+}
+
+impl History {
+    pub fn new(system: Message, restored: Vec<Message>, store: Option<SessionStore>) -> Self {
+        let mut messages = vec![system];
+        messages.extend(close_open_calls(restored));
+        Self {
+            settled: messages.len(),
+            messages,
+            pastes: HashMap::new(),
+            store,
+            unsaved: Vec::new(),
+            save_error: None,
+            compact_floor: 0,
+        }
+    }
+
+    /// 发给模型的全部消息
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    pub fn set_system(&mut self, system: Message) {
+        self.messages[0] = system;
+    }
+
+    /// 大段粘贴归档为文件；内容不大或没有启用保存时返回 `None`
+    pub fn archive(&self, input: &str) -> Option<ArchivedPaste> {
+        let store = self.store.as_ref()?;
+        store
+            .maybe_archive_large_paste(input)
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %format!("{err:#}"), "归档大段粘贴失败");
+                None
+            })
+    }
+
+    /// 加入一条待答复的用户内容
+    pub fn ask(&mut self, content: String, paste: Option<PathBuf>) {
+        if let Some(path) = paste {
+            self.pastes.insert(self.messages.len(), path);
+        }
+        self.messages.push(Message::user(content));
+    }
+
+    /// 提交一步，待答复的内容随之成为定局
+    pub fn commit(&mut self, step: Vec<Message>) {
+        self.messages.extend(step);
+        let settled = &self.messages[self.settled..];
+        self.unsaved
+            .extend(settled.iter().map(SessionEntry::message));
+        self.settled = self.messages.len();
+        self.save();
+    }
+
+    /// 撤回还没得到回复的用户内容
+    pub fn withdraw(&mut self) {
+        let settled = self.settled;
+        if self.messages.len() > settled {
+            // 上次压缩时的长度包括了这些内容
+            self.compact_floor = 0;
+        }
+        self.messages.truncate(settled);
+        self.pastes.retain(|&at, _| at < settled);
+    }
+
+    /// 定局的最后一条是工具结果，说明任务还没做完
+    pub fn ends_with_tool_result(&self) -> bool {
+        self.messages[..self.settled]
+            .last()
+            .is_some_and(|message| message.role == "tool")
+    }
+
+    pub fn prune_tool_outputs(&mut self) -> PruneStats {
+        compact::prune_old_tool_outputs(&mut self.messages, compact::PROTECT_RECENT_TOOL_TOKENS)
+    }
+
+    /// 可以参与压缩的消息：已成定局的，外加第一条待答复的内容作为切分边界
+    pub fn compactable(&self) -> &[Message] {
+        &self.messages[..self.messages.len().min(self.settled + 1)]
+    }
+
+    pub fn pastes(&self) -> &HashMap<usize, PathBuf> {
+        &self.pastes
+    }
+
+    /// 用摘要替换切分点之前的消息。切分点来自 [`Self::compactable`]，因此不会越过待答复的内容
+    pub fn replace_with_summary(&mut self, plan: &CompactionPlan, result: &CompactionResult) {
+        const HEAD: usize = 3;
+        let cut = plan.cut_index;
+        let kept: Vec<usize> = plan
+            .carried
+            .iter()
+            .copied()
+            .chain(cut..self.messages.len())
+            .collect();
+        let kept_messages: Vec<Message> =
+            kept.iter().map(|&at| self.messages[at].clone()).collect();
+        let kept_settled = plan.carried.len() + self.settled - cut;
+        self.unsaved
+            .push(SessionEntry::Compaction(Box::new(CompactionRecord {
+                summary_message: result.summary_message.clone(),
+                ack_message: result.ack_message.clone(),
+                kept_messages: kept_messages[..kept_settled].to_vec(),
+                read_files: result.read_files.clone(),
+                modified_files: result.modified_files.clone(),
+                created_at_secs: now_unix_secs(),
+            })));
+
+        let mut pastes = std::mem::take(&mut self.pastes);
+        self.pastes = kept
+            .iter()
+            .enumerate()
+            .filter_map(|(at, old)| Some((HEAD + at, pastes.remove(old)?)))
+            .collect();
+        self.messages.truncate(1);
+        self.messages.push(result.summary_message.clone());
+        self.messages.push(result.ack_message.clone());
+        self.messages.extend(kept_messages);
+        self.settled = HEAD + kept_settled;
+        self.save();
+    }
+
+    /// 把还没写进文件的记录补写进去；失败时保留，等下次再试
+    pub fn save(&mut self) {
+        if self.unsaved.is_empty() {
+            return;
+        }
+        let Some(store) = &mut self.store else {
+            self.unsaved.clear();
+            return;
+        };
+        match store.append(&self.unsaved) {
+            Ok(()) => {
+                self.unsaved.clear();
+                self.save_error = None;
+            }
+            Err(err) => {
+                tracing::error!(error = %format!("{err:#}"), unsaved = self.unsaved.len(), "保存会话失败");
+                self.save_error = Some(err);
+            }
+        }
+    }
+
+    /// 会话没能存入文件时的原因
+    pub fn save_error(&self) -> Option<&anyhow::Error> {
+        self.save_error.as_ref()
+    }
+}
+
+/// 让每个工具调用都有且只有一个结果，否则接口会拒绝整段历史。
+/// 会话文件可能在一步写到一半时中断，或有损坏的行被跳过
+fn close_open_calls(messages: Vec<Message>) -> Vec<Message> {
+    fn close(waiting: &mut Vec<String>, closed: &mut Vec<Message>) {
+        let lost = |id: String| Message::tool_result(&id, LOST_RESULT.to_string());
+        closed.extend(waiting.drain(..).map(lost));
+    }
+    let mut closed = Vec::with_capacity(messages.len());
+    let mut waiting: Vec<String> = Vec::new();
+    for message in messages {
+        if message.role == "tool" {
+            let id = message.tool_call_id.as_ref();
+            if let Some(at) = waiting.iter().position(|open| Some(open) == id) {
+                waiting.remove(at);
+                closed.push(message);
+            }
+            continue;
+        }
+        close(&mut waiting, &mut closed);
+        let calls = message.tool_calls.iter().flatten();
+        waiting.extend(calls.map(|call| call.id.clone()));
+        closed.push(message);
+    }
+    close(&mut waiting, &mut closed);
+    closed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{FunctionCall, ToolCall};
+    use std::fs;
+    use std::path::Path;
+
+    fn calls(ids: &[&str]) -> Message {
+        let call = |id: &&str| ToolCall {
+            id: id.to_string(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+        };
+        Message {
+            tool_calls: Some(ids.iter().map(call).collect()),
+            content: None,
+            ..Message::assistant("")
+        }
+    }
+
+    fn result(id: &str) -> Message {
+        Message::tool_result(id, "ok".to_string())
+    }
+
+    /// 每条消息记作「角色:内容或调用」
+    fn outline(messages: &[Message]) -> Vec<String> {
+        let text = |message: &Message| match (&message.tool_call_id, &message.content) {
+            (Some(id), Some(content)) if content == LOST_RESULT => format!("{id} lost"),
+            (Some(id), _) => id.clone(),
+            (None, content) => content.clone().unwrap_or_else(|| "calls".into()),
+        };
+        messages.iter().map(text).collect()
+    }
+
+    struct Saved(PathBuf);
+
+    impl Saved {
+        fn new(label: &str) -> Self {
+            let name = format!("happycode_history_{label}_{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+
+        fn create(&self) -> History {
+            let work = Path::new("/");
+            let store = SessionStore::create(self.0.clone(), "s".into(), work, "m").unwrap();
+            History::new(Message::system("sys"), Vec::new(), Some(store))
+        }
+
+        fn reload(&self) -> Vec<String> {
+            let (_, _, messages) = SessionStore::open_existing(self.0.clone(), "s").unwrap();
+            outline(&close_open_calls(messages))
+        }
+    }
+
+    impl Drop for Saved {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn unanswered_questions_are_withdrawn_but_finished_steps_stay() {
+        let saved = Saved::new("steps");
+        let mut history = saved.create();
+        history.ask("问题一".into(), None);
+        history.withdraw();
+        assert_eq!(outline(history.messages()), ["sys"]);
+
+        history.ask("问题二".into(), None);
+        history.commit(vec![calls(&["a"]), result("a")]);
+        assert!(history.ends_with_tool_result());
+        history.ask("补充".into(), Some("/p".into()));
+        history.withdraw();
+        assert!(history.pastes().is_empty());
+        assert_eq!(outline(history.messages()), ["sys", "问题二", "calls", "a"]);
+        drop(history);
+        assert_eq!(saved.reload(), ["问题二", "calls", "a"]);
+    }
+
+    #[test]
+    fn compaction_never_settles_an_unanswered_question() {
+        let saved = Saved::new("compact");
+        let mut history = saved.create();
+        history.ask("旧".into(), None);
+        history.commit(vec![Message::assistant("旧回复")]);
+        history.ask("新一".into(), Some("/p1".into()));
+        history.ask("新二".into(), None);
+        assert_eq!(history.compactable().len(), 4);
+
+        let mut plan =
+            compact::prepare_compaction(history.compactable(), 0, false, None, history.pastes())
+                .unwrap();
+        plan.user_intents_block.clear();
+        assert_eq!(plan.cut_index, 3);
+        let result = compact::finalize_compaction(history.messages(), &plan, "摘要");
+        history.replace_with_summary(&plan, &result);
+        let head = [compact::COMPACTION_SUMMARY_HEADER, "\n\n摘要"].concat();
+        let ack = compact::COMPACTION_ACK_TEXT;
+        assert_eq!(
+            outline(history.messages()),
+            ["sys", &head, ack, "新一", "新二"]
+        );
+        assert_eq!(history.pastes().get(&3), Some(&PathBuf::from("/p1")));
+
+        // 没得到回复就撤回：文件里也没有它；重新提问后只出现一次
+        history.withdraw();
+        history.ask("新三".into(), None);
+        history.commit(vec![Message::assistant("回复")]);
+        drop(history);
+        assert_eq!(saved.reload(), [&head, ack, "新三", "回复"]);
+    }
+
+    #[test]
+    fn failed_saves_are_reported_and_written_later() {
+        let saved = Saved::new("retry");
+        let mut history = saved.create();
+        history.store.as_mut().unwrap().fail_writes(true);
+        history.ask("一".into(), None);
+        history.commit(vec![Message::assistant("1")]);
+        assert!(history.save_error().is_some());
+        history.store.as_mut().unwrap().fail_writes(false);
+        // 退出前不再对话也能补写
+        history.save();
+        assert!(history.save_error().is_none());
+        history.ask("二".into(), None);
+        history.commit(vec![Message::assistant("2")]);
+        assert!(history.save_error().is_none());
+        drop(history);
+        assert_eq!(saved.reload(), ["一", "1", "二", "2"]);
+    }
+
+    #[test]
+    fn restored_calls_always_have_exactly_one_result() {
+        let broken = vec![
+            result("orphan"),
+            Message::user("问"),
+            calls(&["a", "b"]),
+            result("b"),
+            result("b"),
+            Message::user("又问"),
+            calls(&["c"]),
+        ];
+        let expected = ["问", "calls", "b", "a lost", "又问", "calls", "c lost"];
+        assert_eq!(outline(&close_open_calls(broken)), expected);
+    }
+}

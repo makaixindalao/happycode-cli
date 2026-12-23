@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::llm::{Message, ModelLimits};
+use crate::llm::{Message, ModelLimits, ToolCall};
 
 /// 触发第一层（工具输出折叠）的上下文占比阈值
 pub const PRUNE_TRIGGER_RATIO: f64 = 0.60;
@@ -21,7 +21,7 @@ pub const MAX_OUTPUT_RESERVE_RATIO: f64 = 0.50;
 /// 第一层折叠时，从末尾往前保护的最近上下文 token 预算
 pub const PROTECT_RECENT_TOOL_TOKENS: u64 = 20_000;
 /// 第二层压缩时，原样保留的最近对话 token 预算
-pub const KEEP_RECENT_TOKENS: u64 = 16_000;
+const KEEP_RECENT_TOKENS: u64 = 16_000;
 /// 单条用户消息全文原样保留的最大字符数
 pub const USER_INTENT_SINGLE_MAX_CHARS: usize = 800;
 /// 超长用户粘贴保留的头部字符数
@@ -59,6 +59,8 @@ pub struct FileTracker {
 #[derive(Debug, Clone)]
 pub struct CompactionPlan {
     pub cut_index: usize,
+    /// 切分点之前仍要原样保留的用户提问
+    pub carried: Vec<usize>,
     pub summary_request_messages: Vec<Message>,
     pub user_intents_block: String,
     pub files: FileTracker,
@@ -70,7 +72,6 @@ pub struct CompactionPlan {
 pub struct CompactionResult {
     pub summary_message: Message,
     pub ack_message: Message,
-    pub kept_messages: Vec<Message>,
     pub read_files: Vec<String>,
     pub modified_files: Vec<String>,
     pub before_tokens: u64,
@@ -86,6 +87,11 @@ pub fn auto_compact_threshold(limits: ModelLimits) -> u64 {
     (window * AUTO_COMPACT_TRIGGER_RATIO)
         .min(window - reserve)
         .round() as u64
+}
+
+/// 压缩后原样保留多少最近内容；窗口小时相应减少，否则压缩完仍在触发水位附近
+pub fn keep_recent_tokens(limits: ModelLimits) -> u64 {
+    KEEP_RECENT_TOKENS.min(auto_compact_threshold(limits) / 2)
 }
 
 /// 第一层工具输出折叠的触发水位：随压缩水位等比下调，确保零成本的折叠始终先于压缩触发
@@ -195,50 +201,65 @@ pub fn prune_old_tool_outputs(messages: &mut [Message], protect_recent_tokens: u
     stats
 }
 
-/// 查找安全的历史切分点 `cut_index`（保留 `messages[cut_index..]`，压缩 `messages[1..cut_index]`）：
-/// - 内部切分点 `1 < i < messages.len()` 只允许落在普通 `role == "user"` 消息边界上，
-///   严禁切分 `assistant(tool_calls)` 与其对应的 `role == "tool"` 结果。
-/// - 从末尾回扫，在 `keep_recent_tokens` 预算内保留尽可能多的最近完整轮次；
-///   若最新一轮自身已超过预算，则退回至最近一个合法用户边界。
-/// - 若不存在内部合法切分点：手动模式且 `messages.len() > 1` 返回 `Some(messages.len())` 压缩全部历史；自动模式返回 `None`。
-pub fn find_safe_cut_point(
-    messages: &[Message],
-    keep_recent_tokens: u64,
-    manual: bool,
-) -> Option<usize> {
-    if messages.len() <= 1 || (!manual && messages.len() <= 2) {
-        return None;
-    }
-
+/// 选择切分点：之前的消息压缩成摘要，从它开始原样保留。
+/// 历史以「一步」为单位（模型的回复连同全部工具结果），因此工具结果以外的位置都可以切分。
+/// 留下的内容（连同要带回的提问）在预算内时，保留尽可能多的最近内容；都放不下时，取留下最少的位置。
+/// 没有新内容可压缩时，手动模式压缩全部历史，自动模式返回 `None`
+pub fn find_cut_point(messages: &[Message], keep_recent_tokens: u64, manual: bool) -> Option<usize> {
+    // 开头是系统提示词，以及上一次压缩留下的摘要与确认
+    let fresh = match messages.get(1) {
+        Some(first) if is_compaction_summary(first) => 3,
+        _ => 1,
+    };
     let mut tail_tokens: u64 = 0;
-    let mut best_cut: Option<usize> = None;
-
-    for (idx, msg) in messages.iter().enumerate().skip(2).rev() {
-        tail_tokens = tail_tokens.saturating_add(estimate_message_tokens(msg));
-        let is_valid_cut = msg.role == "user" && !is_compaction_summary(msg);
-
-        if tail_tokens <= keep_recent_tokens {
-            if is_valid_cut {
-                best_cut = Some(idx);
-            }
-        } else if best_cut.is_some() {
-            break;
-        } else if is_valid_cut {
-            // 最新一轮单轮体积已超过预算，但仍存在更早历史可压缩：退回该安全边界
-            best_cut = Some(idx);
+    let mut cut = None;
+    // 切分后不能多于这个数：预算；都放不下时为目前最少的
+    let mut limit = u64::MAX;
+    for at in (fresh..messages.len()).rev() {
+        tail_tokens = tail_tokens.saturating_add(estimate_message_tokens(&messages[at]));
+        if tail_tokens > limit {
             break;
         }
+        let carried = questions_before(messages, at);
+        // 除了要带回的提问之外没有别的内容，切在这里就什么也压缩不了
+        if messages[at].role == "tool" || at - fresh <= carried.len() {
+            continue;
+        }
+        let carried = carried.iter().map(|&at| estimate_message_tokens(&messages[at]));
+        let kept = carried.fold(tail_tokens, u64::saturating_add);
+        if kept <= limit {
+            cut = Some(at);
+            limit = kept.max(keep_recent_tokens);
+        }
     }
+    // 全部内容都在预算之内时不必切分
+    cut.filter(|_| tail_tokens > keep_recent_tokens)
+        .or((manual && messages.len() > 1).then_some(messages.len()))
+}
 
-    if best_cut.is_some() {
-        return best_cut;
-    }
+/// 切分点所在这一轮里、切分点之前的用户内容。它们说明后面的步骤在做什么，要原样保留
+fn questions_before(messages: &[Message], cut: usize) -> Vec<usize> {
+    let ends_turn = |message: &Message| message.role == "assistant" && message.tool_calls.is_none();
+    let start = messages[..cut].iter().rposition(ends_turn).map_or(1, |at| at + 1);
+    (start..cut)
+        .filter(|&at| messages[at].role == "user" && !is_compaction_summary(&messages[at]))
+        .collect()
+}
 
-    if manual {
-        Some(messages.len())
-    } else {
-        None
-    }
+/// 每个工具调用与它的结果。有的接口会重复使用调用 ID：不同步骤的分开配对，同一步里的按先后对应
+pub fn tool_results(messages: &[Message]) -> impl Iterator<Item = (&ToolCall, &str)> {
+    messages.iter().enumerate().flat_map(move |(at, message)| {
+        let results = &messages[at + 1..];
+        let end = results.iter().position(|result| result.role != "tool");
+        let results = &results[..end.unwrap_or(results.len())];
+        let calls = message.tool_calls.as_deref().unwrap_or_default();
+        calls.iter().enumerate().filter_map(move |(nth, call)| {
+            let earlier = calls[..nth].iter().filter(|other| other.id == call.id).count();
+            let is_result = |result: &&Message| result.tool_call_id.as_deref() == Some(&call.id);
+            let result = results.iter().filter(is_result).nth(earlier)?;
+            Some((call, result.content.as_deref().unwrap_or("")))
+        })
+    })
 }
 
 /// 从历史消息中代码级提取读/写文件清单（扫描工具调用参数，并合并先前压缩摘要中的文件记录）
@@ -260,14 +281,13 @@ pub fn extract_file_operations(messages: &[Message]) -> FileTracker {
             }
         }
 
-        if msg.role != "assistant" {
+    }
+
+    for (call, output) in tool_results(messages) {
+        // 没有执行或执行失败的调用没有留下影响
+        if output.starts_with("Error:") {
             continue;
         }
-        let Some(tool_calls) = &msg.tool_calls else {
-            continue;
-        };
-
-        for call in tool_calls {
             let target_set = match call.function.name.as_str() {
                 "read_file" => &mut read_set,
                 "write_file" | "edit_file" => &mut modified_set,
@@ -281,11 +301,10 @@ pub fn extract_file_operations(messages: &[Message]) -> FileTracker {
                 .get("path")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|p| !p.is_empty())
+                .filter(|p| !p.is_empty() && !is_memory_path(p))
             {
                 target_set.insert(path.to_string());
             }
-        }
     }
 
     FileTracker {
@@ -298,24 +317,15 @@ pub fn extract_file_operations(messages: &[Message]) -> FileTracker {
 /// - 先承接早期压缩摘要中的 `<user-intent-history>` 条目
 /// - 普通短消息（<= 800 字符）全文原样保留；大段粘贴保留头 400 + 尾 400 字符并附归档路径（若有）
 /// - 超出 `USER_INTENT_TOTAL_MAX_BYTES` 时永久锁定第 1 条（原始目标），再从最新条目倒序贪心填充
-pub fn collect_user_intents(messages: &[Message], paste_refs: &HashMap<usize, PathBuf>) -> String {
-    if messages.len() <= 1 {
-        return String::new();
-    }
-    collect_user_intents_with_offset(messages, 1..messages.len(), paste_refs)
-}
-
-/// 按原消息切片的绝对区间收集用户意图，保证 `paste_refs` 索引与原始 `messages` 严格对齐
-fn collect_user_intents_with_offset(
+/// - `carried` 会原样保留在对话里，不重复收集
+pub fn collect_user_intents(
     messages: &[Message],
-    range: Range<usize>,
+    carried: &[usize],
     paste_refs: &HashMap<usize, PathBuf>,
 ) -> String {
-    let end = range.end.min(messages.len());
-    let start = range.start.min(end);
     let mut items: Vec<String> = Vec::new();
 
-    for (idx, msg) in messages[..end].iter().enumerate().skip(start) {
+    for (idx, msg) in messages.iter().enumerate().skip(1) {
         if is_compaction_summary(msg) {
             if let Some(section) = msg
                 .content
@@ -327,7 +337,7 @@ fn collect_user_intents_with_offset(
             continue;
         }
 
-        if msg.role != "user" {
+        if msg.role != "user" || carried.contains(&idx) {
             continue;
         }
         let Some(content) = msg.content.as_deref() else {
@@ -352,11 +362,12 @@ pub fn prepare_compaction(
     focus: Option<&str>,
     paste_refs: &HashMap<usize, PathBuf>,
 ) -> Option<CompactionPlan> {
-    let cut_index = find_safe_cut_point(messages, keep_recent_tokens, manual)?;
+    let cut_index = find_cut_point(messages, keep_recent_tokens, manual)?;
+    let carried = questions_before(messages, cut_index);
     let old_slice = &messages[1..cut_index];
 
     let files = extract_file_operations(old_slice);
-    let user_intents_block = collect_user_intents(&messages[..cut_index], paste_refs);
+    let user_intents_block = collect_user_intents(&messages[..cut_index], &carried, paste_refs);
     let has_prior_summary = old_slice.iter().any(is_compaction_summary);
 
     let system_prompt = build_summary_system_prompt(has_prior_summary, focus);
@@ -370,7 +381,8 @@ pub fn prepare_compaction(
         summary_request_messages: vec![Message::system(system_prompt), Message::user(user_prompt)],
         user_intents_block,
         files,
-        old_message_count: old_slice.len(),
+        old_message_count: old_slice.len() - carried.len(),
+        carried,
     })
 }
 
@@ -415,20 +427,20 @@ pub fn finalize_compaction(
     };
 
     let cut = plan.cut_index.min(messages.len());
-    let kept_messages = messages[cut..].to_vec();
+    let carried = plan.carried.iter().map(|&at| &messages[at]);
+    let kept_tokens = carried.chain(&messages[cut..]).map(estimate_message_tokens).sum();
 
     let before_tokens = estimate_messages_tokens(messages);
     let system_tokens = messages.first().map_or(0, estimate_message_tokens);
     let after_tokens = system_tokens
         .saturating_add(estimate_message_tokens(&summary_message))
         .saturating_add(estimate_message_tokens(&ack_message))
-        .saturating_add(estimate_messages_tokens(&kept_messages));
+        .saturating_add(kept_tokens);
 
     CompactionResult {
         summary_message,
         ack_message,
-        kept_count: kept_messages.len(),
-        kept_messages,
+        kept_count: plan.carried.len() + messages.len() - cut,
         read_files: plan.files.read_files.clone(),
         modified_files: plan.files.modified_files.clone(),
         before_tokens,
@@ -749,6 +761,19 @@ fn collect_file_lines(section: &str, out: &mut BTreeSet<String>) {
     }
 }
 
+/// 记忆目录（自有与外部兼容）不计入代码读写追踪，避免混淆项目源码改动清单
+fn is_memory_path(raw: &str) -> bool {
+    let norm = raw.trim().replace('\\', "/");
+    norm.starts_with("@memory")
+        || (norm.contains("/.happycode/projects/") && norm.contains("/memory/"))
+        || (norm.contains("/.claude/projects/") && norm.contains("/memory/"))
+        || norm.contains("/.codex/memories/")
+        || norm.contains("/.codex/memories_v2/")
+        || norm.ends_with("/.gemini/GEMINI.md")
+        || norm.contains("/.gemini/memory/")
+        || (norm.contains("/.gemini/") && norm.contains("/projects/") && norm.contains("/memory/"))
+}
+
 /// UTF-8 字符安全地截取前 `n` 个字符
 fn take_head_chars(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
@@ -907,37 +932,87 @@ mod tests {
     }
 
     #[test]
-    fn find_safe_cut_point_never_splits_tool_call_and_tool_result() {
-        let messages = vec![
-            Message::system("sys"),
-            Message::user("turn 1"),
-            assistant_tool_calls(vec![("c1", "read_file", r#"{"path":"a.rs"}"#)]),
-            Message::tool_result("c1", "x".repeat(400)),
-            assistant_msg("turn 1 done"),
-            Message::user("turn 2"),
-            assistant_tool_calls(vec![("c2", "read_file", r#"{"path":"b.rs"}"#)]),
-            Message::tool_result("c2", "y".repeat(2000)),
-            assistant_msg("turn 2 done"),
+    fn only_calls_that_took_effect_count_as_file_operations() {
+        let write = |id: &'static str, path: &str| {
+            assistant_tool_calls(vec![(id, "write_file", &format!(r#"{{"path":"{path}"}}"#))])
+        };
+        let messages = [
+            write("a", "done.rs"),
+            Message::tool_result("a", "已写入"),
+            write("b", "failed.rs"),
+            Message::tool_result("b", "Error: 用户已中断，这个操作没有执行。"),
+            // 有的接口在不同步骤里重复使用同一个 ID
+            write("a", "reused.rs"),
+            Message::tool_result("a", "Error: 写入失败"),
+            write("c", "pending.rs"),
         ];
+        assert_eq!(extract_file_operations(&messages).modified_files, ["done.rs"]);
+        // 同一步里重复使用 ID 时按先后对应
+        let twice = assistant_tool_calls(vec![
+            ("d", "write_file", r#"{"path":"first.rs"}"#),
+            ("d", "write_file", r#"{"path":"second.rs"}"#),
+        ]);
+        let failed = Message::tool_result("d", "Error: 写入失败");
+        let messages = [twice, failed, Message::tool_result("d", "已写入")];
+        assert_eq!(extract_file_operations(&messages).modified_files, ["second.rs"]);
+    }
 
-        // 即便 keep_recent_tokens 远小于 turn 2 内的工具输出，切分点也必须回退到 turn 2 的 user（索引 5），绝不切在索引 6/7/8
-        let cut = find_safe_cut_point(&messages, 100, false);
-        assert_eq!(cut, Some(5));
-        assert_eq!(messages[cut.unwrap()].role, "user");
-
-        // 只有单一轮次（无内部 user 切分点）时：自动模式返回 None，手动模式返回 Some(len)
-        let single_turn = vec![
+    #[test]
+    fn a_large_first_question_does_not_block_compaction() {
+        // 上一轮只有大段提问与简短答复：切在答复之前什么也压缩不了，应切在这一轮开头
+        let messages = [
             Message::system("sys"),
-            Message::user("only turn"),
-            assistant_tool_calls(vec![("c1", "read_file", r#"{"path":"a.rs"}"#)]),
-            Message::tool_result("c1", "output"),
-            assistant_msg("done"),
+            Message::user("a".repeat(23_000)),
+            assistant_msg("short"),
+            Message::user("b".repeat(10_100)),
         ];
-        assert_eq!(find_safe_cut_point(&single_turn, 10, false), None);
-        assert_eq!(
-            find_safe_cut_point(&single_turn, 10, true),
-            Some(single_turn.len())
-        );
+        assert_eq!(find_cut_point(&messages, 3_200, false), Some(3));
+        // 前面还有别的内容可压缩时也一样：切在答复之前，还要带回那段提问
+        let mut later = messages.to_vec();
+        later.splice(1..1, [Message::user("hi"), assistant_msg("ok")]);
+        assert_eq!(find_cut_point(&later, 3_200, false), Some(5));
+        // 大段提问放得下时照常保留
+        let last_turns: u64 = later[3..].iter().map(estimate_message_tokens).sum();
+        assert_eq!(find_cut_point(&later, last_turns, false), Some(3));
+    }
+
+    #[test]
+    fn cut_points_fall_between_steps_and_carry_the_question() {
+        let step = |id: &str, size: usize| {
+            [
+                assistant_tool_calls(vec![(id, "read_file", r#"{"path":"a.rs"}"#)]),
+                Message::tool_result(id, "x".repeat(size)),
+            ]
+        };
+        let mut messages = vec![Message::system("sys"), Message::user("turn 1")];
+        messages.extend(step("c1", 400));
+        messages.extend([assistant_msg("turn 1 done"), Message::user("turn 2")]);
+        messages.extend(step("c2", 2000));
+        messages.push(Message::user("补充"));
+        messages.extend(step("c3", 40));
+        let check = |messages: &[Message], budget| {
+            let cut = find_cut_point(messages, budget, false)?;
+            Some((cut, questions_before(messages, cut)))
+        };
+        // 工具结果总跟着它的调用；同一轮里的提问都带上，已结束的轮次不带
+        assert_eq!(check(&messages, 100), Some((8, vec![5])));
+        assert_eq!(check(&messages, 700), Some((4, vec![1])));
+        // 最近一步自己就超过预算时，只保留这一步与这一轮的提问
+        assert_eq!(check(&messages[..8], 100), Some((5, vec![])));
+        messages.extend(step("c4", 40));
+        assert_eq!(check(&messages, 10), Some((11, vec![5, 8])));
+        messages.truncate(11);
+
+        // 只有提问可压缩、或只剩上一次的摘要时，没有必要再压缩
+        let short = &messages[..4];
+        assert_eq!(find_cut_point(short, 10, false), None);
+        assert_eq!(find_cut_point(short, 10, true), Some(4));
+        let summary = Message::user(format!("{COMPACTION_SUMMARY_HEADER} x"));
+        let mut again = vec![Message::system("sys"), summary, assistant_msg(COMPACTION_ACK_TEXT), Message::user("turn 2")];
+        again.extend(step("c2", 2000));
+        assert_eq!(find_cut_point(&again, 10, false), None);
+        again.extend(step("c3", 40));
+        assert_eq!(check(&again, 10), Some((6, vec![3])));
     }
 
     #[test]
@@ -948,7 +1023,7 @@ mod tests {
              <modified-files>\nsrc/main.rs\n</modified-files>"
         ));
 
-        let messages = vec![
+        let mut messages = vec![
             prior_summary,
             assistant_msg(COMPACTION_ACK_TEXT),
             Message::user("继续修改"),
@@ -961,6 +1036,7 @@ mod tests {
                 ("c6", "run_shell", r#"{"command": "ls"}"#),
             ]),
         ];
+        messages.extend(["c1", "c2", "c3", "c4", "c5", "c6"].map(|id| Message::tool_result(id, "ok")));
 
         let tracker = extract_file_operations(&messages);
         assert_eq!(
@@ -995,7 +1071,7 @@ mod tests {
         let mut paste_refs = HashMap::new();
         paste_refs.insert(3, PathBuf::from("/tmp/happycode/paste-003.txt"));
 
-        let intents = collect_user_intents(&messages, &paste_refs);
+        let intents = collect_user_intents(&messages, &[], &paste_refs);
         assert!(intents.contains(&format!("1. {short_goal}")));
         assert!(intents.contains(&head_part));
         assert!(intents.contains(&tail_part));
@@ -1005,7 +1081,7 @@ mod tests {
         ));
 
         // 无归档路径时回退为不含路径的折叠文案
-        let intents_no_ref = collect_user_intents(&messages, &HashMap::new());
+        let intents_no_ref = collect_user_intents(&messages, &[], &HashMap::new());
         assert!(intents_no_ref.contains("... [中间 250 字符大段粘贴已折叠] ..."));
 
         // 超出总预算（16KB）时：永久锁定第 1 条 + 尽量保留最新条目 + 中间省略计数
@@ -1020,7 +1096,7 @@ mod tests {
             )));
         }
 
-        let budgeted = collect_user_intents(&many, &HashMap::new());
+        let budgeted = collect_user_intents(&many, &[], &HashMap::new());
         assert!(budgeted.len() <= USER_INTENT_TOTAL_MAX_BYTES);
         assert!(budgeted.starts_with("1. 【原始核心目标】绝不可丢失"));
         assert!(budgeted.contains("[... 中间 "));
@@ -1056,7 +1132,7 @@ mod tests {
         paste_refs.insert(5, PathBuf::from(".happycode/pastes/msg5.txt"));
 
         // 第一轮压缩：只保留最新一轮（索引 9..）
-        let plan1 = prepare_compaction(&messages, 60, false, Some("安全边界对齐"), &paste_refs)
+        let plan1 = prepare_compaction(&messages, 30, false, Some("安全边界对齐"), &paste_refs)
             .expect("should produce compaction plan");
         assert_eq!(plan1.cut_index, 9);
         assert_eq!(plan1.old_message_count, 8);
@@ -1106,7 +1182,7 @@ mod tests {
 
         // 构造压缩后的新对话，继续多轮交互，执行第二轮增量压缩
         let mut next_messages = vec![messages[0].clone(), res1.summary_message, res1.ack_message];
-        next_messages.extend(res1.kept_messages);
+        next_messages.extend_from_slice(&messages[plan1.cut_index..]);
         next_messages.push(assistant_tool_calls(vec![
             ("c3", "read_file", r#"{"path":"src/agent.rs"}"#),
             ("c4", "edit_file", r#"{"path":"src/main.rs"}"#),
@@ -1117,7 +1193,7 @@ mod tests {
         next_messages.push(Message::user("第三轮：准备上线发布"));
         next_messages.push(assistant_msg("开始检查发布项"));
 
-        let plan2 = prepare_compaction(&next_messages, 60, false, None, &HashMap::new())
+        let plan2 = prepare_compaction(&next_messages, 30, false, None, &HashMap::new())
             .expect("second compaction should succeed");
         assert_eq!(plan2.cut_index, next_messages.len() - 2);
 
@@ -1146,7 +1222,7 @@ mod tests {
         assert_eq!(res2.modified_files, vec!["src/compact.rs", "src/main.rs"]);
         assert_eq!(res2.kept_count, 2);
         assert_eq!(
-            res2.kept_messages[0].content.as_deref(),
+            next_messages[plan2.cut_index].content.as_deref(),
             Some("第三轮：准备上线发布")
         );
     }
@@ -1156,10 +1232,31 @@ mod tests {
         let messages = vec![
             Message::system("sys"),
             Message::user(
-                "按计划开始实现\n\n<system-reminder>\n模式已从 plan 切换为 build。\n</system-reminder>",
+                "按计划开始实现\n\n<system-reminder>\n模式已从 plan 切换为 build。\n</system-reminder>\n\n<system-reminder>\n以下是根据当前问题按需召回的相关历史记忆\n</system-reminder>",
             ),
         ];
-        let intents = collect_user_intents(&messages, &HashMap::new());
+        let intents = collect_user_intents(&messages, &[], &HashMap::new());
         assert_eq!(intents, "1. 按计划开始实现");
+    }
+
+    #[test]
+    fn extract_file_operations_excludes_memory_files() {
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("记录一下偏好并改代码"),
+            assistant_tool_calls(vec![
+                ("c1", "read_file", r#"{"path":"src/main.rs"}"#),
+                ("c2", "read_file", r#"{"path":"/Users/u/.claude/projects/-proj/memory/note.md"}"#),
+                ("c3", "write_file", r#"{"path":"/Users/u/.happycode/projects/-proj/memory/pref.md","content":"x"}"#),
+                ("c4", "edit_file", r#"{"path":"src/agent.rs"}"#),
+            ]),
+            Message::tool_result("c1", "ok"),
+            Message::tool_result("c2", "ok"),
+            Message::tool_result("c3", "ok"),
+            Message::tool_result("c4", "ok"),
+        ];
+        let files = extract_file_operations(&messages);
+        assert_eq!(files.read_files, vec!["src/main.rs"]);
+        assert_eq!(files.modified_files, vec!["src/agent.rs"]);
     }
 }

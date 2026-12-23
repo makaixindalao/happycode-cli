@@ -5,6 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{MAX_OUTPUT_BYTES, ToolBox, ensure_writable_target};
+use crate::atomic_file;
+use crate::memory::MAX_MEMORY_WRITE_BYTES;
 
 /// 单次文件读取与目录列举上限
 const MAX_READ_LINES: usize = 200;
@@ -13,6 +15,8 @@ const MAX_DIR_ENTRIES: usize = 200;
 const MAX_EDIT_DIFF_LINES: usize = 32;
 const MAX_PREVIEW_DIFF_LINES: usize = 40;
 const MAX_NEW_FILE_PREVIEW_LINES: usize = 25;
+/// 单行最多显示多少字符：压缩过的 JSON 之类，一行就可能有上兆
+const MAX_DIFF_LINE_CHARS: usize = 300;
 
 #[derive(Deserialize)]
 struct ListDirArgs {
@@ -64,7 +68,9 @@ impl ToolBox {
         };
 
         let raw_path = args.path.as_deref().unwrap_or(".");
-        let dir_path = self.resolve_safe_path(raw_path)?;
+        let Some(dir_path) = self.resolve_safe_list_dir(raw_path)? else {
+            return Ok("(空目录，尚无项目记忆)".to_string());
+        };
 
         if !dir_path.is_dir() {
             bail!("目标路径不是目录: {raw_path}");
@@ -179,6 +185,12 @@ impl ToolBox {
 
         let file_path = self.resolve_safe_write_path(&args.path)?;
         ensure_writable_target(&file_path, &args.path)?;
+        if self.is_in_memory_write_dir(&file_path) && args.content.len() > MAX_MEMORY_WRITE_BYTES {
+            bail!(
+                "记忆文件超过单文件大小上限（{} 字节），请精炼内容后保存",
+                MAX_MEMORY_WRITE_BYTES
+            );
+        }
 
         let existed = file_path.exists();
         if existed && file_path.is_dir() {
@@ -190,7 +202,7 @@ impl ToolBox {
                 .with_context(|| format!("创建父目录失败: {}", parent.display()))?;
         }
 
-        fs::write(&file_path, &args.content)
+        atomic_file::replace(&file_path, args.content.as_bytes())
             .with_context(|| format!("写入文件失败: {}", args.path))?;
 
         let action = if existed { "覆盖写入" } else { "新建" };
@@ -204,9 +216,9 @@ impl ToolBox {
 
     pub(super) fn exec_edit_file(&self, arguments_json: &str) -> Result<String> {
         match self.prepare_edit(arguments_json)? {
-            EditPlan::NoChange { display_path } => Ok(format!(
-                "未做修改：{display_path} 的 old_string 与 new_string 完全一致。"
-            )),
+            EditPlan::NoChange { display_path } => {
+                bail!("没有修改 {display_path}：old_string 与 new_string 完全一致")
+            }
             EditPlan::Apply {
                 file_path,
                 rel_path,
@@ -214,7 +226,7 @@ impl ToolBox {
                 updated,
                 start_line,
             } => {
-                fs::write(&file_path, &updated)
+                atomic_file::replace(&file_path, updated.as_bytes())
                     .with_context(|| format!("写入文件失败: {rel_path}"))?;
 
                 let preview =
@@ -313,7 +325,7 @@ impl ToolBox {
             bail!("old_string 不能为空；如需新建或整体覆写文件请使用 write_file");
         }
 
-        let file_path = self.resolve_safe_path(&args.path)?;
+        let file_path = self.resolve_safe_write_path(&args.path)?;
         if !file_path.is_file() {
             bail!("目标路径不是文件: {}", args.path);
         }
@@ -361,6 +373,13 @@ impl ToolBox {
         updated.push_str(&replacement);
         updated.push_str(&content[pos + needle.len()..]);
 
+        if self.is_in_memory_write_dir(&file_path) && updated.len() > MAX_MEMORY_WRITE_BYTES {
+            bail!(
+                "记忆文件超过单文件大小上限（{} 字节），请精炼内容后保存",
+                MAX_MEMORY_WRITE_BYTES
+            );
+        }
+
         let start_line = content[..pos].matches('\n').count() + 1;
         let rel_path = self.display_relative(&file_path);
 
@@ -388,14 +407,58 @@ fn build_unified_diff(old: &str, new: &str, rel_path: &str, max_lines: usize) ->
         return format!("(无内容变更：{rel_path})");
     }
 
-    if lines.len() <= max_lines {
-        lines.join("\n")
-    } else {
-        let omitted = lines.len() - max_lines;
-        let mut head = lines[..max_lines].join("\n");
-        head.push_str(&format!("\n... (其余 {omitted} 行已省略)"));
-        head
+    let shown = lines.iter().enumerate().take(max_lines);
+    let mut shown: Vec<String> = shown
+        .map(|(at, line)| {
+            let change = match line.chars().nth(MAX_DIFF_LINE_CHARS) {
+                Some(_) => change_start(&lines, at),
+                None => 0,
+            };
+            clip_line(line, change)
+        })
+        .collect();
+    if lines.len() > max_lines {
+        shown.push(format!("... (其余 {} 行已省略)", lines.len() - max_lines));
     }
+    shown.join("\n")
+}
+
+/// 过长的行只显示 `focus`（第几个字符）附近的一段，行首的增删标记保留
+fn clip_line(line: &str, focus: usize) -> String {
+    const LEAD: usize = 60;
+    let total = line.chars().count();
+    if total <= MAX_DIFF_LINE_CHARS {
+        return line.to_string();
+    }
+    let start = focus.saturating_sub(LEAD).max(1);
+    let part: String = line.chars().skip(start).take(MAX_DIFF_LINE_CHARS).collect();
+    let mark = line.chars().next().unwrap_or(' ');
+    let before = if start > 1 { "…" } else { "" };
+    let after = if start + MAX_DIFF_LINE_CHARS < total { "…" } else { "" };
+    format!("{mark}{before}{part}{after} (此行共 {total} 字符，只显示一部分)")
+}
+
+/// 被修改的行从第几个字符开始与原来不同。同一处改动里增删的行数相等时逐行对应，
+/// 否则与最相似的那一行比较
+fn change_start(lines: &[&str], at: usize) -> usize {
+    let (this, other) = match lines[at].chars().next() {
+        Some('-') => ('-', '+'),
+        Some('+') => ('+', '-'),
+        _ => return 0,
+    };
+    let in_change = |line: &&str| line.starts_with(['-', '+', '\\']);
+    let start = lines[..at].iter().rposition(|line| !in_change(line)).map_or(0, |at| at + 1);
+    let change = || lines[start..].iter().copied().take_while(in_change);
+    let shared = |line: &str| {
+        let pairs = lines[at].chars().skip(1).zip(line.chars().skip(1));
+        pairs.take_while(|(this, that)| this == that).count() + 1
+    };
+    let mut others = change().filter(|line| line.starts_with(other));
+    if change().filter(|line| line.starts_with(this)).count() == others.clone().count() {
+        let nth = lines[start..at].iter().filter(|line| line.starts_with(this)).count();
+        return others.nth(nth).map_or(0, shared);
+    }
+    others.map(shared).max().unwrap_or(0)
 }
 
 /// 生成新建文件（或覆盖非 UTF-8 文件）时的变更预览
@@ -405,7 +468,7 @@ fn build_new_file_preview(content: &str, rel_path: &str, label: &str) -> String 
     let mut out = vec![format!("+++ {rel_path} ({label}，共 {total} 行)")];
 
     for line in lines.iter().take(MAX_NEW_FILE_PREVIEW_LINES) {
-        out.push(format!("+ {line}"));
+        out.push(clip_line(&format!("+ {line}"), 0));
     }
 
     if total > MAX_NEW_FILE_PREVIEW_LINES {
@@ -414,4 +477,26 @@ fn build_new_file_preview(content: &str, rel_path: &str, label: &str) -> String 
     }
 
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_lines_are_shown_around_the_change() {
+        let diff = |old: &str, new: &str| build_unified_diff(old, new, "a", 20);
+        let long = "x".repeat(800);
+        let row = |status: &str, id: u8| format!("{{\"status\":\"{status}\",\"payload\":\"{long}\",\"id\":{id}}}\n");
+
+        let shown = diff(&format!("{long}OLD\n"), &format!("{long}NEW\n"));
+        assert!(shown.contains("OLD") && shown.contains("NEW"));
+        // 增删的行数不等时，与最相似的一行比较
+        let shown = diff(&format!("{long}OLD\n"), &format!("intro\n{long}NEW\n"));
+        assert!(shown.contains("OLD") && shown.contains("NEW"));
+        // 相邻两行互换状态，各自显示变化的地方
+        let old = row("active", 1) + &row("paused", 2);
+        let shown = diff(&old, &(row("paused", 1) + &row("active", 2)));
+        assert_eq!((shown.matches("active").count(), shown.matches("paused").count()), (2, 2), "{shown}");
+    }
 }

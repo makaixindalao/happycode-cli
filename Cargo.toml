@@ -15,6 +15,7 @@ futures-util = "0.3"
 globset = "0.4"
 ignore = "0.4"
 regex = "1"
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustyline = "19"
 serde = { version = "1", features = ["derive"] }
@@ -30,4 +31,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["event", "termios"] }
+rustix = { version = "1", features = ["event", "fs", "termios"] }

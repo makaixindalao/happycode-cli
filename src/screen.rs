@@ -53,6 +53,8 @@ struct Inner {
     pending: String,
     cursor: Cursor,
     live: Option<Live>,
+    /// 第一次没能写出正文的原因；之后的正文不再写出，以免中间缺一段
+    write_error: Option<io::Error>,
 }
 
 struct Live {
@@ -119,6 +121,11 @@ impl Screen {
             screen: self.clone(),
             draft: Draft::default(),
         }
+    }
+
+    /// 正文没能全部写出的原因
+    pub fn take_write_error(&self) -> Option<io::Error> {
+        self.lock().write_error.take()
     }
 
     pub fn is_live(&self) -> bool {
@@ -262,7 +269,10 @@ impl Inner {
     fn commit(&mut self, use_color: bool) {
         let (back, _) = self.return_to_body();
         let Some(live) = &mut self.live else {
-            emit(&std::mem::take(&mut self.pending));
+            let text = std::mem::take(&mut self.pending);
+            if self.write_error.is_none() {
+                self.write_error = write_out(&text).err();
+            }
             return;
         };
         let ready = self.cursor.advance(&self.pending, live.size.0);
@@ -519,9 +529,38 @@ impl Cursor {
 }
 
 fn emit(text: &str) {
+    let _ = write_out(text);
+}
+
+/// 写出全部内容。输出是非阻塞管道且一时写满时，等对方读走再继续
+fn write_out(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    let _ = stdout.write_all(text.as_bytes());
-    let _ = stdout.flush();
+    let mut rest = text.as_bytes();
+    loop {
+        let step = match rest {
+            [] => stdout.flush().map(|()| 0),
+            _ => stdout.write(rest),
+        };
+        match step {
+            Ok(0) if rest.is_empty() => return Ok(()),
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => rest = &rest[n..],
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => wait_writable(&stdout),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_writable(stdout: &io::StdoutLock<'_>) {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let _ = poll(&mut [PollFd::new(stdout, PollFlags::OUT)], None);
+}
+
+#[cfg(not(unix))]
+fn wait_writable(_: &io::StdoutLock<'_>) {
+    std::thread::sleep(Duration::from_millis(10));
 }
 
 fn read_answer(cancelled: impl Fn() -> bool) -> Option<String> {

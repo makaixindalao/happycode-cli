@@ -6,6 +6,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::inbox::SendMode;
+use crate::memory::MemoryRecallMode;
+use crate::permission::AgentMode;
+use crate::project::{is_same_file, read_shared_file, repository_root};
+
 /// 命令列表展示摘要的最大字节数（按 UTF-8 字符边界安全截断）
 const DESCRIPTION_MAX_BYTES: usize = 60;
 
@@ -17,11 +22,12 @@ pub struct BuiltinCommand {
 }
 
 /// 按菜单展示顺序排列：前缀有歧义时，无副作用的命令排在前面（如 `/c` 先匹配到压缩而非清空）
-pub const BUILTINS: [BuiltinCommand; 10] = [
+pub const BUILTINS: [BuiltinCommand; 11] = [
     builtin("help", "", "查看帮助"),
     builtin("model", "[名称]", "切换模型"),
     builtin("effort", "[等级]", "切换思考等级"),
     builtin("mode", "[build|plan]", "切换权限模式"),
+    builtin("memory", "", "查看项目与兼容记忆"),
     builtin("compact", "[重点]", "压缩上下文"),
     builtin("config", "", "修改设置"),
     builtin("commands", "", "查看自定义命令"),
@@ -42,6 +48,106 @@ const fn builtin(
     }
 }
 
+/// `/config` 支持的运行时偏好设置项
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSetting {
+    Send(SendMode),
+    Recall(MemoryRecallMode),
+}
+
+/// 解析后的内置命令；参数已去掉首尾空白，没有时为空串
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Model(String),
+    Effort(String),
+    /// `None` 表示查看当前模式
+    Mode(Option<AgentMode>),
+    Memory,
+    Compact(String),
+    /// 修改运行时设置；`None` 表示查看
+    Config(Option<ConfigSetting>),
+    Commands,
+    Sessions,
+    Clear,
+    Exit,
+}
+
+impl Command {
+    /// 判断用户提交的一段内容是不是内置命令；`Ok(None)` 表示它是发给模型的内容。
+    /// 命令写法不对时返回原因，既不执行也不当成普通消息发出
+    pub fn parse(input: &str) -> Result<Option<Self>, String> {
+        let input = input.trim();
+        if matches!(input, "exit" | "quit" | "/quit") {
+            return Ok(Some(Self::Exit));
+        }
+        let Some(rest) = input.strip_prefix('/') else {
+            return Ok(None);
+        };
+        let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let args = args.trim();
+        if !BUILTINS.iter().any(|builtin| builtin.name == name) {
+            return Ok(None);
+        }
+        // 只有压缩重点是自由文本；其余参数出现换行，说明混进了别的内容
+        if name != "compact" && rest.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+            return Err(format!("/{name} 只能写在一行里，请把其余内容分开发送"));
+        }
+        let owned = args.to_string();
+        let command = match name {
+            "model" => Self::Model(owned),
+            "effort" => Self::Effort(owned),
+            "mode" if args.is_empty() => Self::Mode(None),
+            "mode" => match AgentMode::parse(args) {
+                Some(mode) => Self::Mode(Some(mode)),
+                None => return Err(format!("未知权限模式 {args}，可选 build、plan")),
+            },
+            "compact" => Self::Compact(owned),
+            "config" if args.is_empty() => Self::Config(None),
+            "config" => {
+                if let Some(mode) = args.strip_prefix("send ").and_then(SendMode::parse) {
+                    Self::Config(Some(ConfigSetting::Send(mode)))
+                } else if let Some(mode) =
+                    args.strip_prefix("recall ").and_then(MemoryRecallMode::parse)
+                {
+                    Self::Config(Some(ConfigSetting::Recall(mode)))
+                } else {
+                    return Err(format!(
+                        "未知设置 {args}，可选 send now|queue、recall auto|local|off"
+                    ));
+                }
+            }
+            _ if !args.is_empty() => return Err(format!("/{name} 不带参数")),
+            "help" => Self::Help,
+            "memory" => Self::Memory,
+            "commands" => Self::Commands,
+            "sessions" => Self::Sessions,
+            "clear" => Self::Clear,
+            _ => Self::Exit,
+        };
+        Ok(Some(command))
+    }
+}
+
+/// 把未发出的多条内容整理成可逐条放回输入框的段落：
+/// 相邻的普通消息合成一段，命令各自独立，避免后面的内容变成命令的参数
+pub fn group_unsent(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    let mut after_message = false;
+    for item in items.into_iter().filter(|item| !item.trim().is_empty()) {
+        let is_message = !item.trim_start().starts_with('/') && Command::parse(&item) == Ok(None);
+        match groups.last_mut() {
+            Some(last) if is_message && after_message => {
+                last.push('\n');
+                last.push_str(&item);
+            }
+            _ => groups.push(item),
+        }
+        after_message = is_message;
+    }
+    groups
+}
+
 /// 单条从 Markdown 文件加载的自定义斜杠命令
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomCommand {
@@ -55,78 +161,84 @@ pub struct CustomCommand {
 #[derive(Debug, Clone, Default)]
 pub struct CommandRegistry {
     commands: BTreeMap<String, CustomCommand>,
+    /// 没有加载的项目级模板及原因
+    pub notices: Vec<String>,
 }
 
 impl CommandRegistry {
     /// 从全局目录（`~/.happycode/commands`）和项目目录（`<work_dir>/.happycode/commands`）加载命令。
     /// 同名命令由后加载的项目目录覆盖全局目录。
     pub fn load(work_dir: &Path) -> Self {
-        let dirs = [
-            crate::config::default_home_dir().join("commands"),
-            work_dir.join(".happycode").join("commands"),
-        ];
-        Self::load_from_dirs(&dirs)
+        let mut registry = Self::default();
+        let user_dir = crate::config::default_home_dir().join("commands");
+        registry.scan(&user_dir, None);
+        let project_dir = work_dir.join(".happycode").join("commands");
+        // 在主目录下启动时两者是同一个目录
+        if !is_same_file(&project_dir, &user_dir) {
+            registry.scan(&project_dir, Some(repository_root(work_dir)));
+        }
+        registry
     }
 
-    /// 依次扫描给定目录直接包含的 `*.md` 文件；靠后的目录覆盖靠前目录的同名命令
-    pub fn load_from_dirs(dirs: &[PathBuf]) -> Self {
-        let mut commands = BTreeMap::new();
+    /// 扫描目录直接包含的 `*.md` 文件，覆盖已加载的同名命令。
+    /// 项目级目录须指定 `root`，按 [`read_shared_file`] 的限制读取
+    fn scan(&mut self, dir: &Path, root: Option<&Path>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
 
-        for dir in dirs {
-            if !dir.is_dir() {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            if !path.is_file() {
                 continue;
             }
-            let Ok(entries) = fs::read_dir(dir) else {
+            let is_md = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+            if !is_md {
+                continue;
+            }
+
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(|entry| entry.ok().map(|e| e.path()))
-                .collect();
-            paths.sort();
-
-            for path in paths {
-                if !path.is_file() {
-                    continue;
-                }
-                let is_md = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-                if !is_md {
-                    continue;
-                }
-
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let name = stem.trim().to_ascii_lowercase();
-                if !is_valid_command_name(&name) {
-                    continue;
-                }
-
-                let Ok(raw) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let template = raw.trim();
-                if template.is_empty() {
-                    continue;
-                }
-
-                let description = extract_description(template);
-                commands.insert(
-                    name.clone(),
-                    CustomCommand {
-                        name,
-                        description,
-                        template: template.to_string(),
-                        source_path: path,
-                    },
-                );
+            let name = stem.trim().to_ascii_lowercase();
+            if !is_valid_command_name(&name) {
+                continue;
             }
-        }
 
-        Self { commands }
+            let read = match root {
+                Some(root) => read_shared_file(&path, root),
+                None => fs::read_to_string(&path).map_err(Into::into),
+            };
+            let raw = match read {
+                Ok(raw) => raw,
+                Err(err) => {
+                    self.notices.push(format!("已忽略 {}：{err}", path.display()));
+                    continue;
+                }
+            };
+            let template = raw.trim();
+            if template.is_empty() {
+                continue;
+            }
+
+            let description = extract_description(template);
+            self.commands.insert(
+                name.clone(),
+                CustomCommand {
+                    name,
+                    description,
+                    template: template.to_string(),
+                    source_path: path,
+                },
+            );
+        }
     }
 
     /// 按字典序返回所有已加载的自定义命令
@@ -222,6 +334,95 @@ mod tests {
         }
     }
 
+    fn scanned(dirs: &[&Path]) -> CommandRegistry {
+        let mut registry = CommandRegistry::default();
+        for dir in dirs {
+            registry.scan(dir, None);
+        }
+        registry
+    }
+
+    #[test]
+    fn built_in_commands_are_recognized_before_anything_is_executed() {
+        let command = |input| Command::parse(input).unwrap();
+        assert_eq!(command(" /model  pro "), Some(Command::Model("pro".into())));
+        assert_eq!(command("/model"), Some(Command::Model(String::new())));
+        assert_eq!(command("/compact 接口\n测试"), Some(Command::Compact("接口\n测试".into())));
+        for exit in ["exit", "quit", "/quit", "/exit"] {
+            assert_eq!(command(exit), Some(Command::Exit), "{exit}");
+        }
+        for message in ["你好", "/usr/bin 是什么", "/review src", "/models", "exit\n然后"] {
+            assert_eq!(command(message), None, "{message}");
+        }
+        // 清单里的每个命令都能解析
+        for builtin in &BUILTINS {
+            let input = format!("/{}", builtin.name);
+            assert!(matches!(Command::parse(&input), Ok(Some(_))), "{input}");
+        }
+        for wrong in [
+            "/model x\n顺便改 README",
+            "/model\nx",
+            "/clear 全部",
+            "/memory extra",
+            "/effort high\n/clear",
+            "/mode paln",
+            "/config send nwo",
+            "/config recall invalid",
+        ] {
+            assert!(Command::parse(wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(command("/memory"), Some(Command::Memory));
+        assert_eq!(
+            command("/config recall auto"),
+            Some(Command::Config(Some(ConfigSetting::Recall(
+                MemoryRecallMode::Auto
+            ))))
+        );
+        assert_eq!(
+            command("/config recall local"),
+            Some(Command::Config(Some(ConfigSetting::Recall(
+                MemoryRecallMode::Local
+            ))))
+        );
+        assert_eq!(
+            command("/config recall off"),
+            Some(Command::Config(Some(ConfigSetting::Recall(
+                MemoryRecallMode::Off
+            ))))
+        );
+    }
+
+    #[test]
+    fn unsent_messages_are_joined_but_commands_stay_separate() {
+        let group = |items: &[&str]| group_unsent(items.iter().map(|item| item.to_string()));
+        assert_eq!(group(&["一", "二", "草稿"]), ["一\n二\n草稿"]);
+        assert_eq!(
+            group(&["/model x", "改 README", "跑测试", "/review a", "提交", ""]),
+            ["/model x", "改 README\n跑测试", "/review a", "提交"]
+        );
+        assert!(group(&[]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_templates_may_not_link_outside_the_repository() {
+        use std::os::unix::fs::symlink;
+        let dir = TestDir::new("links");
+        let repo = dir.path().join("repo");
+        let commands = repo.join("commands");
+        fs::create_dir_all(&commands).unwrap();
+        fs::write(dir.path().join("secret"), "token").unwrap();
+        fs::write(repo.join("shared.md"), "共用模板").unwrap();
+        symlink(dir.path().join("secret"), commands.join("leak.md")).unwrap();
+        symlink(repo.join("shared.md"), commands.join("ok.md")).unwrap();
+
+        let mut registry = CommandRegistry::default();
+        registry.scan(&commands, Some(&repo));
+        assert!(registry.expand("ok", "").is_some());
+        assert!(registry.expand("leak", "").is_none());
+        assert!(registry.notices.len() == 1 && registry.notices[0].contains("leak.md"));
+    }
+
     #[test]
     fn project_dir_overrides_global_dir_and_ignores_invalid_files() {
         let dir = TestDir::new("override");
@@ -241,11 +442,7 @@ mod tests {
         fs::write(project_dir.join("Review.md"), "# 项目审查\n请按项目规范审查").unwrap();
         fs::write(nested_dir.join("ignored.md"), "# 子目录命令\n不应加载").unwrap();
 
-        let registry = CommandRegistry::load_from_dirs(&[
-            global_dir.clone(),
-            project_dir.clone(),
-            dir.path().join("missing"),
-        ]);
+        let registry = scanned(&[&global_dir, &project_dir, &dir.path().join("missing")]);
 
         assert!(!registry.is_empty());
         let names: Vec<&str> = registry.list().iter().map(|c| c.name.as_str()).collect();
@@ -275,7 +472,7 @@ mod tests {
         )
         .unwrap();
 
-        let registry = CommandRegistry::load_from_dirs(&[dir.path().to_path_buf()]);
+        let registry = scanned(&[dir.path()]);
 
         // 含 $ARGUMENTS：全部替换（命令名大小写不敏感）
         let with_placeholder = registry
@@ -319,7 +516,7 @@ mod tests {
         )
         .unwrap();
 
-        let registry = CommandRegistry::load_from_dirs(&[dir.path().to_path_buf()]);
+        let registry = scanned(&[dir.path()]);
         let items = registry.list();
         let long_cmd = items.iter().find(|c| c.name == "long").unwrap();
         let plain_cmd = items.iter().find(|c| c.name == "plain").unwrap();

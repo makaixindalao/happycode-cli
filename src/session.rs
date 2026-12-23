@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::llm::Message;
 
@@ -77,18 +77,34 @@ pub struct ArchivedPaste {
 /// `.jsonl` 单行持久化条目（追加写，通过 `type` 字段区分记录类型）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum SessionEntry {
+pub enum SessionEntry {
     Meta(SessionMeta),
     Message { message: Message, ts: u64 },
     Compaction(Box<CompactionRecord>),
 }
 
-/// 【持久化层】基于只追加 `.jsonl` 的会话存储与大段粘贴归档管理器
-#[derive(Debug, Clone)]
+impl SessionEntry {
+    pub fn message(message: &Message) -> Self {
+        Self::Message {
+            message: message.clone(),
+            ts: now_unix_secs(),
+        }
+    }
+}
+
+/// 【持久化层】基于只追加 `.jsonl` 的会话存储与大段粘贴归档管理器。
+/// 打开期间独占会话文件，避免两个进程交错写入
+#[derive(Debug)]
 pub struct SessionStore {
     base_dir: PathBuf,
     session_id: String,
     file_path: PathBuf,
+    file: File,
+    /// 完整记录的总字节数
+    len: u64,
+    /// 文件此时应有的长度；比 `len` 长时，多出来的是没写完的残留
+    disk_len: u64,
+    damaged_lines: usize,
 }
 
 impl SessionStore {
@@ -111,105 +127,96 @@ impl SessionStore {
             created_at_secs: now_unix_secs(),
         };
 
-        let mut line =
-            serde_json::to_string(&SessionEntry::Meta(meta)).context("序列化会话元数据失败")?;
-        line.push('\n');
-
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create_new(true)
-            .write(true)
+            .append(true)
             .open(&file_path)
             .with_context(|| format!("创建会话文件失败: {}", file_path.display()))?;
-        file.write_all(line.as_bytes())
-            .with_context(|| format!("写入会话元数据失败: {}", file_path.display()))?;
-        file.flush()
-            .with_context(|| format!("刷新会话文件失败: {}", file_path.display()))?;
-
-        Ok(Self {
+        lock(&file, &session_id)?;
+        let mut store = Self {
             base_dir,
             session_id,
             file_path,
-        })
+            file,
+            len: 0,
+            disk_len: 0,
+            damaged_lines: 0,
+        };
+        store.append(&[SessionEntry::Meta(meta)])?;
+        Ok(store)
     }
 
-    /// 打开已有会话并按压缩边界回放有效对话消息（不含 System Prompt）
+    /// 打开已有会话并按压缩边界回放有效对话消息（不含 System Prompt）。
+    /// 末尾没写完的记录会被清除，中间损坏的行跳过，见 [`Self::damaged_lines`]
     pub fn open_existing(
         base_dir: PathBuf,
         session_id: &str,
     ) -> Result<(Self, SessionMeta, Vec<Message>)> {
         validate_session_id(session_id)?;
         let file_path = base_dir.join(format!("{session_id}.jsonl"));
-        let file = File::open(&file_path)
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&file_path)
             .with_context(|| format!("打开会话文件失败: {}", file_path.display()))?;
+        // 先独占再读取：否则可能把另一个进程正在写的内容当成残留
+        lock(&file, session_id)?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)
+            .with_context(|| format!("读取会话文件失败: {}", file_path.display()))?;
+        let log = parse_log(&raw);
 
         let mut meta: Option<SessionMeta> = None;
         let mut active_messages: Vec<Message> = Vec::new();
-        // 仅当解析失败的行是文件最后一条非空行（例如进程崩溃导致的半行截断）时允许优雅忽略
-        let mut pending_err: Option<(usize, serde_json::Error)> = None;
-
-        for (idx, line_res) in BufReader::new(file).lines().enumerate() {
-            let line_no = idx + 1;
-            let raw = line_res.with_context(|| {
-                format!("读取会话文件第 {line_no} 行失败: {}", file_path.display())
-            })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            if let Some((prev_line, err)) = pending_err.take() {
-                return Err(err).with_context(|| {
-                    format!(
-                        "解析会话文件第 {prev_line} 行失败: {}",
-                        file_path.display()
-                    )
-                });
-            }
-
-            match serde_json::from_str::<SessionEntry>(trimmed) {
-                Ok(SessionEntry::Meta(m)) => {
+        for entry in log.entries {
+            match entry {
+                SessionEntry::Meta(m) => {
                     meta.get_or_insert(m);
                 }
-                Ok(SessionEntry::Message { message, .. }) => {
-                    active_messages.push(message);
-                }
-                Ok(SessionEntry::Compaction(rec)) => {
-                    let rec = *rec;
-                    active_messages.clear();
-                    active_messages.push(rec.summary_message);
-                    active_messages.push(rec.ack_message);
+                SessionEntry::Message { message, .. } => active_messages.push(message),
+                SessionEntry::Compaction(rec) => {
+                    active_messages = vec![rec.summary_message, rec.ack_message];
                     active_messages.extend(rec.kept_messages);
-                }
-                Err(err) => {
-                    pending_err = Some((line_no, err));
                 }
             }
         }
-
         let Some(meta) = meta else {
-            if let Some((line_no, err)) = pending_err {
-                return Err(err).with_context(|| {
-                    format!("解析会话文件第 {line_no} 行失败: {}", file_path.display())
-                });
-            }
             bail!("会话文件缺少元数据头: {}", file_path.display());
         };
 
-        let store = Self {
+        let mut store = Self {
             base_dir,
             session_id: session_id.to_string(),
             file_path,
+            file,
+            len: log.complete_len as u64,
+            disk_len: raw.len() as u64,
+            damaged_lines: log.damaged,
         };
+        if log.needs_newline {
+            store.write(b"\n")?;
+        }
         Ok((store, meta, active_messages))
     }
 
-    /// 查找最近更新的会话 ID（可选按工作目录过滤）
-    pub fn find_latest_session_id(
-        base_dir: &Path,
-        work_dir: Option<&Path>,
-    ) -> Result<Option<String>> {
-        let sessions = Self::list_sessions(base_dir, work_dir, 1)?;
-        Ok(sessions.into_iter().next().map(|s| s.session_id))
+    /// 打开时跳过的损坏行数
+    pub fn damaged_lines(&self) -> usize {
+        self.damaged_lines
+    }
+
+    /// 打开当前目录最近的会话，跳过正在别的 hac 里使用的；返回会话、消息与跳过的个数。
+    /// 全都在使用时报错
+    pub fn open_latest(base_dir: &Path, work_dir: &Path) -> Result<Option<(Self, Vec<Message>, usize)>> {
+        let mut in_use = None;
+        let sessions = Self::list_sessions(base_dir, Some(work_dir), usize::MAX)?;
+        for (skipped, session) in sessions.iter().enumerate() {
+            match Self::open_existing(base_dir.to_path_buf(), &session.session_id) {
+                Ok((store, _, messages)) => return Ok(Some((store, messages, skipped))),
+                Err(err) if err.is::<InUse>() => in_use = in_use.or(Some(err)),
+                Err(err) => return Err(err),
+            }
+        }
+        in_use.map_or(Ok(None), Err)
     }
 
     /// 扫描目录中的 `.jsonl` 会话并按最近更新时间倒序返回摘要列表
@@ -275,19 +282,64 @@ impl SessionStore {
         self.base_dir.join(format!("{}_pastes", self.session_id))
     }
 
-    /// 追加一条对话消息到 `.jsonl` 并立即刷盘
-    pub fn append_message(&self, message: &Message) -> Result<()> {
-        let entry = SessionEntry::Message {
-            message: message.clone(),
-            ts: now_unix_secs(),
-        };
-        self.append_entry(&entry)
+    /// 追加一组记录。要么全部写入，要么报错且不留下残缺内容
+    pub fn append(&mut self, entries: &[SessionEntry]) -> Result<()> {
+        let mut data = Vec::new();
+        for entry in entries {
+            serde_json::to_writer(&mut data, entry).context("序列化会话记录失败")?;
+            data.push(b'\n');
+        }
+        self.write(&data)
     }
 
-    /// 追加一条上下文压缩边界记录到 `.jsonl` 并立即刷盘
-    pub fn append_compaction(&self, record: &CompactionRecord) -> Result<()> {
-        let entry = SessionEntry::Compaction(Box::new(record.clone()));
-        self.append_entry(&entry)
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        let shown = self.file_path.display();
+        // 不支持文件锁时可能有别的 hac 写过；编辑器、同步工具也可能把文件换成了另一个
+        if !self.is_untouched() {
+            return Err(Detached(shown.to_string()).into());
+        }
+        let written = (|| {
+            if self.disk_len > self.len {
+                self.file.set_len(self.len)?;
+            }
+            self.file.write_all(data)
+        })();
+        match written {
+            // 比这更长说明别人也写了，下次写入前会发现
+            Ok(()) => {
+                self.len += data.len() as u64;
+                self.disk_len = self.len;
+            }
+            Err(_) => {
+                let _ = self.file.set_len(self.len);
+                self.disk_len = self.file.metadata().map_or(self.len, |file| file.len());
+            }
+        }
+        written.with_context(|| format!("写入会话文件失败: {shown}"))
+    }
+
+    fn is_untouched(&self) -> bool {
+        let (Ok(on_disk), Ok(opened)) = (fs::metadata(&self.file_path), self.file.metadata()) else {
+            return false;
+        };
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            (on_disk.dev(), on_disk.ino()) == (opened.dev(), opened.ino())
+        };
+        #[cfg(not(unix))]
+        let same = on_disk.len() == opened.len();
+        same && on_disk.len() == self.disk_len
+    }
+
+    /// 模拟磁盘不可写
+    #[cfg(test)]
+    pub fn fail_writes(&mut self, fail: bool) {
+        self.file = match fail {
+            true => File::open(&self.file_path),
+            false => OpenOptions::new().append(true).open(&self.file_path),
+        }
+        .unwrap();
     }
 
     /// 检测超长用户输入并外置归档到 `<session_id>_pastes/paste_NNN.txt`
@@ -327,22 +379,85 @@ impl SessionStore {
             }
         }
     }
+}
 
-    fn append_entry(&self, entry: &SessionEntry) -> Result<()> {
-        let mut line = serde_json::to_string(entry).context("序列化会话记录失败")?;
-        line.push('\n');
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.file_path)
-            .with_context(|| format!("打开会话文件失败: {}", self.file_path.display()))?;
-        file.write_all(line.as_bytes())
-            .with_context(|| format!("写入会话文件失败: {}", self.file_path.display()))?;
-        file.flush()
-            .with_context(|| format!("刷新会话文件失败: {}", self.file_path.display()))?;
-        Ok(())
+/// 独占会话文件，直到文件关闭。Windows 的文件锁会让 `/sessions` 也读不了它，因此不加
+fn lock(file: &File, session_id: &str) -> Result<()> {
+    if cfg!(windows) {
+        return Ok(());
     }
+    // 刚退出的 hac 可能还没来得及释放，稍等片刻
+    for _ in 0..20 {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            // 有些网络文件系统不支持文件锁
+            Err(TryLockError::Error(err)) => {
+                tracing::warn!(error = %err, "无法锁定会话文件");
+                return Ok(());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    Err(InUse(session_id.to_string()).into())
+}
+
+/// 会话文件被另一个进程占用
+#[derive(Debug)]
+struct InUse(String);
+
+impl std::fmt::Display for InUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "会话 {} 正在另一个 hac 里使用", self.0)
+    }
+}
+
+impl std::error::Error for InUse {}
+
+/// 会话文件已不是打开时的那个，或被别的程序写过；在它恢复原样之前不再写入
+#[derive(Debug)]
+pub struct Detached(String);
+
+impl std::fmt::Display for Detached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "会话文件被别的程序改动或替换过，为免覆盖已停止写入: {}", self.0)
+    }
+}
+
+impl std::error::Error for Detached {}
+
+/// 会话文件的内容
+struct Log {
+    entries: Vec<SessionEntry>,
+    /// 到最后一条完整记录为止的字节数；其后是没写完的残留
+    complete_len: usize,
+    /// 最后一条记录完整，只差换行
+    needs_newline: bool,
+    damaged: usize,
+}
+
+/// 按字节逐行解析：残留可能断在一个汉字中间
+fn parse_log(raw: &[u8]) -> Log {
+    let mut log = Log {
+        entries: Vec::new(),
+        complete_len: raw.len(),
+        needs_newline: false,
+        damaged: 0,
+    };
+    let mut at = 0;
+    for line in raw.split_inclusive(|&byte| byte == b'\n') {
+        let terminated = line.ends_with(b"\n");
+        match serde_json::from_slice(line) {
+            Ok(entry) => {
+                log.entries.push(entry);
+                log.needs_newline = !terminated;
+            }
+            Err(_) if line.trim_ascii().is_empty() => {}
+            Err(_) if terminated => log.damaged += 1,
+            Err(_) => log.complete_len = at,
+        }
+        at += line.len();
+    }
+    log
 }
 
 struct IndexedSummary {
@@ -351,56 +466,32 @@ struct IndexedSummary {
 }
 
 fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
-    let file = File::open(path).ok()?;
-    let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
-
+    let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
     let mut meta: Option<SessionMeta> = None;
     let mut updated_at_secs: u64 = 0;
     let mut message_count: usize = 0;
     let mut preview = String::new();
-    let mut pending_parse_failed = false;
 
-    for line_res in BufReader::new(file).lines() {
-        let raw = line_res.ok()?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // 仅容忍尾部半行截断；中间行损坏则忽略该损坏文件以免阻断会话列表
-        if pending_parse_failed {
-            return None;
-        }
-
-        match serde_json::from_str::<SessionEntry>(trimmed) {
-            Ok(SessionEntry::Meta(m)) => {
+    for entry in parse_log(&fs::read(path).ok()?).entries {
+        match entry {
+            SessionEntry::Meta(m) => {
                 updated_at_secs = updated_at_secs.max(m.created_at_secs);
                 meta.get_or_insert(m);
             }
-            Ok(SessionEntry::Message { message, ts }) => {
+            SessionEntry::Message { message, ts } => {
                 message_count += 1;
                 updated_at_secs = updated_at_secs.max(ts);
-                if preview.is_empty()
-                    && message.role == "user"
-                    && let Some(content) = message.content.as_deref()
-                {
-                    let candidate = make_preview(content);
-                    if !candidate.is_empty() {
-                        preview = candidate;
-                    }
+                if preview.is_empty() && message.role == "user" {
+                    preview = make_preview(message.content.as_deref().unwrap_or(""));
                 }
             }
-            Ok(SessionEntry::Compaction(rec)) => {
+            SessionEntry::Compaction(rec) => {
                 updated_at_secs = updated_at_secs.max(rec.created_at_secs);
-            }
-            Err(_) => {
-                pending_parse_failed = true;
             }
         }
     }
 
     let meta = meta?;
-    let updated_at_secs = updated_at_secs.max(meta.created_at_secs);
-
     Some(IndexedSummary {
         summary: SessionSummary {
             session_id: meta.session_id,
@@ -429,7 +520,7 @@ fn validate_session_id(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn now_unix_secs() -> u64 {
+pub fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -519,7 +610,7 @@ mod tests {
         assert!(sid.starts_with("happycode-"));
         assert_ne!(sid, generate_session_id());
 
-        let store =
+        let mut store =
             SessionStore::create(dir.path().to_path_buf(), sid.clone(), &work_dir, "deepseek-chat")
                 .unwrap();
         assert_eq!(store.session_id(), sid);
@@ -546,9 +637,13 @@ mod tests {
             assistant_msg("已读取完成。"),
         ];
 
-        for msg in &messages {
-            store.append_message(msg).unwrap();
-        }
+        store.append(&messages.each_ref().map(SessionEntry::message)).unwrap();
+
+        // 使用期间别的进程不能打开；列出会话不受影响
+        #[cfg(unix)]
+        assert!(SessionStore::open_existing(dir.path().to_path_buf(), &sid).is_err());
+        assert_eq!(SessionStore::list_sessions(dir.path(), None, 9).unwrap().len(), 1);
+        drop(store);
 
         let (reopened, meta, loaded) =
             SessionStore::open_existing(dir.path().to_path_buf(), &sid).unwrap();
@@ -568,13 +663,13 @@ mod tests {
         let work_dir = dir.path().join("repo");
         let sid = "sess_compact_01".to_string();
 
-        let store =
+        let mut store =
             SessionStore::create(dir.path().to_path_buf(), sid.clone(), &work_dir, "deepseek-chat")
                 .unwrap();
-
-        store.append_message(&Message::user("早期消息 1")).unwrap();
-        store.append_message(&assistant_msg("早期回复 1")).unwrap();
-        store.append_message(&Message::user("早期消息 2")).unwrap();
+        let mut say = |message: &Message| store.append(&[SessionEntry::message(message)]).unwrap();
+        say(&Message::user("早期消息 1"));
+        say(&assistant_msg("早期回复 1"));
+        say(&Message::user("早期消息 2"));
 
         let compaction = CompactionRecord {
             summary_message: Message::user("【压缩摘要】已完成基础排查"),
@@ -584,29 +679,23 @@ mod tests {
             modified_files: vec!["src/session.rs".to_string()],
             created_at_secs: now_unix_secs(),
         };
-        store.append_compaction(&compaction).unwrap();
-
         let post_user = Message::user("压缩后的新问题");
         let post_assistant = assistant_msg("压缩后的新回答");
-        store.append_message(&post_user).unwrap();
-        store.append_message(&post_assistant).unwrap();
+        store
+            .append(&[
+                SessionEntry::Compaction(Box::new(compaction.clone())),
+                SessionEntry::message(&post_user),
+                SessionEntry::message(&post_assistant),
+            ])
+            .unwrap();
+        let file_path = store.file_path().to_path_buf();
+        drop(store);
 
         // 验证磁盘上的原始记录完整保留（1 meta + 3 pre + 1 compaction + 2 post = 7 行）
-        let raw_content = fs::read_to_string(store.file_path()).unwrap();
-        let raw_lines: Vec<&str> = raw_content.lines().collect();
-        assert_eq!(raw_lines.len(), 7);
+        let raw_content = fs::read_to_string(&file_path).unwrap();
+        assert_eq!(raw_content.lines().count(), 7);
         assert!(raw_content.contains("早期消息 1"));
         assert!(raw_content.contains(r#""type":"compaction""#));
-
-        // 模拟尾部崩溃写入半行 JSON，open_existing 应能优雅跳过并正常回放
-        let mut raw_file = OpenOptions::new()
-            .append(true)
-            .open(store.file_path())
-            .unwrap();
-        raw_file
-            .write_all(b"{\"type\":\"message\",\"message\":{\"role\":\"us")
-            .unwrap();
-        raw_file.flush().unwrap();
 
         let (_, _, active) = SessionStore::open_existing(dir.path().to_path_buf(), &sid).unwrap();
         let expected = [
@@ -620,6 +709,44 @@ mod tests {
         for (actual, exp) in active.iter().zip(expected.iter()) {
             assert_message_eq(actual, exp);
         }
+    }
+
+    #[test]
+    fn damaged_sessions_can_be_resumed_again_and_again() {
+        let dir = TestDir::new("damaged");
+        let path = dir.path().join("s.jsonl");
+        let open = || {
+            let (store, _, messages) =
+                SessionStore::open_existing(dir.path().to_path_buf(), "s").unwrap();
+            let texts: Vec<_> = messages.into_iter().filter_map(|m| m.content).collect();
+            (store, texts)
+        };
+        let mut store =
+            SessionStore::create(dir.path().to_path_buf(), "s".into(), dir.path(), "m").unwrap();
+        store.append(&[SessionEntry::message(&Message::user("一"))]).unwrap();
+        drop(store);
+        let intact = fs::read(&path).unwrap();
+
+        // 每一种断点：断在半行、断在汉字中间、只差换行；续写后都能再次打开
+        let next = serde_json::to_vec(&SessionEntry::message(&Message::user("二"))).unwrap();
+        for cut in 1..=next.len() {
+            fs::write(&path, [&intact, &next[..cut]].concat()).unwrap();
+            let (mut store, texts) = open();
+            let kept: &[&str] = if cut == next.len() { &["一", "二"] } else { &["一"] };
+            assert_eq!(texts, kept);
+            store.append(&[SessionEntry::message(&Message::user("三"))]).unwrap();
+            drop(store);
+            let (store, texts) = open();
+            assert_eq!(texts, [kept, &["三"]].concat());
+            assert_eq!(store.damaged_lines(), 0);
+        }
+
+        // 旧版本在残行后续写过的文件：跳过坏行，其余照常恢复
+        let good = [&next[..], b"\n"].concat();
+        fs::write(&path, [&intact, &next[..9], &good, &good].concat()).unwrap();
+        let (store, texts) = open();
+        assert_eq!((texts, store.damaged_lines()), (vec!["一".into(), "二".into()], 1));
+        assert_eq!(SessionStore::list_sessions(dir.path(), None, 9).unwrap()[0].message_count, 2);
     }
 
     #[test]
@@ -652,10 +779,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(
-            SessionStore::find_latest_session_id(&missing, None).unwrap(),
-            None
-        );
+        assert!(SessionStore::open_latest(&missing, dir.path()).unwrap().is_none());
 
         let work_a = dir.path().join("work_a");
         let work_b = dir.path().join("work_b");
@@ -756,22 +880,45 @@ mod tests {
         assert_eq!(only_a[1].session_id, "sess_a_old");
         assert_eq!(only_a[1].preview, "第一行 第二行测试预览");
 
-        assert_eq!(
-            SessionStore::find_latest_session_id(dir.path(), Some(&work_a)).unwrap(),
-            Some("sess_a_new".to_string())
-        );
-        assert_eq!(
-            SessionStore::find_latest_session_id(dir.path(), Some(&work_b)).unwrap(),
-            Some("sess_b_latest".to_string())
-        );
-        assert_eq!(
-            SessionStore::find_latest_session_id(dir.path(), Some(&work_c)).unwrap(),
-            None
-        );
-        assert_eq!(
-            SessionStore::find_latest_session_id(dir.path(), None).unwrap(),
-            Some("sess_b_latest".to_string())
-        );
+        let latest = |work_dir: &Path| {
+            let found = SessionStore::open_latest(dir.path(), work_dir).unwrap();
+            found.map(|(store, _, skipped)| (store, skipped))
+        };
+        assert_eq!(latest(&work_b).unwrap().0.session_id(), "sess_b_latest");
+        assert!(latest(&work_c).is_none());
+        // 最近的正在使用时，打开更早的那个；全都在使用时报错
+        let (newest, skipped) = latest(&work_a).unwrap();
+        assert_eq!((newest.session_id(), skipped), ("sess_a_new", 0));
+        let (older, skipped) = latest(&work_a).unwrap();
+        assert_eq!((older.session_id(), skipped), ("sess_a_old", 1));
+        let err = SessionStore::open_latest(dir.path(), &work_a).unwrap_err();
+        assert!(err.to_string().contains("sess_a_new 正在另一个 hac 里使用"));
+    }
+
+    #[test]
+    fn never_writes_over_a_file_someone_else_changed() {
+        let dir = TestDir::new("foreign");
+        let path = dir.path().join("s.jsonl");
+        let ask = |store: &mut SessionStore, text: &str| {
+            store.append(&[SessionEntry::message(&Message::user(text))])
+        };
+        let mut store =
+            SessionStore::create(dir.path().to_path_buf(), "s".into(), dir.path(), "m").unwrap();
+        ask(&mut store, "一").unwrap();
+
+        // 不支持文件锁时，另一个 hac 写过的内容不能被截掉
+        let mut raw = fs::read(&path).unwrap();
+        raw.extend_from_slice("别人写的\n".as_bytes());
+        fs::write(&path, &raw).unwrap();
+        assert!(ask(&mut store, "二").is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        // 文件被换成另一个时报错，而不是写到已经看不见的旧文件里
+        raw.truncate(store.len as usize);
+        fs::write(dir.path().join("new"), &raw).unwrap();
+        fs::rename(dir.path().join("new"), &path).unwrap();
+        assert!(ask(&mut store, "二").is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
     }
 
     #[test]

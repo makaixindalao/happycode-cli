@@ -427,6 +427,7 @@ dependencies = [
  "ignore",
  "regex",
  "reqwest",
+ "ring",
  "rustix",
  "rustyline",
  "serde",

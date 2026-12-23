@@ -6,7 +6,9 @@ use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 use crate::llm::Usage;
+use crate::memory::RecalledMemory;
 use crate::permission::ApprovalDecision;
+use crate::project::Unconfirmed;
 use crate::screen::Screen;
 use crate::style::{
     ACCENT, ACCENT_STRONG, CODE, DANGER, MUTED, PROMPT, RESET, STRONG, SUCCESS, WARNING, fit,
@@ -66,8 +68,9 @@ pub struct WelcomeInfo<'a> {
     pub version: &'a str,
     pub work_dir: &'a Path,
     pub session_id: &'a str,
-    pub config_path: Option<&'a Path>,
+    pub config_paths: Vec<&'a Path>,
     pub guide_path: Option<&'a Path>,
+    pub memory_summary: Option<String>,
     pub resumed_notice: Option<&'a str>,
     pub custom_command_count: usize,
     pub log_dir: Option<&'a Path>,
@@ -88,11 +91,15 @@ pub fn print_welcome(info: &WelcomeInfo<'_>, cols: usize, use_color: bool) {
     if let Some(guide) = info.guide_path {
         rows.push(("规范", shorten_home(guide)));
     }
+    if let Some(memory) = &info.memory_summary {
+        rows.push(("记忆", memory.clone()));
+    }
     if info.custom_command_count > 0 {
         rows.push(("命令", format!("{} 个自定义命令", info.custom_command_count)));
     }
-    if let Some(config) = info.config_path {
-        rows.push(("配置", shorten_home(config)));
+    if !info.config_paths.is_empty() {
+        let paths: Vec<_> = info.config_paths.iter().map(|path| shorten_home(path)).collect();
+        rows.push(("配置", paths.join(" + ")));
     }
     if let Some(logs) = info.log_dir {
         rows.push(("日志", shorten_home(logs)));
@@ -113,6 +120,44 @@ pub fn print_welcome(info: &WelcomeInfo<'_>, cols: usize, use_color: bool) {
     if let Some(resumed) = info.resumed_notice {
         print_notice(use_color, Notice::Done, resumed);
     }
+}
+
+/// 询问是否信任项目自带的配置。内容可能来自陌生人，逐行清理后原样展示，不只给结论
+pub fn confirm_project_config(use_color: bool, request: &Unconfirmed<'_>) -> bool {
+    const MAX_LINES: usize = 40;
+    let reason = if request.changed {
+        "的内容与上次确认时不同"
+    } else {
+        "是项目自带的配置，还没有确认过"
+    };
+    println!(
+        "\n{}",
+        format_notice(use_color, Notice::Warn, &format!("{} {reason}", shorten_home(request.path)))
+    );
+    println!("    它决定密钥发往哪个地址、哪些操作不用询问，请只信任你了解的项目：\n");
+    if request.replaces_permission {
+        println!("    其中的权限规则会取代你自己配置的全部权限规则。\n");
+    }
+    let review = strip_control(&request.review);
+    let total = review.lines().count();
+    for line in review.lines().take(MAX_LINES) {
+        println!("    {}", paint(use_color, MUTED, line));
+    }
+    if total > MAX_LINES {
+        let more = format!("还有 {} 行没有显示，请先打开文件查看", total - MAX_LINES);
+        println!("{}", format_notice(use_color, Notice::Warn, &more));
+    }
+    print!(
+        "\n{}{}{}",
+        paint(use_color, WARNING, PROMPT),
+        paint(use_color, STRONG, "信任并使用这份配置？"),
+        paint(use_color, MUTED, " y 信任 · n 本次不使用（默认） ")
+    );
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    let read = io::stdin().read_line(&mut answer);
+    println!();
+    read.is_ok() && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// 不经输入框、直接写进正文的用户提问，外观与输入框提交后一致
@@ -162,7 +207,7 @@ pub fn prompt_approval(
     let question = format!("允许执行 {tool_name}？");
     let grant_label = format!("{grant_key}({})", fit(grant_pattern, 28));
     let full = format!(" y 允许一次 · a 本会话放行 {grant_label} · n 拒绝（默认） ");
-    let medium = " y 允许一次 · a 本会话同类放行 · n 拒绝（默认） ";
+    let medium = " y 允许一次 · a 本会话放行 · n 拒绝（默认） ";
     let short = " y / a 放行 / n ";
     // 预留提示符与几列输入空间，避免用户键入时折行
     let cols = screen.cols();
@@ -707,12 +752,21 @@ impl StreamRenderer {
     }
 
     pub fn on_permission_granted(&mut self, key: &str, pattern: &str) {
-        if !self.headless {
-            let text = format!("本会话已放行 {key}({pattern})");
-            let line = format_notice(self.use_color, Notice::Done, &text);
-            self.line(Block::Tools, &line);
-            let _ = self.out.flush();
+        self.notice(Notice::Done, &format!("本会话已放行 {key}({pattern})"));
+    }
+
+    pub fn on_memory_recalled(&mut self, items: &[RecalledMemory]) {
+        if items.is_empty() {
+            return;
         }
+        let labels: Vec<String> = items
+            .iter()
+            .map(|item| format!("{} [{}]", item.name, item.source.label()))
+            .collect();
+        self.notice(
+            Notice::Info,
+            &format!("已按需召回 {} 条记忆：{}", items.len(), labels.join("、")),
+        );
     }
 
     /// 用户在本轮进行中发出的内容，写在模型看到它的位置
@@ -763,7 +817,8 @@ impl StreamRenderer {
         let _ = writeln!(self.out, "{text}");
     }
 
-    fn notice(&mut self, kind: Notice, text: &str) {
+    /// 任务进行中的提示
+    pub fn notice(&mut self, kind: Notice, text: &str) {
         self.close_streams();
         let line = format_notice(self.use_color, kind, text);
         if self.headless {
