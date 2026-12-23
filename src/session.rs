@@ -79,8 +79,17 @@ pub struct ArchivedPaste {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum SessionEntry {
     Meta(SessionMeta),
-    Message { message: Message, ts: u64 },
+    Message {
+        message: Message,
+        ts: u64,
+    },
     Compaction(Box<CompactionRecord>),
+    Rewind {
+        keep_messages: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_id: Option<String>,
+        ts: u64,
+    },
 }
 
 /// 【持久化层】基于只追加 `.jsonl` 的会话存储与大段粘贴归档管理器
@@ -132,7 +141,26 @@ impl SessionStore {
         })
     }
 
-    /// 打开已有会话并按压缩边界回放有效对话消息（不含 System Prompt）
+    /// 从给定活跃消息快照克隆创建一个独立新会话（原会话不受影响）
+    #[allow(dead_code)]
+    pub fn fork(
+        base_dir: PathBuf,
+        new_session_id: String,
+        work_dir: &Path,
+        model: &str,
+        messages: &[Message],
+    ) -> Result<Self> {
+        let store = Self::create(base_dir, new_session_id, work_dir, model)?;
+        for msg in messages {
+            if let Err(err) = store.append_message(msg) {
+                let _ = fs::remove_file(&store.file_path);
+                return Err(err);
+            }
+        }
+        Ok(store)
+    }
+
+    /// 打开已有会话并按压缩与回退边界回放有效对话消息（不含 System Prompt）
     pub fn open_existing(
         base_dir: PathBuf,
         session_id: &str,
@@ -179,6 +207,9 @@ impl SessionStore {
                     active_messages.push(rec.summary_message);
                     active_messages.push(rec.ack_message);
                     active_messages.extend(rec.kept_messages);
+                }
+                Ok(SessionEntry::Rewind { keep_messages, .. }) => {
+                    active_messages.truncate(keep_messages);
                 }
                 Err(err) => {
                     pending_err = Some((line_no, err));
@@ -275,6 +306,31 @@ impl SessionStore {
         self.base_dir.join(format!("{}_pastes", self.session_id))
     }
 
+    /// 子代理完整轨迹目录：`<base_dir>/<session_id>_subagents`
+    #[allow(dead_code)]
+    pub fn subagents_dir(&self) -> PathBuf {
+        self.base_dir.join(format!("{}_subagents", self.session_id))
+    }
+
+    /// 自动文件快照目录：`<base_dir>/<session_id>_checkpoints`
+    #[allow(dead_code)]
+    pub fn checkpoints_dir(&self) -> PathBuf {
+        self.base_dir
+            .join(format!("{}_checkpoints", self.session_id))
+    }
+
+    /// 工作流状态与产物目录：`<base_dir>/<session_id>_workflows`
+    #[allow(dead_code)]
+    pub fn workflows_dir(&self) -> PathBuf {
+        self.base_dir.join(format!("{}_workflows", self.session_id))
+    }
+
+    /// 超大工具输出落盘目录：`<base_dir>/<session_id>_outputs`
+    #[allow(dead_code)]
+    pub fn outputs_dir(&self) -> PathBuf {
+        self.base_dir.join(format!("{}_outputs", self.session_id))
+    }
+
     /// 追加一条对话消息到 `.jsonl` 并立即刷盘
     pub fn append_message(&self, message: &Message) -> Result<()> {
         let entry = SessionEntry::Message {
@@ -287,6 +343,21 @@ impl SessionStore {
     /// 追加一条上下文压缩边界记录到 `.jsonl` 并立即刷盘
     pub fn append_compaction(&self, record: &CompactionRecord) -> Result<()> {
         let entry = SessionEntry::Compaction(Box::new(record.clone()));
+        self.append_entry(&entry)
+    }
+
+    /// 追加一条回退边界记录到 `.jsonl`（保持严格只追加）
+    #[allow(dead_code)]
+    pub fn append_rewind(
+        &self,
+        keep_messages: usize,
+        checkpoint_id: Option<String>,
+    ) -> Result<()> {
+        let entry = SessionEntry::Rewind {
+            keep_messages,
+            checkpoint_id,
+            ts: now_unix_secs(),
+        };
         self.append_entry(&entry)
     }
 
@@ -391,6 +462,12 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
             }
             Ok(SessionEntry::Compaction(rec)) => {
                 updated_at_secs = updated_at_secs.max(rec.created_at_secs);
+            }
+            Ok(SessionEntry::Rewind {
+                keep_messages, ts, ..
+            }) => {
+                updated_at_secs = updated_at_secs.max(ts);
+                message_count = message_count.min(keep_messages);
             }
             Err(_) => {
                 pending_parse_failed = true;
@@ -830,5 +907,101 @@ mod tests {
         assert_eq!(second.line_count, 1);
         assert_eq!(second.char_count, LARGE_PASTE_CHAR_THRESHOLD + 1);
         assert_eq!(fs::read_to_string(&second.path).unwrap(), many_chars);
+    }
+
+    #[test]
+    fn replays_append_only_rewind_entries_and_updates_summary() {
+        let dir = TestDir::new("rewind");
+        let sid = "sess_rewind".to_string();
+        let store = SessionStore::create(
+            dir.path().to_path_buf(),
+            sid.clone(),
+            dir.path(),
+            "deepseek-chat",
+        )
+        .unwrap();
+
+        let m1 = Message::user("第一条");
+        let m2 = assistant_msg("第一条回复");
+        let m3 = Message::user("第二条");
+        let m4 = assistant_msg("第二条回复");
+        let m5 = Message::user("回退后的新消息");
+        for msg in [&m1, &m2, &m3, &m4] {
+            store.append_message(msg).unwrap();
+        }
+        store.append_rewind(2, Some("cp_1".to_string())).unwrap();
+        store.append_message(&m5).unwrap();
+
+        // 原始 .jsonl 保持只追加（1 meta + 4 msg + 1 rewind + 1 msg = 7 行）
+        let raw = fs::read_to_string(store.file_path()).unwrap();
+        assert_eq!(raw.lines().count(), 7);
+        assert!(raw.contains(r#""type":"rewind""#));
+        assert!(raw.contains(r#""checkpoint_id":"cp_1""#));
+
+        let (_, _, loaded) = SessionStore::open_existing(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_message_eq(&loaded[0], &m1);
+        assert_message_eq(&loaded[1], &m2);
+        assert_message_eq(&loaded[2], &m5);
+
+        // 回退数大于当前消息数时安全保留全部；回退到 0 清空活跃消息
+        store.append_rewind(10, None).unwrap();
+        let (_, _, unchanged) =
+            SessionStore::open_existing(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(unchanged.len(), 3);
+
+        store.append_rewind(0, None).unwrap();
+        let (_, _, empty) = SessionStore::open_existing(dir.path().to_path_buf(), &sid).unwrap();
+        assert!(empty.is_empty());
+
+        let summaries = SessionStore::list_sessions(dir.path(), None, 5).unwrap();
+        assert_eq!(summaries[0].message_count, 0);
+    }
+
+    #[test]
+    fn forks_session_and_exposes_auxiliary_directories() {
+        let dir = TestDir::new("fork");
+        let work_dir = dir.path().join("repo");
+        let messages = vec![Message::user("hello"), assistant_msg("world")];
+        let forked = SessionStore::fork(
+            dir.path().to_path_buf(),
+            "sess_forked".to_string(),
+            &work_dir,
+            "deepseek-reasoner",
+            &messages,
+        )
+        .unwrap();
+
+        assert_eq!(
+            forked.subagents_dir(),
+            dir.path().join("sess_forked_subagents")
+        );
+        assert_eq!(
+            forked.checkpoints_dir(),
+            dir.path().join("sess_forked_checkpoints")
+        );
+        assert_eq!(
+            forked.workflows_dir(),
+            dir.path().join("sess_forked_workflows")
+        );
+        assert_eq!(forked.outputs_dir(), dir.path().join("sess_forked_outputs"));
+
+        let (_, meta, loaded) =
+            SessionStore::open_existing(dir.path().to_path_buf(), "sess_forked").unwrap();
+        assert_eq!(meta.model, "deepseek-reasoner");
+        assert_eq!(loaded.len(), 2);
+        assert_message_eq(&loaded[0], &messages[0]);
+        assert_message_eq(&loaded[1], &messages[1]);
+
+        assert!(
+            SessionStore::fork(
+                dir.path().to_path_buf(),
+                "../bad".to_string(),
+                &work_dir,
+                "deepseek-chat",
+                &messages,
+            )
+            .is_err()
+        );
     }
 }

@@ -140,11 +140,13 @@ pub struct PermissionConfig {
     pub plan: PermissionRuleset,
 }
 
-/// 运行时权限裁决引擎（不可变配置 + 可变会话级动态放行）
+/// 运行时权限裁决引擎（不可变配置 + 可变会话级动态放行 + 可选逻辑写隔离）
 #[derive(Debug, Clone)]
 pub struct PermissionEngine {
     config: PermissionConfig,
     session_grants: Vec<SessionGrant>,
+    /// 非 `None` 时启用逻辑写隔离：仅允许写入匹配规范路径/前缀/glob 或 `@memory/` 的文件
+    owned_paths: Option<Vec<String>>,
 }
 
 impl Default for PermissionEngine {
@@ -158,7 +160,23 @@ impl PermissionEngine {
         Self {
             config,
             session_grants: Vec::new(),
+            owned_paths: None,
         }
+    }
+
+    /// 派生带逻辑写隔离的权限引擎：不匹配 `paths`（且非 `@memory/`）的 `write_file`/`edit_file`
+    /// 一律硬性返回 `PermissionAction::Deny`，不受会话放行或 Build 模式绕过
+    #[allow(dead_code)]
+    pub fn with_owned_paths(&self, paths: Vec<String>) -> Self {
+        let mut next = self.clone();
+        next.owned_paths = Some(
+            paths
+                .into_iter()
+                .map(|p| normalize_rel_path(&p))
+                .filter(|p| !p.is_empty())
+                .collect(),
+        );
+        next
     }
 
     /// 评估一次工具调用在指定模式下的最终动作（`Allow` / `Ask` / `Deny`）。
@@ -199,6 +217,12 @@ impl PermissionEngine {
         } else {
             target.trim().to_string()
         };
+        if matches!(tool_name, "write_file" | "edit_file")
+            && let Some(owned) = &self.owned_paths
+            && !is_owned_write_target(owned, &normalized_target)
+        {
+            return PermissionAction::Deny;
+        }
         self.evaluate_single_static(mode, tool_name, &normalized_target, path_mode)
     }
 
@@ -242,12 +266,12 @@ impl PermissionEngine {
                     "*".to_string()
                 }
             }
-            "task" => {
-                let role = target.trim().to_ascii_lowercase();
-                if role.is_empty() {
+            "task" | "mcp" => {
+                let target_norm = target.trim().to_ascii_lowercase();
+                if target_norm.is_empty() {
                     "*".to_string()
                 } else {
-                    role
+                    target_norm
                 }
             }
             _ => "*".to_string(),
@@ -269,7 +293,17 @@ impl PermissionEngine {
             return false;
         }
 
-        // 检查内置特例（Plan 模式的计划文件与 research 子代理）是否仍处于非 Deny 状态
+        // 启用逻辑写隔离时，直接探测 owned_paths 中的候选路径（并受静态规则约束）
+        if matches!(tool_name, "write_file" | "edit_file")
+            && let Some(owned) = &self.owned_paths
+        {
+            return owned.iter().all(|pat| {
+                let sample = instantiate_pattern_probe(pat, true);
+                self.evaluate_static(mode, tool_name, &sample) == PermissionAction::Deny
+            });
+        }
+
+        // 检查内置特例（Plan 模式的计划文件与只读子代理）是否仍处于非 Deny 状态
         match tool_name {
             "write_file" | "edit_file"
                 if self.evaluate_static(mode, tool_name, ".happycode/plans/__probe__.md")
@@ -332,6 +366,10 @@ impl PermissionEngine {
         rows.push((
             "bg_kill".to_string(),
             self.evaluate(mode, "bg_kill", "bg_1").as_str().to_string(),
+        ));
+        rows.push((
+            "mcp".to_string(),
+            describe_category_summary(self, mode, "mcp_call", "__other__"),
         ));
         let research = self.evaluate(mode, "spawn_subagent", "research");
         let worker = self.evaluate(mode, "spawn_subagent", "worker");
@@ -498,6 +536,58 @@ pub fn normalize_rel_path(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// 判断规整后的目标路径是否被允许在逻辑写隔离白名单 `owned_paths` 下写入。
+/// `@memory/` 始终绕过 `owned_paths` 限制（仍受常规权限规则与路径穿越检查约束）。
+fn is_owned_write_target(owned_paths: &[String], normalized_target: &str) -> bool {
+    let Some(clean_target) = clean_rel_target(normalized_target) else {
+        return false;
+    };
+    if clean_target == "@memory" || clean_target.starts_with("@memory/") {
+        return true;
+    }
+    owned_paths.iter().any(|raw_pat| {
+        let pat = raw_pat.trim_end_matches('/');
+        if pat.is_empty() {
+            return false;
+        }
+        if pat == "." {
+            return true;
+        }
+        clean_target == pat
+            || clean_target
+                .strip_prefix(pat)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || wildcard_match_path(pat, &clean_target)
+    })
+}
+
+/// 规整相对路径用于隔离比对；若为绝对路径或包含 `..` 穿越段则返回 `None`
+fn clean_rel_target(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// 判断子代理角色是否属于 Plan 模式默认放行的只读角色
+pub fn is_read_only_subagent_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "research" | "architect" | "reviewer"
+    )
+}
+
 /// 返回工具的 `(精确键, 类别键)` 映射
 pub fn tool_permission_keys(tool_name: &str) -> (&'static str, &'static str) {
     match tool_name {
@@ -506,12 +596,17 @@ pub fn tool_permission_keys(tool_name: &str) -> (&'static str, &'static str) {
         "find_files" => ("find_files", "read"),
         "grep" => ("grep", "read"),
         "bg_status" => ("bg_status", "read"),
+        "load_skill" => ("load_skill", "read"),
+        "mcp_list_tools" => ("mcp_list_tools", "read"),
+        "mcp_tool_schema" => ("mcp_tool_schema", "read"),
+        "mcp_call" => ("mcp_call", "mcp"),
         "write_file" => ("write_file", "edit"),
         "edit_file" => ("edit_file", "edit"),
         "bash" => ("bash", "bash"),
         "bash_bg" => ("bash_bg", "bash"),
         "bg_kill" => ("bg_kill", "bg_kill"),
         "spawn_subagent" => ("task", "task"),
+        "dispatch_tasks" => ("dispatch_tasks", "task"),
         _ => ("unknown", "unknown"),
     }
 }
@@ -519,11 +614,13 @@ pub fn tool_permission_keys(tool_name: &str) -> (&'static str, &'static str) {
 fn grant_key_for_tool(tool_name: &str) -> &'static str {
     match tool_name {
         "write_file" | "edit_file" => "edit",
-        "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" => "read",
+        "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" | "load_skill"
+        | "mcp_list_tools" | "mcp_tool_schema" => "read",
+        "mcp_call" => "mcp",
         "bash" => "bash",
         "bash_bg" => "bash_bg",
         "bg_kill" => "bg_kill",
-        "spawn_subagent" => "task",
+        "spawn_subagent" | "dispatch_tasks" => "task",
         _ => "unknown",
     }
 }
@@ -544,9 +641,9 @@ fn builtin_default(mode: AgentMode, tool_name: &str, target: &str) -> Permission
     match mode {
         AgentMode::Build => PermissionAction::Allow,
         AgentMode::Plan => match tool_name {
-            "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" => {
-                PermissionAction::Allow
-            }
+            "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" | "load_skill"
+            | "mcp_list_tools" | "mcp_tool_schema" => PermissionAction::Allow,
+            "mcp_call" => PermissionAction::Ask,
             "write_file" | "edit_file" => {
                 if is_plan_file_path(target) {
                     PermissionAction::Allow
@@ -555,9 +652,9 @@ fn builtin_default(mode: AgentMode, tool_name: &str, target: &str) -> Permission
                 }
             }
             "bash" | "bg_kill" => PermissionAction::Ask,
-            "bash_bg" => PermissionAction::Deny,
+            "bash_bg" | "dispatch_tasks" => PermissionAction::Deny,
             "spawn_subagent" => {
-                if target.trim().eq_ignore_ascii_case("research") {
+                if is_read_only_subagent_role(target) {
                     PermissionAction::Allow
                 } else {
                     PermissionAction::Deny
@@ -1085,6 +1182,11 @@ fn normalize_rule_key(raw: &str) -> Option<&'static str> {
         "find_files" => Some("find_files"),
         "grep" => Some("grep"),
         "bg_status" => Some("bg_status"),
+        "load_skill" => Some("load_skill"),
+        "mcp_list_tools" => Some("mcp_list_tools"),
+        "mcp_tool_schema" => Some("mcp_tool_schema"),
+        "mcp" => Some("mcp"),
+        "mcp_call" => Some("mcp_call"),
         "edit" => Some("edit"),
         "write_file" => Some("write_file"),
         "edit_file" => Some("edit_file"),
@@ -1092,6 +1194,7 @@ fn normalize_rule_key(raw: &str) -> Option<&'static str> {
         "bash_bg" => Some("bash_bg"),
         "bg_kill" => Some("bg_kill"),
         "task" | "subagent" | "spawn_subagent" => Some("task"),
+        "dispatch_tasks" => Some("dispatch_tasks"),
         _ => None,
     }
 }
@@ -1142,7 +1245,7 @@ impl<'de> Deserialize<'de> for PermissionRuleset {
                 while let Some(raw_key) = map.next_key::<String>()? {
                     let Some(key) = normalize_rule_key(&raw_key) else {
                         return Err(de::Error::custom(format!(
-                            "未知的权限键 `{raw_key}`，可选：*、read、edit、bash、bash_bg、bg_kill、task（或具体工具名）"
+                            "未知的权限键 `{raw_key}`，可选：*、read、edit、bash、bash_bg、bg_kill、mcp、task（或具体工具名）"
                         )));
                     };
                     let spec: RawRuleSpec = map.next_value()?;
@@ -1191,7 +1294,7 @@ impl<'de> Deserialize<'de> for PermissionConfig {
                         _ => {
                             let Some(key) = normalize_rule_key(&raw_key) else {
                                 return Err(de::Error::custom(format!(
-                                    "未知的权限键 `{raw_key}`，可选：*、read、edit、bash、bash_bg、bg_kill、task、build、plan（或具体工具名）"
+                                    "未知的权限键 `{raw_key}`，可选：*、read、edit、bash、bash_bg、bg_kill、mcp、task、build、plan（或具体工具名）"
                                 )));
                             };
                             let spec: RawRuleSpec = map.next_value()?;
@@ -1510,5 +1613,139 @@ mod tests {
         assert!(!wildcard_match_path("src/*.rs", "src/tools/fs.rs"));
         assert!(wildcard_match_path(".happycode/plans/*.md", ".happycode/plans/a.md"));
         assert!(!wildcard_match_path(".happycode/plans/*.md", ".happycode/plans/sub/a.md"));
+    }
+
+    #[test]
+    fn owned_paths_hard_blocks_out_of_scope_writes_even_in_build_mode() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.build]
+            edit = "allow"
+            "#,
+        )
+        .unwrap();
+        let mut engine = PermissionEngine::new(parsed.permission).with_owned_paths(vec![
+            "src/allowed.rs".to_string(),
+            "src/tools/".to_string(),
+            "tests/*.rs".to_string(),
+        ]);
+        engine.grant_session(AgentMode::Build, "edit", "*");
+
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "write_file", "./src/allowed.rs"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "edit_file", "src/tools/fs.rs"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "write_file", "src/tools/sub/a.rs"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "edit_file", "tests/unit.rs"),
+            PermissionAction::Allow
+        );
+        // @memory/ 始终允许绕过 owned_paths
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "write_file", "@memory/notes.md"),
+            PermissionAction::Allow
+        );
+
+        // 越界路径、前缀边界与路径穿越全部硬拦截，且不受会话放行绕过
+        for denied in [
+            "src/main.rs",
+            "src/tools_extra/a.rs",
+            "tests/sub/unit.rs",
+            "../outside.rs",
+            "src/tools/../main.rs",
+            "@memory/../src/main.rs",
+        ] {
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "write_file", denied),
+                PermissionAction::Deny,
+                "应拦截越界 write_file: {denied}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "edit_file", denied),
+                PermissionAction::Deny,
+                "应拦截越界 edit_file: {denied}"
+            );
+        }
+
+        assert!(!engine.is_tool_totally_denied(AgentMode::Build, "write_file"));
+        let empty = PermissionEngine::default().with_owned_paths(Vec::new());
+        assert_eq!(
+            empty.evaluate(AgentMode::Build, "write_file", "src/main.rs"),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            empty.evaluate(AgentMode::Build, "write_file", "@memory/log.md"),
+            PermissionAction::Allow
+        );
+        assert!(empty.is_tool_totally_denied(AgentMode::Build, "write_file"));
+    }
+
+    #[test]
+    fn supports_skill_mcp_dispatch_tasks_and_custom_subagent_roles() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.plan]
+            dispatch_tasks = "allow"
+
+            [permission.plan.task]
+            "security-auditor" = "allow"
+
+            [permission.plan.mcp]
+            "docs__*" = "allow"
+            "#,
+        )
+        .unwrap();
+        let engine = PermissionEngine::new(parsed.permission);
+
+        // 默认策略（无覆盖）
+        let defaults = PermissionEngine::default();
+        for ro in ["load_skill", "mcp_list_tools", "mcp_tool_schema"] {
+            assert_eq!(defaults.evaluate(AgentMode::Build, ro, "any"), PermissionAction::Allow);
+            assert_eq!(defaults.evaluate(AgentMode::Plan, ro, "any"), PermissionAction::Allow);
+        }
+        assert_eq!(defaults.evaluate(AgentMode::Build, "mcp_call", "fs__read"), PermissionAction::Allow);
+        assert_eq!(defaults.evaluate(AgentMode::Plan, "mcp_call", "fs__read"), PermissionAction::Ask);
+        assert_eq!(defaults.evaluate(AgentMode::Build, "dispatch_tasks", "batch"), PermissionAction::Allow);
+        assert_eq!(defaults.evaluate(AgentMode::Plan, "dispatch_tasks", "batch"), PermissionAction::Deny);
+
+        for ro_role in ["research", "architect", "reviewer", "Reviewer"] {
+            assert_eq!(
+                defaults.evaluate(AgentMode::Plan, "spawn_subagent", ro_role),
+                PermissionAction::Allow
+            );
+        }
+        assert_eq!(
+            defaults.evaluate(AgentMode::Plan, "spawn_subagent", "worker"),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            defaults.evaluate(AgentMode::Plan, "spawn_subagent", "security-auditor"),
+            PermissionAction::Deny
+        );
+
+        // 配置覆盖自定义角色、dispatch_tasks 与 mcp_call
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "spawn_subagent", "security-auditor"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "dispatch_tasks", "batch"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "mcp_call", "docs__search"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "mcp_call", "shell__exec"),
+            PermissionAction::Ask
+        );
     }
 }

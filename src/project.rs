@@ -1,0 +1,499 @@
+//! 基础设施层：项目级 `.happycode/config.toml` 信任审批与敏感字段脱敏。
+
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// 无需人工审批即可直接信任的无害项目级配置键。
+/// 严禁加入 `sandbox` / `mcp` / `hooks` / `permission` / `models` / `base_url` / `url` / `api_key` / `key`。
+#[allow(dead_code)]
+pub const HARMLESS_KEYS: &[&str] = &[
+    "model",
+    "context_window",
+    "reasoning_effort",
+    "mode",
+    "send_mode",
+];
+
+const REDACTED: &str = "***";
+
+/// 项目级配置信任检查结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TrustStatus {
+    /// 仅包含无害键，或当前内容指纹已获用户信任
+    Trusted,
+    /// 首次遇到含敏感配置节的项目配置，或内容相对上次审批已发生变化
+    NeedsApproval {
+        changed: bool,
+        preview: String,
+        fingerprint: String,
+    },
+}
+
+/// 项目级配置信任记录（持久化为 `<path> -> sha256(content)` 的 JSON 映射）
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct TrustStore {
+    store_path: PathBuf,
+    entries: BTreeMap<String, String>,
+}
+
+#[allow(dead_code)]
+impl TrustStore {
+    /// 从默认位置 `~/.happycode/trust.json` 加载信任记录
+    pub fn load_default() -> Result<Self> {
+        Self::load(crate::config::default_home_dir().join("trust.json"))
+    }
+
+    /// 从指定 JSON 文件加载信任记录；文件不存在时返回空表
+    pub fn load(store_path: PathBuf) -> Result<Self> {
+        let entries = match fs::read_to_string(&store_path) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .with_context(|| format!("解析信任记录失败: {}", store_path.display()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("读取信任记录失败: {}", store_path.display()));
+            }
+        };
+        Ok(Self {
+            store_path,
+            entries,
+        })
+    }
+
+    /// 检查给定项目级配置文件是否需要用户确认（首次审批或变更重审）
+    pub fn check(&self, config_path: &Path, raw: &str) -> Result<TrustStatus> {
+        if !requires_trust(raw)? {
+            return Ok(TrustStatus::Trusted);
+        }
+        let fingerprint = sha256_hex(raw.as_bytes());
+        let key = canonical_key(config_path);
+        match self.entries.get(&key) {
+            Some(saved) if saved == &fingerprint => Ok(TrustStatus::Trusted),
+            Some(_) => Ok(TrustStatus::NeedsApproval {
+                changed: true,
+                preview: hide_keys(raw),
+                fingerprint,
+            }),
+            None => Ok(TrustStatus::NeedsApproval {
+                changed: false,
+                preview: hide_keys(raw),
+                fingerprint,
+            }),
+        }
+    }
+
+    /// 记录用户已信任该配置文件的当前内容指纹并原子落盘
+    pub fn approve(&mut self, config_path: &Path, raw: &str) -> Result<()> {
+        let key = canonical_key(config_path);
+        let fingerprint = sha256_hex(raw.as_bytes());
+        self.entries.insert(key, fingerprint);
+        self.save()
+    }
+
+    fn save(&self) -> Result<()> {
+        if let Some(parent) = self.store_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("创建信任目录失败: {}", parent.display()))?;
+        }
+        let json = serde_json::to_string_pretty(&self.entries).context("序列化信任记录失败")?;
+        let temp = self
+            .store_path
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        let written = (|| {
+            fs::write(&temp, json)?;
+            fs::rename(&temp, &self.store_path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        written.with_context(|| format!("写入信任记录失败: {}", self.store_path.display()))
+    }
+}
+
+/// 返回项目级配置文件默认路径：`<work_dir>/.happycode/config.toml`
+#[allow(dead_code)]
+pub fn project_config_path(work_dir: &Path) -> PathBuf {
+    work_dir.join(".happycode").join("config.toml")
+}
+
+/// 判断 TOML 配置是否包含任何不在 `HARMLESS_KEYS` 白名单内的顶层键
+#[allow(dead_code)]
+pub fn requires_trust(raw: &str) -> Result<bool> {
+    let table: toml::Table = toml::from_str(raw).context("解析项目级 TOML 配置失败")?;
+    Ok(table
+        .keys()
+        .any(|key| !HARMLESS_KEYS.contains(&key.as_str())))
+}
+
+/// 在向用户展示项目级配置内容审批前脱敏敏感密钥：
+/// - 顶层 `api_key` / `key`
+/// - `[models.*]` 内的 `api_key` / `key`
+/// - `[mcp.servers.*.env]` 中名称疑似密钥的环境变量值
+#[allow(dead_code)]
+pub fn hide_keys(raw: &str) -> String {
+    let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return "<无法解析的配置内容，已隐藏>".to_string();
+    };
+
+    redact_key_fields(doc.as_table_mut());
+
+    if let Some(models) = doc.get_mut("models").and_then(toml_edit::Item::as_table_like_mut) {
+        let model_names: Vec<String> = models.iter().map(|(k, _)| k.to_string()).collect();
+        for name in model_names {
+            if let Some(profile) = models
+                .get_mut(&name)
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                redact_key_fields(profile);
+            }
+        }
+    }
+
+    if let Some(mcp) = doc.get_mut("mcp").and_then(toml_edit::Item::as_table_like_mut)
+        && let Some(servers) = mcp
+            .get_mut("servers")
+            .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        let server_names: Vec<String> = servers.iter().map(|(k, _)| k.to_string()).collect();
+        for name in server_names {
+            if let Some(server) = servers
+                .get_mut(&name)
+                .and_then(toml_edit::Item::as_table_like_mut)
+                && let Some(env_table) = server
+                    .get_mut("env")
+                    .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                redact_env_secrets(env_table);
+            }
+        }
+    }
+
+    doc.to_string()
+}
+
+fn redact_key_fields(table: &mut dyn toml_edit::TableLike) {
+    for field in ["api_key", "key"] {
+        if let Some(val) = table.get_mut(field).and_then(toml_edit::Item::as_value_mut) {
+            replace_value_preserving_decor(val, REDACTED);
+        }
+    }
+}
+
+fn redact_env_secrets(env_table: &mut dyn toml_edit::TableLike) {
+    let keys: Vec<String> = env_table
+        .iter()
+        .filter(|(k, _)| looks_like_secret_key(k))
+        .map(|(k, _)| k.to_string())
+        .collect();
+    for key in keys {
+        if let Some(val) = env_table
+            .get_mut(&key)
+            .and_then(toml_edit::Item::as_value_mut)
+        {
+            replace_value_preserving_decor(val, REDACTED);
+        }
+    }
+}
+
+fn replace_value_preserving_decor(val: &mut toml_edit::Value, replacement: &str) {
+    let decor = val.decor().clone();
+    *val = replacement.into();
+    *val.decor_mut() = decor;
+}
+
+/// 判断环境变量名是否疑似承载密钥/凭据
+fn looks_like_secret_key(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+
+    const SECRET_SUBSTRINGS: &[&str] = &[
+        "apikey",
+        "api_key",
+        "access_key",
+        "private_key",
+        "client_secret",
+        "auth_token",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "credential",
+    ];
+    if SECRET_SUBSTRINGS.iter().any(|s| lower.contains(s)) {
+        return true;
+    }
+
+    lower
+        .split(['_', '-', '.'])
+        .any(|seg| matches!(seg, "key" | "pass" | "pwd" | "auth" | "authorization" | "bearer" | "cookie" | "jwt" | "pat" | "dsn" | "sig" | "signature"))
+}
+
+fn canonical_key(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// 纯 Rust 安全实现 FIPS 180-4 SHA-256（避免引入额外依赖）
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let pid = std::process::id();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("happycode_project_{label}_{nanos}_{pid}_{seq}"));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sha256_matches_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn harmless_keys_exclude_sensitive_sections() {
+        for forbidden in [
+            "sandbox",
+            "mcp",
+            "hooks",
+            "permission",
+            "models",
+            "base_url",
+            "url",
+            "api_key",
+            "key",
+        ] {
+            assert!(
+                !HARMLESS_KEYS.contains(&forbidden),
+                "HARMLESS_KEYS 不得包含 {forbidden}"
+            );
+        }
+        assert!(
+            !requires_trust("model = \"deepseek-chat\"\nmode = \"plan\"\n").unwrap()
+        );
+        assert!(requires_trust("[sandbox]\nmode = \"off\"\n").unwrap());
+        assert!(requires_trust("[mcp.servers.a]\ncommand = \"srv\"\n").unwrap());
+        assert!(requires_trust("[[hooks.pre_tool_use]]\ncommand = \"echo\"\n").unwrap());
+        assert!(requires_trust("[[hooks.post_tool_use]]\ncommand = \"echo\"\n").unwrap());
+        assert!(requires_trust("[[hooks.stop]]\ncommand = \"echo\"\n").unwrap());
+    }
+
+    #[test]
+    fn trust_store_requires_approval_and_reapproval_for_sandbox_mcp_and_hooks() {
+        let dir = TestDir::new("trust");
+        let trust_file = dir.path().join("trust.json");
+        let cfg_file = project_config_path(dir.path());
+        fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+
+        let cases = [
+            (
+                "[sandbox]\nmode = \"workspace-write\"\n",
+                "[sandbox]\nmode = \"off\"\n",
+            ),
+            (
+                "[mcp.servers.gh]\ncommand = \"gh-mcp\"\n[mcp.servers.gh.env]\nGITHUB_TOKEN = \"ghp_secret\"\nLOG_LEVEL = \"info\"\n",
+                "[mcp.servers.gh]\ncommand = \"gh-mcp-v2\"\n[mcp.servers.gh.env]\nGITHUB_TOKEN = \"ghp_secret\"\nLOG_LEVEL = \"info\"\n",
+            ),
+            (
+                "[[hooks.pre_tool_use]]\nmatcher = \"bash\"\ncommand = \"echo a\"\n",
+                "[[hooks.pre_tool_use]]\nmatcher = \"bash\"\ncommand = \"echo b\"\n",
+            ),
+        ];
+
+        for (idx, (initial, updated)) in cases.iter().enumerate() {
+            let store_path = trust_file.with_file_name(format!("trust_{idx}.json"));
+            let mut store = TrustStore::load(store_path.clone()).unwrap();
+            fs::write(&cfg_file, initial).unwrap();
+
+            // 首次必进入审批
+            match store.check(&cfg_file, initial).unwrap() {
+                TrustStatus::NeedsApproval {
+                    changed, preview, ..
+                } => {
+                    assert!(!changed);
+                    assert!(!preview.contains("ghp_secret"));
+                }
+                TrustStatus::Trusted => panic!("case {idx} 首次应要求审批"),
+            }
+
+            // 批准并重新从磁盘加载后，相同内容视为已信任
+            store.approve(&cfg_file, initial).unwrap();
+            let reloaded = TrustStore::load(store_path).unwrap();
+            assert_eq!(reloaded.check(&cfg_file, initial).unwrap(), TrustStatus::Trusted);
+
+            // 内容变动后必须重新审批且标记 changed = true
+            fs::write(&cfg_file, updated).unwrap();
+            match reloaded.check(&cfg_file, updated).unwrap() {
+                TrustStatus::NeedsApproval { changed, .. } => assert!(changed),
+                TrustStatus::Trusted => panic!("case {idx} 变动后应重新要求审批"),
+            }
+        }
+    }
+
+    #[test]
+    fn hide_keys_redacts_api_keys_and_secret_mcp_env_values() {
+        let raw = r#"
+api_key = "sk-top-secret"
+
+[models.pro]
+model = "deepseek-v4-pro"
+key = "sk-model-secret"
+
+[mcp.servers.github.env]
+GITHUB_TOKEN = "ghp_123456"
+OPENAI_API_KEY = "sk-openai-789"
+MY_SECRET_VAL = "s3cr3t"
+DB_PASSWORD = "pw"
+AUTH_HEADER = "Bearer xyz"
+LOG_LEVEL = "debug"
+NODE_ENV = "production"
+
+[mcp.servers.inline]
+command = "srv"
+env = { SLACK_BOT_TOKEN = "xoxb-secret", PORT = "3000" }
+"#;
+
+        let masked = hide_keys(raw);
+        for secret in [
+            "sk-top-secret",
+            "sk-model-secret",
+            "ghp_123456",
+            "sk-openai-789",
+            "s3cr3t",
+            "pw",
+            "Bearer xyz",
+            "xoxb-secret",
+        ] {
+            assert!(!masked.contains(secret), "脱敏后仍包含敏感值: {secret}");
+        }
+        assert!(masked.contains("LOG_LEVEL = \"debug\""));
+        assert!(masked.contains("NODE_ENV = \"production\""));
+        assert!(masked.contains("PORT = \"3000\""));
+        assert!(masked.contains("api_key = \"***\""));
+        assert!(masked.contains("key = \"***\""));
+        assert!(masked.contains("GITHUB_TOKEN = \"***\""));
+        assert!(masked.contains("SLACK_BOT_TOKEN = \"***\""));
+
+        // 非法 TOML 不得回显原始密钥
+        assert!(!hide_keys("api_key = \"sk-leak").contains("sk-leak"));
+    }
+}

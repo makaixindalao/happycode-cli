@@ -17,18 +17,79 @@ pub struct BuiltinCommand {
 }
 
 /// 按菜单展示顺序排列：前缀有歧义时，无副作用的命令排在前面（如 `/c` 先匹配到压缩而非清空）
-pub const BUILTINS: [BuiltinCommand; 10] = [
+pub const BUILTINS: [BuiltinCommand; 16] = [
     builtin("help", "", "查看帮助"),
     builtin("model", "[名称]", "切换模型"),
     builtin("effort", "[等级]", "切换思考等级"),
     builtin("mode", "[build|plan]", "切换权限模式"),
+    builtin("mcp", "", "查看 MCP 服务状态"),
     builtin("compact", "[重点]", "压缩上下文"),
     builtin("config", "", "修改设置"),
     builtin("commands", "", "查看自定义命令"),
     builtin("sessions", "", "查看历史会话"),
+    builtin("skills", "", "查看已发现技能"),
+    builtin("agents", "", "查看子代理角色"),
+    builtin("workflow", "[名称]", "运行或查看工作流"),
+    builtin("fork", "[名称]", "分叉当前会话"),
+    builtin("rewind", "[序号]", "回退消息或文件"),
     builtin("clear", "", "清空并开启新会话"),
     builtin("exit", "", "退出"),
 ];
+
+/// 内置斜杠命令解析结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Model(String),
+    Effort(String),
+    Mode(String),
+    Mcp,
+    Compact(String),
+    Config(String),
+    Commands,
+    Sessions,
+    Skills,
+    Agents,
+    Workflow(String),
+    Fork(String),
+    Rewind(String),
+    Clear,
+    Exit,
+}
+
+impl Command {
+    /// 解析内置斜杠命令；非内置命令或普通输入返回 `None`
+    pub fn parse(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        if matches!(trimmed, "exit" | "quit" | "/quit") {
+            return Some(Self::Exit);
+        }
+        let without_slash = trimmed.strip_prefix('/')?;
+        let mut parts = without_slash.splitn(2, char::is_whitespace);
+        let name = parts.next()?.trim().to_ascii_lowercase();
+        let arg = parts.next().unwrap_or("").trim().to_string();
+
+        match name.as_str() {
+            "help" if arg.is_empty() => Some(Self::Help),
+            "model" => Some(Self::Model(arg)),
+            "effort" => Some(Self::Effort(arg)),
+            "mode" => Some(Self::Mode(arg)),
+            "mcp" if arg.is_empty() => Some(Self::Mcp),
+            "compact" => Some(Self::Compact(arg)),
+            "config" => Some(Self::Config(arg)),
+            "commands" if arg.is_empty() => Some(Self::Commands),
+            "sessions" if arg.is_empty() => Some(Self::Sessions),
+            "skills" if arg.is_empty() => Some(Self::Skills),
+            "agents" if arg.is_empty() => Some(Self::Agents),
+            "workflow" => Some(Self::Workflow(arg)),
+            "fork" => Some(Self::Fork(arg)),
+            "rewind" => Some(Self::Rewind(arg)),
+            "clear" if arg.is_empty() => Some(Self::Clear),
+            "exit" if arg.is_empty() => Some(Self::Exit),
+            _ => None,
+        }
+    }
+}
 
 const fn builtin(
     name: &'static str,
@@ -328,5 +389,35 @@ mod tests {
         assert_eq!(long_cmd.description.len(), 58);
         assert_eq!(long_cmd.description, "A一二三四五六七八九十一二三四五六七八九");
         assert_eq!(plain_cmd.description, "直接作为摘要的首行文本");
+    }
+
+    #[test]
+    fn parses_new_and_existing_builtin_commands() {
+        assert_eq!(Command::parse("/rewind"), Some(Command::Rewind(String::new())));
+        assert_eq!(Command::parse("  /REWIND 3  "), Some(Command::Rewind("3".to_string())));
+        assert_eq!(Command::parse("/fork"), Some(Command::Fork(String::new())));
+        assert_eq!(Command::parse("/fork exp-1"), Some(Command::Fork("exp-1".to_string())));
+        assert_eq!(Command::parse("/workflow"), Some(Command::Workflow(String::new())));
+        assert_eq!(
+            Command::parse("/workflow dev 实现登录"),
+            Some(Command::Workflow("dev 实现登录".to_string()))
+        );
+        assert_eq!(Command::parse("/skills"), Some(Command::Skills));
+        assert_eq!(Command::parse("/mcp"), Some(Command::Mcp));
+        assert_eq!(Command::parse("/agents"), Some(Command::Agents));
+        assert_eq!(Command::parse("/help"), Some(Command::Help));
+        assert_eq!(Command::parse("/model pro"), Some(Command::Model("pro".to_string())));
+        assert_eq!(Command::parse("quit"), Some(Command::Exit));
+        assert_eq!(Command::parse("/skills extra"), None);
+        assert_eq!(Command::parse("/custom"), None);
+        assert_eq!(Command::parse("/usr/bin"), None);
+        assert_eq!(Command::parse("普通对话"), None);
+
+        for expected in ["rewind", "fork", "workflow", "skills", "mcp", "agents"] {
+            assert!(
+                BUILTINS.iter().any(|b| b.name == expected),
+                "BUILTINS 应包含 /{expected}"
+            );
+        }
     }
 }
