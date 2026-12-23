@@ -15,7 +15,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// 启动时查询模型列表的总超时；失败会回退默认窗口，因此宁短勿长
-const MODELS_TIMEOUT: Duration = Duration::from_secs(3);
+const MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 用户主动中断当前 LLM 请求或流式输出时的取消哨兵错误
 #[derive(Debug)]
