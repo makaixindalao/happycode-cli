@@ -8,11 +8,42 @@ api_key = ""
 model = "deepseek-chat"
 # 可选：留空时启动会自动从 `/models` 探测真实上下文窗口（失败时兜底 128000）
 # context_window = 200000
+# 可选：思考等级，作为 `reasoning_effort` 随请求发送；留空或 "default" 由接口决定。可用 /effort 查看当前模型支持的等级并修改
+# reasoning_effort = "high"
+# 可选：默认权限模式（build 或 plan，默认 build；CLI `--mode` 优先级更高）
+# mode = "build"
+# 可选：模型运行期间按回车后的发送方式，也可在程序内用 /config 修改
+# now（默认）立刻发出，模型下一次被调用时就能看到；queue 排队，当前任务结束后再处理
+# send_mode = "now"
 
 # 方式二：OpenCode Go 订阅接口（按需取消注释并替换上面三行）
 # base_url = "https://opencode.ai/inference/go/openai/v1"
 # api_key = ""
 # model = "deepseek-v4.1-flash"
+
+# 可选：细粒度权限规则（参考 OpenCode：allow / ask / deny，支持按工具类别、具体工具名与通配符配置）
+# 内置默认：
+# - build：全部工具默认 allow
+# - plan ：只读工具 allow；edit 仅允许 .happycode/plans/*.md（其余源码 deny）；bash / bg_kill 为 ask；bash_bg 与 worker 子代理为 deny
+#
+# [permission]
+# edit = "ask"
+#
+# [permission.bash]
+# "*" = "ask"
+# "git status *" = "allow"
+# "git diff *" = "allow"
+# "cargo test *" = "allow"
+# "rm *" = "deny"
+#
+# # 分模式覆盖：仅对 plan 或 build 生效
+# [permission.plan.bash]
+# "git status *" = "allow"
+# "git diff *" = "allow"
+# "git log *" = "allow"
+#
+# [permission.build]
+# edit = "allow"
 
 # 可选：命名模型预设，支持运行时通过 `/model <别名>` 或 `hac -m <别名>` 热切换
 # 省略的字段会自动继承上面的顶层配置
@@ -21,3 +52,4 @@ model = "deepseek-chat"
 #
 # [models.pro]
 # model = "deepseek-v4-pro"
+# reasoning_effort = "max"

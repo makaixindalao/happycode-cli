@@ -1,14 +1,19 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::inbox::SendMode;
+use crate::permission::{AgentMode, PermissionConfig};
 
 /// 默认对接 DeepSeek 的 OpenAI 兼容接口
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-chat";
 pub const DEFAULT_CONFIG_FILE: &str = "config.toml";
+/// 思考等级的特殊取值：不发送该字段，由接口决定
+pub const DEFAULT_EFFORT: &str = "default";
 /// 兜底上下文窗口：仅在用户未配置、且无法从接口 `/models` 获取时使用
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 /// 最多读取项目 AGENTS.md / CLAUDE.md 的字节上限，防止超长文档占满 System Prompt
@@ -20,6 +25,7 @@ pub struct CliOverrides {
     pub config: Option<PathBuf>,
     pub model: Option<String>,
     pub base_url: Option<String>,
+    pub mode: Option<AgentMode>,
 }
 
 /// 命名模型预设或当前激活模型的完整连接配置
@@ -30,6 +36,8 @@ pub struct ModelProfile {
     pub base_url: String,
     pub api_key: String,
     pub context_window: u64,
+    /// 思考等级（请求字段 `reasoning_effort`）；`None` 表示不发送，由接口决定默认值
+    pub reasoning_effort: Option<String>,
 }
 
 impl ModelProfile {
@@ -40,19 +48,38 @@ impl ModelProfile {
 }
 
 /// 【基础设施层】运行时配置
-/// 加载优先级（从低到高）：内置默认值 < config.toml < 环境变量 < CLI 参数
-#[derive(Debug, Clone)]
+/// 加载优先级（从低到高）：内置默认值 < config.toml < 环境变量 < CLI 参数。
+/// 使用项目级配置时，其中没有指定的个人偏好（思考等级、发送方式）取自用户级配置
+#[derive(Debug, Clone, Default)]
 pub struct Config {
     pub api_key: String,
     pub base_url: String,
     pub model: String,
     /// 用户显式配置的上下文窗口；`None` 表示启动时从接口自动获取
     pub context_window: Option<u64>,
+    /// 当前模型的思考等级（请求字段 `reasoning_effort`）；`None` 表示使用接口默认值
+    pub reasoning_effort: Option<String>,
+    /// 默认权限模式（`build` 或 `plan`）
+    pub mode: AgentMode,
+    /// 模型运行期间按回车后的发送方式
+    pub send_mode: SendMode,
+    /// `[permission]` 细粒度权限规则配置
+    pub permission: PermissionConfig,
     pub work_dir: PathBuf,
     pub config_path: Option<PathBuf>,
     pub project_guide: Option<(PathBuf, String)>,
     /// `[models.*]` 中配置的命名模型预设表（按别名字典序排列）
     pub models: BTreeMap<String, ModelProfile>,
+    /// 当前模型在配置中的名称：预设别名或模型 ID
+    pub model_name: String,
+    /// 没有单独指定思考等级的模型所使用的等级
+    pub preferred_effort: Option<String>,
+    /// 单独指定了思考等级的预设
+    pub presets_with_effort: BTreeSet<String>,
+    /// 各预设显式配置（含继承自顶层）的上下文窗口
+    pub preset_windows: BTreeMap<String, u64>,
+    /// 下次启动时，按模型 ID 选用模型会连接的地址
+    pub default_base_url: String,
 }
 
 /// 对应 config.toml 的文件结构（同时兼容 url/key 简写字段名）
@@ -66,6 +93,14 @@ struct FileConfig {
     model: Option<String>,
     #[serde(default)]
     context_window: Option<u64>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    mode: Option<AgentMode>,
+    #[serde(default)]
+    send_mode: Option<SendMode>,
+    #[serde(default)]
+    permission: PermissionConfig,
     #[serde(default)]
     models: BTreeMap<String, FileModelProfile>,
 }
@@ -81,6 +116,8 @@ struct FileModelProfile {
     api_key: Option<String>,
     #[serde(default)]
     context_window: Option<u64>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 /// 从环境变量提取的覆盖项（独立结构便于单元测试避免修改全局环境）
@@ -115,7 +152,7 @@ impl Config {
             .or_else(|| non_empty_env("HAPPYCODE_CONFIG").map(PathBuf::from));
         let default_path = work_dir.join(DEFAULT_CONFIG_FILE);
 
-        let (file_cfg, config_path) = if let Some(path) = explicit_path {
+        let (mut file_cfg, config_path) = if let Some(path) = explicit_path {
             let cfg = read_file_config(&path)?;
             (cfg, Some(path))
         } else if default_path.exists() {
@@ -127,6 +164,16 @@ impl Config {
         } else {
             (FileConfig::default(), None)
         };
+
+        let user_path = global_config_path().filter(|path| path.exists());
+        if let (Some(active), Some(user)) = (&config_path, user_path)
+            && !is_same_file(active, &user)
+        {
+            match read_file_config(&user) {
+                Ok(user_cfg) => file_cfg.inherit_preferences(user_cfg),
+                Err(err) => tracing::warn!(error = %err, "用户级配置无法读取，忽略其中的偏好"),
+            }
+        }
 
         build_config(
             file_cfg,
@@ -142,6 +189,76 @@ impl Config {
         format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
     }
 
+    /// 保存发送方式，返回写入的路径
+    pub fn save_send_mode(&self, mode: SendMode) -> Result<PathBuf> {
+        let path = self.preference_path("send_mode")?;
+        write_setting(&path, &["send_mode"], mode.as_str())?;
+        Ok(path)
+    }
+
+    /// 某个模型（别名或 ID）应使用的思考等级
+    pub fn effort_for(&self, name: &str) -> Option<String> {
+        match self.models.get(name) {
+            Some(profile) if self.presets_with_effort.contains(name) => {
+                profile.reasoning_effort.clone()
+            }
+            _ => self.preferred_effort.clone(),
+        }
+    }
+
+    /// 某个模型（别名或 ID）显式配置的上下文窗口；`None` 表示以接口声明为准
+    pub fn window_for(&self, name: &str) -> Option<u64> {
+        match self.models.contains_key(name) {
+            true => self.preset_windows.get(name).copied(),
+            false => self.context_window,
+        }
+    }
+
+    /// 记住思考等级并保存，返回写入的路径。预设单独指定了等级时改预设，否则改通用等级
+    pub fn save_effort(&mut self, name: &str, effort: Option<String>) -> Result<PathBuf> {
+        let value = effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.to_string());
+        if self.presets_with_effort.contains(name)
+            && let Some(profile) = self.models.get_mut(name)
+        {
+            profile.reasoning_effort = effort;
+            let path = self.active_path()?;
+            write_setting(&path, &["models", name, "reasoning_effort"], &value)?;
+            return Ok(path);
+        }
+        self.preferred_effort = effort;
+        let path = self.preference_path("reasoning_effort")?;
+        write_setting(&path, &["reasoning_effort"], &value)?;
+        Ok(path)
+    }
+
+    /// 把模型（别名或 ID）保存为默认，返回写入的路径。
+    /// 模型名与接口地址是一套，因此总是写入定义了接口的那份配置；
+    /// 当前地址只在本次有效时（如来自 `--base-url`）不保存，返回 `None`
+    pub fn save_model(&self, name: &str, profile: &ModelProfile) -> Result<Option<PathBuf>> {
+        if !self.models.contains_key(name) && profile.base_url != self.default_base_url {
+            return Ok(None);
+        }
+        let path = self.active_path()?;
+        write_setting(&path, &["model"], name)?;
+        Ok(Some(path))
+    }
+
+    /// 当前生效的配置文件；没有时为用户级配置
+    fn active_path(&self) -> Result<PathBuf> {
+        self.config_path
+            .clone()
+            .or_else(global_config_path)
+            .context("找不到可写入的配置文件")
+    }
+
+    /// 个人偏好默认写入用户级配置；当前配置文件自己指定了该项时改那里，否则下次启动会被它覆盖
+    fn preference_path(&self, key: &str) -> Result<PathBuf> {
+        match &self.config_path {
+            Some(active) if defines_setting(active, key) => Ok(active.clone()),
+            _ => global_config_path().context("找不到可写入的配置文件"),
+        }
+    }
+
     /// 返回当前生效配置的完整模型档案
     pub fn active_profile(&self) -> ModelProfile {
         let context_window = self.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
@@ -153,6 +270,7 @@ impl Config {
                     && profile.base_url == self.base_url
                     && profile.api_key == self.api_key
                     && profile.context_window == context_window
+                    && profile.reasoning_effort == self.reasoning_effort
             })
             .map(|(alias, _)| alias.clone())
             .unwrap_or_else(|| self.model.clone());
@@ -163,6 +281,7 @@ impl Config {
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
             context_window,
+            reasoning_effort: self.reasoning_effort.clone(),
         }
     }
 
@@ -170,16 +289,35 @@ impl Config {
     /// 命中 `[models.*]` 预设时返回预设副本；否则复用当前激活连接并替换 `alias` 与 `model`
     pub fn resolve_model(&self, name_or_alias: &str) -> ModelProfile {
         let key = name_or_alias.trim();
+        let reasoning_effort = self.effort_for(key);
         if let Some(profile) = self.models.get(key) {
-            return profile.clone();
+            return ModelProfile {
+                reasoning_effort,
+                ..profile.clone()
+            };
         }
         let mut profile = self.active_profile();
+        profile.reasoning_effort = reasoning_effort;
         if !key.is_empty() {
             profile.alias = key.to_string();
             profile.model = key.to_string();
         }
         profile
     }
+}
+
+impl FileConfig {
+    /// 用用户级配置补上未指定的个人偏好。连接信息不继承：
+    /// 用户级的 API Key 不应发往项目配置里写的地址
+    fn inherit_preferences(&mut self, user: Self) {
+        self.reasoning_effort = self.reasoning_effort.take().or(user.reasoning_effort);
+        self.send_mode = self.send_mode.or(user.send_mode);
+    }
+}
+
+/// 配置中的思考等级；`default` 与留空都表示由接口决定
+fn effort_setting(raw: Option<String>) -> Option<String> {
+    clean_opt(raw).filter(|effort| effort != DEFAULT_EFFORT)
 }
 
 fn build_config(
@@ -195,35 +333,45 @@ fn build_config(
         .unwrap_or_default();
 
     let cli_base_url = clean_opt(overrides.base_url.clone());
-    let top_base_url = cli_base_url
-        .clone()
-        .or(env_overrides.base_url)
+    let default_base_url = env_overrides
+        .base_url
         .or_else(|| clean_opt(file_cfg.base_url))
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    let top_base_url = cli_base_url.clone().unwrap_or_else(|| default_base_url.clone());
 
     let top_context_window = env_overrides
         .context_window
         .or(file_cfg.context_window)
         .filter(|&v| v >= 8_000);
     let default_window = top_context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+    let preferred_effort = effort_setting(file_cfg.reasoning_effort);
 
     // 解析 [models.*] 预设：缺省字段继承顶层配置，缺省 model 默认等于预设别名
     let mut models = BTreeMap::new();
     let mut preset_explicit_windows = BTreeMap::new();
+    let mut presets_with_effort = BTreeSet::new();
     for (raw_alias, preset) in file_cfg.models {
         let alias = raw_alias.trim().to_string();
         if alias.is_empty() {
             continue;
         }
         let explicit_window = preset.context_window.filter(|&v| v >= 8_000);
-        if let Some(window) = explicit_window {
+        if let Some(window) = explicit_window.or(top_context_window) {
             preset_explicit_windows.insert(alias.clone(), window);
         }
+        let reasoning_effort = match clean_opt(preset.reasoning_effort) {
+            Some(own) => {
+                presets_with_effort.insert(alias.clone());
+                effort_setting(Some(own))
+            }
+            None => preferred_effort.clone(),
+        };
         let profile = ModelProfile {
             model: clean_opt(preset.model).unwrap_or_else(|| alias.clone()),
             base_url: clean_opt(preset.base_url).unwrap_or_else(|| top_base_url.clone()),
             api_key: clean_opt(preset.api_key).unwrap_or_else(|| top_api_key.clone()),
             context_window: explicit_window.unwrap_or(default_window),
+            reasoning_effort,
             alias: alias.clone(),
         };
         models.insert(alias, profile);
@@ -233,8 +381,9 @@ fn build_config(
         .or(env_overrides.model)
         .or_else(|| clean_opt(file_cfg.model))
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    let model_name = selected_model.clone();
 
-    let (api_key, base_url, model, context_window) =
+    let (api_key, base_url, model, context_window, reasoning_effort) =
         if let Some(profile) = models.get(&selected_model) {
             // 若选中名称命中命名预设，则应用预设配置；CLI 显式 --base-url 仍优先于预设 base_url
             let resolved_base_url = cli_base_url.unwrap_or_else(|| profile.base_url.clone());
@@ -247,9 +396,16 @@ fn build_config(
                 resolved_base_url,
                 profile.model.clone(),
                 resolved_window,
+                profile.reasoning_effort.clone(),
             )
         } else {
-            (top_api_key, top_base_url, selected_model, top_context_window)
+            (
+                top_api_key,
+                top_base_url,
+                selected_model,
+                top_context_window,
+                preferred_effort.clone(),
+            )
         };
 
     if api_key.is_empty() {
@@ -259,6 +415,7 @@ fn build_config(
         );
     }
 
+    let mode = overrides.mode.or(file_cfg.mode).unwrap_or_default();
     let project_guide = discover_project_guide(&work_dir);
 
     Ok(Config {
@@ -266,11 +423,86 @@ fn build_config(
         base_url,
         model,
         context_window,
+        reasoning_effort,
+        mode,
+        send_mode: file_cfg.send_mode.unwrap_or_default(),
+        permission: file_cfg.permission,
         work_dir,
         config_path,
         project_guide,
         models,
+        model_name,
+        preferred_effort,
+        presets_with_effort,
+        preset_windows: preset_explicit_windows,
+        default_base_url,
     })
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// 配置文件的顶层是否指定了某个字段
+fn defines_setting(path: &Path, key: &str) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| raw.parse::<toml_edit::DocumentMut>().ok())
+        .is_some_and(|doc| doc.contains_key(key))
+}
+
+/// 修改配置文件的一个字符串字段，其余内容、注释与文件权限保持不变。
+/// `path_in_file` 是从外到内的键名，外层的表须已存在
+fn write_setting(path: &Path, path_in_file: &[&str], value: &str) -> Result<()> {
+    // 跟随软链接，避免把链接替换成普通文件
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let exists = target.exists();
+    let original = if exists {
+        fs::read_to_string(&target)
+            .with_context(|| format!("读取配置文件失败：{}", target.display()))?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = original
+        .parse()
+        .with_context(|| format!("配置文件格式有误：{}", target.display()))?;
+    let (key, tables) = path_in_file.split_last().context("缺少配置项名称")?;
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for name in tables {
+        table = table
+            .get_mut(name)
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .with_context(|| format!("配置文件中没有 [{}]", tables.join(".")))?;
+    }
+    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        // 沿用原值的前后空白与行尾注释
+        Some(current) => {
+            let decor = current.decor().clone();
+            *current = value.into();
+            *current.decor_mut() = decor;
+        }
+        None => {
+            table.insert(key, toml_edit::value(value));
+        }
+    }
+
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // 先写临时文件再替换：配置里有 API Key，不能因写到一半失败而丢失
+    let temp = target.with_extension(format!("toml.{}.tmp", std::process::id()));
+    let written = (|| {
+        if exists {
+            // 先带上原权限再写入内容，避免临时文件短暂可被他人读取
+            fs::copy(&target, &temp)?;
+        }
+        fs::write(&temp, doc.to_string())?;
+        fs::rename(&temp, &target)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written.with_context(|| format!("写入配置文件失败：{}", target.display()))
 }
 
 /// 全局配置兜底路径：`~/.happycode/config.toml`
@@ -341,6 +573,135 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn saving_send_mode_keeps_everything_else_intact() {
+        let dir = env::temp_dir().join(format!("happycode_send_mode_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let original = "# 说明\napi_key = \"k\" # 密钥\n\n[models.pro]\nmodel = \"m\"\n# 结尾注释\n";
+        fs::write(&path, original).unwrap();
+        assert_eq!(read_file_config(&path).unwrap().send_mode, None);
+
+        write_setting(&path, &["send_mode"], "queue").unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.replace("send_mode = \"queue\"\n", ""), original);
+        assert_eq!(read_file_config(&path).unwrap().send_mode, Some(SendMode::Queue));
+
+        // 已有字段原地改值，保留行尾注释
+        fs::write(&path, "send_mode = \"queue\" # 发送\nmodel = \"m\"\n").unwrap();
+        write_setting(&path, &["send_mode"], "now").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "send_mode = \"now\" # 发送\nmodel = \"m\"\n"
+        );
+
+        // 格式有误时不改动文件；文件不存在时新建
+        fs::write(&path, "api_key = ").unwrap();
+        assert!(write_setting(&path, &["send_mode"], "now").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "api_key = ");
+        let fresh = dir.join("sub").join("config.toml");
+        write_setting(&fresh, &["send_mode"], "queue").unwrap();
+        assert_eq!(read_file_config(&fresh).unwrap().send_mode, Some(SendMode::Queue));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn config_from(raw: &str, config_path: Option<PathBuf>) -> Config {
+        build_config(
+            toml::from_str(raw).unwrap(),
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            env::temp_dir(),
+            config_path,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn project_config_inherits_preferences_but_not_credentials() {
+        let user = r#"
+            base_url = "https://user.example/v1"
+            api_key = "sk-user"
+            model = "user-model"
+            reasoning_effort = "max"
+            send_mode = "queue"
+        "#;
+        let mut project: FileConfig =
+            toml::from_str("base_url = \"https://project.example/v1\"").unwrap();
+        project.inherit_preferences(toml::from_str(user).unwrap());
+        assert_eq!(project.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(project.send_mode, Some(SendMode::Queue));
+        assert_eq!(project.api_key, None);
+        assert_eq!(project.model, None);
+
+        // 项目自己指定的优先；`default` 表示明确交给接口决定，不再继承
+        let mut project: FileConfig =
+            toml::from_str("api_key = \"k\"\nreasoning_effort = \"default\"").unwrap();
+        project.inherit_preferences(toml::from_str(user).unwrap());
+        assert_eq!(project.reasoning_effort.as_deref(), Some("default"));
+        assert_eq!(effort_setting(project.reasoning_effort), None);
+    }
+
+    #[test]
+    fn saved_effort_and_model_take_effect_on_the_next_load() {
+        let dir = env::temp_dir().join(format!("happycode_save_model_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            r#"api_key = "k"
+base_url = "https://a.example/v1"
+reasoning_effort = "low"
+
+[models.pro]
+model = "deepseek-v4-pro"
+base_url = "https://b.example/v1"
+reasoning_effort = "high"
+context_window = 200000
+
+[models.flash]
+model = "deepseek-v4.1-flash"
+"#,
+        )
+        .unwrap();
+        let reload = || config_from(&fs::read_to_string(&path).unwrap(), Some(path.clone()));
+
+        // 通用等级：本次与下次启动都对没有单独指定等级的模型生效
+        let mut cfg = reload();
+        assert_eq!(cfg.save_effort("some-model", Some("max".into())).unwrap(), path);
+        for cfg in [&cfg, &reload()] {
+            assert_eq!(cfg.resolve_model("flash").reasoning_effort.as_deref(), Some("max"));
+            assert_eq!(cfg.resolve_model("other").reasoning_effort.as_deref(), Some("max"));
+            assert_eq!(cfg.resolve_model("pro").reasoning_effort.as_deref(), Some("high"));
+        }
+
+        // 预设单独指定了等级时只改该预设；`default` 不会退回通用等级
+        cfg.save_effort("pro", None).unwrap();
+        for cfg in [&cfg, &reload()] {
+            assert_eq!(cfg.effort_for("pro"), None);
+            assert_eq!(cfg.effort_for("flash").as_deref(), Some("max"));
+        }
+
+        // 预设按别名保存，连同其接口一起恢复
+        let pro = cfg.resolve_model("pro");
+        assert_eq!(cfg.save_model("pro", &pro).unwrap(), Some(path.clone()));
+        let started_with_pro = reload();
+        assert_eq!(started_with_pro.model_name, "pro");
+        assert_eq!(started_with_pro.model, "deepseek-v4-pro");
+        assert_eq!(started_with_pro.base_url, "https://b.example/v1");
+        assert_eq!(started_with_pro.window_for("pro"), Some(200_000));
+        assert_eq!(started_with_pro.window_for("flash"), None);
+
+        // 以 pro 的地址启动后按 ID 选模型：下次启动连的是默认地址，因此不保存
+        let bare = started_with_pro.resolve_model("bare");
+        assert_eq!(started_with_pro.save_model("bare", &bare).unwrap(), None);
+        assert_eq!(reload().model_name, "pro");
+        let bare = cfg.resolve_model("bare");
+        assert_eq!(cfg.save_model("bare", &bare).unwrap(), Some(path.clone()));
+        assert_eq!(reload().model, "bare");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn parses_standard_and_alias_fields() {
         let std_cfg: FileConfig = toml::from_str(
             r#"
@@ -380,6 +741,7 @@ mod tests {
             api_key = "sk-top"
             model = "deepseek-chat"
             context_window = 160000
+            reasoning_effort = "high"
 
             [models.flash]
             model = "deepseek-v4.1-flash"
@@ -390,6 +752,7 @@ mod tests {
             url = "https://opencode.ai/inference/go/openai/v1/"
             key = "sk-pro"
             context_window = 256000
+            reasoning_effort = "max"
 
             [models.deepseek-reasoner]
             "#,
@@ -417,6 +780,7 @@ mod tests {
                 base_url: "https://api.deepseek.com/v1".to_string(),
                 api_key: "sk-top".to_string(),
                 context_window: 200_000,
+                reasoning_effort: Some("high".to_string()),
             }
         );
 
@@ -429,6 +793,8 @@ mod tests {
         );
         assert_eq!(pro.api_key, "sk-pro");
         assert_eq!(pro.context_window, 256_000);
+        assert_eq!(pro.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
 
         // 缺省 model 字段时默认等于预设别名，其余字段继承顶层配置
         let reasoner = cfg
@@ -483,6 +849,7 @@ mod tests {
                 model: Some("pro".to_string()),
                 base_url: Some("https://proxy.local/v1".to_string()),
                 config: None,
+                mode: None,
             },
             EnvOverrides::default(),
             env::temp_dir(),
@@ -562,5 +929,67 @@ mod tests {
         assert!(found.1.contains("必须运行 cargo test"));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_default_mode_and_permission_rules_with_cli_override() {
+        use crate::permission::{PermissionAction, PermissionEngine};
+
+        let raw = r#"
+            api_key = "sk-perm"
+            mode = "plan"
+
+            [permission]
+            edit = "ask"
+
+            [permission.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "rm *" = "deny"
+
+            [permission.plan.bash]
+            "git status *" = "allow"
+
+            [permission.build]
+            edit = "allow"
+        "#;
+
+        let cfg = build_config(
+            toml::from_str(raw).unwrap(),
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            env::temp_dir(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.mode, AgentMode::Plan);
+
+        let engine = PermissionEngine::new(cfg.permission.clone());
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "edit_file", "src/main.rs"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "bash", "git status -s"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "bash", "rm -rf target"),
+            PermissionAction::Deny
+        );
+
+        // CLI --mode build 覆盖 config.toml 中的 mode = "plan"
+        let overridden = build_config(
+            toml::from_str(raw).unwrap(),
+            &CliOverrides {
+                mode: Some(AgentMode::Build),
+                ..CliOverrides::default()
+            },
+            EnvOverrides::default(),
+            env::temp_dir(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(overridden.mode, AgentMode::Build);
     }
 }

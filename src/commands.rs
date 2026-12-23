@@ -9,6 +9,39 @@ use std::path::{Path, PathBuf};
 /// 命令列表展示摘要的最大字节数（按 UTF-8 字符边界安全截断）
 const DESCRIPTION_MAX_BYTES: usize = 60;
 
+/// 内置斜杠命令；`/help` 与输入 `/` 时的命令菜单共用这份清单
+pub struct BuiltinCommand {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub summary: &'static str,
+}
+
+/// 按菜单展示顺序排列：前缀有歧义时，无副作用的命令排在前面（如 `/c` 先匹配到压缩而非清空）
+pub const BUILTINS: [BuiltinCommand; 10] = [
+    builtin("help", "", "查看帮助"),
+    builtin("model", "[名称]", "切换模型"),
+    builtin("effort", "[等级]", "切换思考等级"),
+    builtin("mode", "[build|plan]", "切换权限模式"),
+    builtin("compact", "[重点]", "压缩上下文"),
+    builtin("config", "", "修改设置"),
+    builtin("commands", "", "查看自定义命令"),
+    builtin("sessions", "", "查看历史会话"),
+    builtin("clear", "", "清空并开启新会话"),
+    builtin("exit", "", "退出"),
+];
+
+const fn builtin(
+    name: &'static str,
+    args: &'static str,
+    summary: &'static str,
+) -> BuiltinCommand {
+    BuiltinCommand {
+        name,
+        args,
+        summary,
+    }
+}
+
 /// 单条从 Markdown 文件加载的自定义斜杠命令
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomCommand {

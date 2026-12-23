@@ -333,7 +333,7 @@ fn collect_user_intents_with_offset(
         let Some(content) = msg.content.as_deref() else {
             continue;
         };
-        let trimmed = content.trim();
+        let trimmed = strip_system_reminders(content).trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -714,6 +714,18 @@ fn parse_numbered_prefix(line: &str) -> Option<(usize, &str)> {
     }
     let num = digits.parse::<usize>().ok()?;
     Some((num, &line[dot_pos + 2..]))
+}
+
+/// 剥离附加在用户消息末尾的 `<system-reminder>...</system-reminder>` 系统切换提醒，保持用户意图纯净
+fn strip_system_reminders(text: &str) -> &str {
+    let mut current = text.trim_end();
+    while let Some(before_close) = current.strip_suffix("</system-reminder>") {
+        let Some(open_idx) = before_close.rfind("<system-reminder>") else {
+            break;
+        };
+        current = before_close[..open_idx].trim_end();
+    }
+    current
 }
 
 /// 从文本末尾提取指定 XML 标签区块（优先取最后一对匹配，避免与正文引用冲突）
@@ -1137,5 +1149,17 @@ mod tests {
             res2.kept_messages[0].content.as_deref(),
             Some("第三轮：准备上线发布")
         );
+    }
+
+    #[test]
+    fn collect_user_intents_strips_mode_transition_system_reminders() {
+        let messages = vec![
+            Message::system("sys"),
+            Message::user(
+                "按计划开始实现\n\n<system-reminder>\n模式已从 plan 切换为 build。\n</system-reminder>",
+            ),
+        ];
+        let intents = collect_user_intents(&messages, &HashMap::new());
+        assert_eq!(intents, "1. 按计划开始实现");
     }
 }

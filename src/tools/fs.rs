@@ -9,7 +9,7 @@ use super::{MAX_OUTPUT_BYTES, ToolBox, ensure_writable_target};
 /// 单次文件读取与目录列举上限
 const MAX_READ_LINES: usize = 200;
 const MAX_DIR_ENTRIES: usize = 200;
-/// `edit_file` 执行回执与 `Ask` 模式变更预览的 Diff 行数上限
+/// `edit_file` 执行回执与审批变更预览的 Diff 行数上限
 const MAX_EDIT_DIFF_LINES: usize = 32;
 const MAX_PREVIEW_DIFF_LINES: usize = 40;
 const MAX_NEW_FILE_PREVIEW_LINES: usize = 25;
@@ -224,6 +224,34 @@ impl ToolBox {
                 ))
             }
         }
+    }
+
+    /// 只读预览 `read_file` 将读取的目标范围
+    pub(super) fn preview_read_file(&self, arguments_json: &str) -> Option<String> {
+        let args: ReadFileArgs = serde_json::from_str(arguments_json).ok()?;
+        let path = args.path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        let range = match (args.start_line, args.end_line) {
+            (Some(s), Some(e)) => format!("（L{s}-L{e}）"),
+            (Some(s), None) => format!("（从 L{s} 起）"),
+            (None, Some(e)) => format!("（至 L{e}）"),
+            (None, None) => String::new(),
+        };
+        Some(format!("读取文件：{path}{range}"))
+    }
+
+    /// 只读预览 `list_dir` 将列出的目录
+    pub(super) fn preview_list_dir(&self, arguments_json: &str) -> Option<String> {
+        let args: ListDirArgs = if arguments_json.trim().is_empty() {
+            ListDirArgs { path: None }
+        } else {
+            serde_json::from_str(arguments_json).ok()?
+        };
+        let path = args.path.as_deref().unwrap_or(".").trim();
+        let display = if path.is_empty() { "." } else { path };
+        Some(format!("列出目录：{display}"))
     }
 
     /// 只读预览 `write_file` 将产生的变更（绝不创建父目录或写入磁盘）

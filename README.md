@@ -6,12 +6,20 @@
 
 - **全局命令 `hac` 与无头单次模式（`-p`）**：支持 `hac -p "任务"` 与管道输入（如 `git diff | hac -p "做 code review"`），非 TTY 或 `NO_COLOR` 自动输出纯净文本。
 - **多模型预设与 `/model` 运行时热切**：在 `config.toml` 中通过 `[models.<别名>]` 定义多个模型预设，对话中途随时 `/model <别名或模型名>` 热切换，不丢失当前会话历史；启动时自动探测 `/models` 真实上下文窗口与最大输出预留。
-- **`Auto / Plan / Ask` 三种工作模式**：
-  - `auto`（默认）：全自动执行读写与命令。
-  - `plan`：只读规划模式，仅暴露 4 个只读工具，适合先对齐方案再动手。
-  - `ask`：写入/修改/执行命令前展示基于 `similar` 的彩色 Unified Diff 或命令预览，支持 `[y] 允许一次 / [a] 切为 Auto / [n] 拒绝`。
-- **SSE 流式打字机 & 终端观感**：实时流式输出推理过程与 Markdown 高亮正文（标题/代码块/行内代码/红绿 Diff）、自适应深浅终端 `dim` 层次与动态模式提示符（`hac ›` / `hac [plan] ›` / `hac [ask] ›`）。
-- **`Ctrl+C` 优雅中断**：在模型思考或执行 `bash` 期间按 `Ctrl+C`，立即中止 HTTP 流并强杀子进程树，保持会话历史协议合法，回到提示符继续对话而不退出进程。
+- **`Build / Plan` 权限模式与细粒度规则（参考 OpenCode）**：
+  - `build`（默认）：完整构建执行模式，默认放行读写与命令，可通过 `config.toml` 的 `[permission]` 按工具/通配符细粒度配置 `allow` / `ask` / `deny` 及 `[permission.build]` 覆盖；
+  - `plan`：规划模式，源码严禁修改，仅允许写入/编辑 `.happycode/plans/*.md` 计划文档，`bash` / `bg_kill` 触发交互审批（`ask`），禁止 `bash_bg` 与可写 `worker` 子代理；支持 `[permission.plan]` 单独覆盖（如放行只读 `git status *`）；
+  - 输入时按 **`Tab`** 或 **`Shift+Tab`**（或 `/mode build|plan`）即时切换，从 `plan` 切回 `build` 时自动向模型注入切换提醒与计划文档路径；命中 `ask` 规则时展示基于 `similar` 的彩色 Unified Diff 或命令预览，支持 `[y] 允许一次 / [a] 本会话同类放行 / [n] 拒绝`。
+- **SSE 流式打字机 & 终端观感**：实时流式输出推理过程与 Markdown 高亮正文（标题/代码块/行内代码/红绿 Diff）、自适应深浅终端 `dim` 层次。
+- **输入框与常驻底栏**：输入行带上下两条边线，下方状态栏显示模型、思考等级、上下文占用（60% 变黄、80% 变红）、工作模式与当前目录，终端较窄时从右往左省略。模型运行期间输入框与状态栏常驻底部，上边线上方显示当前动作与耗时，可以继续打字；审批提问在输入行内完成。每轮结束汇总步数、耗时与 Token 用量。
+- **边跑边输入**：模型运行期间照常打字，回车后按设置处理，用 `/config` 切换并写回当前配置文件（`send_mode`）：
+  - 立刻发出（`now`，默认）：模型下一次被调用时就能看到，不打断正在执行的工具或正在输出的回复；
+  - 排队（`queue`）：当前任务结束后，按顺序逐条作为新的一轮处理；
+  - 未处理的内容列在动作行上方，空行按 `↑` 撤回最近一条；内置命令总是等当前任务结束后执行；中断或失败时，未处理的内容放回输入框。
+- **`/` 命令菜单**：输入 `/` 即弹出可用命令与中文说明（含自定义命令），继续输入按前缀过滤，`↑↓` 选择、`Tab` 补全、回车执行。
+- **思考等级**：`/effort` 弹出当前模型实际支持的等级供选择。依据依次为接口 `/models` 的声明、内置的官方模型资料（兼容网关改名，如词序或日期后缀不同）；两者都没有时列出全部常见取值并注明。不支持的等级会被拒绝；切换模型后若不支持原等级，改用接口默认值。选「由接口决定」则不随请求发送。
+- **记住选择**：`/model`、`/effort`、`/config` 的修改会写回配置文件并在下次启动时生效，其余内容与注释不变。思考等级与发送方式默认写入用户级 `~/.happycode/config.toml`，对所有项目生效；当前目录的 `config.toml` 自己指定了该项时改那里。模型名与接口地址是一套，写入当前生效的那份配置；接口列表里没有的模型、临时接口（`--base-url`）上的模型不保存。
+- **`Ctrl+C` 优雅中断**：在模型思考或执行 `bash` 期间按 `Ctrl+C`，立即中止 HTTP 流并强杀子进程树，保持会话历史协议合法，回到提示符继续对话而不退出进程；在提示符处按一次 `Ctrl+C` 清空输入，连按两次退出。
 - **11 个模块化内置工具（`src/tools/` + 子代理编排）**：`list_dir`、`read_file`、`find_files`（`.gitignore` 感知 glob）、`grep`（`.gitignore` 感知正则搜索）、`write_file`、`edit_file`（唯一匹配 + CRLF 保留 + Unified Diff）、`bash`（超时/取消进程树清理 + 输出限流 + `stdin` 隔离）、**后台命令管理**（`bash_bg` / `bg_status` / `bg_kill`，64KB 环形日志缓冲 + 退出自动清理防孤儿进程）以及 **子代理委派**（`spawn_subagent`：支持同轮多个只读 `research` 子代理真并行调研 + 独立上下文 `worker` 执行，深度限 1 防递归且支持 `Ctrl+C` 级联中断）。
 - **两级上下文压缩 & 用户意图保真**：
   - 60% 软水位零 LLM 成本批量折叠早期大工具输出；
@@ -27,18 +35,26 @@
 ```text
 src/
 ├── main.rs        # 交互层：clap CLI、无头 -p 模式、rustyline、Ctrl+C 监听、命令分发
-├── ui.rs          # 交互层：Operate 风格欢迎栏、流式 Markdown 高亮、彩色 Diff、Ask 审批 UI
-├── agent.rs       # 编排层：Agent Loop 状态机、模式策略、模型热切、取消回滚、自动压缩调度
+├── input.rs       # 交互层：输入框、`/` 命令菜单、`Tab`/`Shift+Tab` 模式切换、Ctrl+C 双击退出
+├── screen.rs      # 交互层：运行期间常驻底部的实时区域（正文流式写在其上方）
+├── composer.rs    # 交互层：运行期间的单行编辑器（按键解析、粘贴、草稿交接）
+├── status.rs      # 交互层：输入框与底栏共用的边线和状态栏
+├── style.rs       # 交互层：语义化配色、按显示宽度截断/对齐、控制字符清理
+├── ui.rs          # 交互层：Operate 风格欢迎栏、流式 Markdown 高亮、彩色 Diff、权限审批 UI
+├── agent.rs       # 编排层：Agent Loop 状态机、Build/Plan 权限裁决与切换提醒、模型热切、取消回滚、自动压缩调度
 ├── compact.rs     # 编排辅助：两级压缩引擎（Prune + 边界对齐 + 文件追踪 + 用户意图保真 + 6 段增量摘要）
+├── models.rs      # 能力层：模型目录（`/models` 声明的容量与思考等级、内置等级资料）
 ├── llm.rs         # 能力层：SSE 流式 OpenAI 兼容客户端（热切目标、分片 tool_calls、usage、/models 探测）
-├── tools/         # 能力层：模块化 7 工具箱与权限/预览策略
-│   ├── mod.rs     # AgentMode / ToolKind / ToolBox 分发、路径沙箱与密钥保护
+├── tools/         # 能力层：模块化 10 工具箱与目标解析/预览策略
+│   ├── mod.rs     # ToolBox 分发、按策略裁剪工具定义、路径沙箱与密钥保护
 │   ├── fs.rs      # list_dir / read_file / write_file / edit_file + Unified Diff 预览
 │   ├── search.rs  # ignore + globset + regex 的 find_files / grep
 │   ├── bash.rs    # 可取消、带超时与进程树清理的跨平台命令执行
 │   └── bg.rs      # 后台命令管理器（bash_bg / bg_status / bg_kill、64KB 滚动日志与 Drop 清理）
+├── permission.rs  # 基础设施层：Build / Plan 权限模式、allow/ask/deny 规则引擎、通配符匹配与会话放行
+├── inbox.rs       # 基础设施层：运行期间用户发出内容的收件箱与发送方式
 ├── session.rs     # 基础设施层：.jsonl 只追加会话存储、--resume 边界回放与 pastes/ 归档
-├── commands.rs    # 基础设施层：全局与项目级 `.happycode/commands/*.md` 自定义斜杠命令
+├── commands.rs    # 基础设施层：内置命令清单，全局与项目级 `.happycode/commands/*.md` 自定义斜杠命令
 ├── logging.rs     # 基础设施层：tracing-appender 按天滚动文件日志
 └── config.rs      # 基础设施层：配置加载（默认 < config.toml < 环境变量 < CLI）、模型预设与 AGENTS.md
 ```
@@ -62,9 +78,9 @@ cp config.example.toml ~/.happycode/config.toml
 3. 常用命令：
 
 ```bash
-hac                                 # 启动交互式 REPL（默认 auto 模式）
-hac --mode plan                     # 以只读规划模式启动
-hac --mode ask                      # 以审批确认模式启动
+hac                                 # 启动交互式 REPL（默认 build 模式，按 Tab 切换 plan）
+hac --mode plan                     # 以规划模式启动（源码禁写，可写 .happycode/plans/*.md，bash 需审批）
+hac --mode build                    # 显式以构建执行模式启动
 hac --resume                        # 恢复当前目录最近一次会话
 hac -m pro                          # 使用 [models.pro] 预设启动
 hac -p "总结当前仓库架构"              # 无头单次执行

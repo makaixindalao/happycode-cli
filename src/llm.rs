@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
+use crate::models::ModelCatalog;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -182,6 +183,8 @@ pub struct LlmTarget {
     pub endpoint: String,
     pub api_key: String,
     pub model: String,
+    /// 思考等级；`None` 时请求中不携带该字段
+    pub reasoning_effort: Option<String>,
 }
 
 /// 【能力层抽象】将模型调用抽成 trait，便于后续替换模型或做离线单元测试
@@ -205,6 +208,9 @@ pub trait LlmClient {
 
     /// 运行时热切换底层模型、接口地址或 API Key（默认空实现，便于测试桩忽略）
     fn switch_target(&self, _target: LlmTarget) {}
+
+    /// 仅调整当前目标的思考等级；`None` 表示恢复接口默认值
+    fn set_reasoning_effort(&self, _effort: Option<String>) {}
 }
 
 /// OpenAI 兼容协议的极薄 HTTP / SSE 客户端
@@ -225,6 +231,7 @@ impl OpenAiClient {
             endpoint: config.chat_completions_url(),
             api_key: config.api_key.clone(),
             model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
         };
 
         Ok(Self {
@@ -241,9 +248,8 @@ impl OpenAiClient {
             .clone()
     }
 
-    /// 从 `GET {base_url}/models` 查询当前模型的上下文窗口与最大输出
-    pub async fn fetch_model_limits(&self) -> Result<ModelLimits> {
-        let target = self.active_target();
+    /// 从 `GET {base_url}/models` 查询 `target` 所在接口的模型目录
+    pub async fn fetch_models(&self, target: &LlmTarget) -> Result<ModelCatalog> {
         let models_url = derive_models_url(&target.endpoint);
 
         let response = self
@@ -270,15 +276,14 @@ impl OpenAiClient {
             .text()
             .await
             .context("读取 /models 响应失败或超时")?;
-        let limits = parse_model_limits(&body, &target.model)?;
+        let catalog = ModelCatalog::parse(&body)?;
         tracing::debug!(
             model = %target.model,
             models_url = %models_url,
-            context_window = limits.context_window,
-            max_output = limits.max_output,
-            "获取模型上下文窗口成功"
+            limits = ?catalog.limits(&target.model),
+            "获取模型目录成功"
         );
-        Ok(limits)
+        Ok(catalog)
     }
 
     fn build_request(
@@ -334,6 +339,8 @@ struct ChatRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
 }
 
 /// 兼容 OpenAI / OpenCode Go (`prompt_tokens_details.cached_tokens`) 与 DeepSeek (`prompt_cache_hit_tokens`)
@@ -609,32 +616,6 @@ fn parse_chat_response(body: &str) -> Result<ChatOutcome> {
     Ok(ChatOutcome { message, usage })
 }
 
-/// 从模型列表响应中提取指定模型的容量。
-/// 窗口大小不属于 OpenAI 标准字段，目前兼容两种写法：
-/// - DeepSeek 官方：`context_window` / `max_output_tokens`
-/// - OpenCode Go：`limit.context` / `limit.output`
-fn parse_model_limits(body: &str, model: &str) -> Result<ModelLimits> {
-    let parsed: Value = serde_json::from_str(body).context("/models 返回的不是合法 JSON")?;
-    let entry = parsed["data"]
-        .as_array()
-        .context("/models 响应中没有模型列表")?
-        .iter()
-        .find(|item| item["id"] == model)
-        .with_context(|| format!("/models 中没有模型 {model}"))?;
-
-    let positive = |value: &Value| value.as_u64().filter(|&n| n > 0);
-    let context_window = positive(&entry["context_window"])
-        .or_else(|| positive(&entry["limit"]["context"]))
-        .with_context(|| format!("/models 未声明 {model} 的窗口大小"))?;
-    let max_output = positive(&entry["max_output_tokens"])
-        .or_else(|| positive(&entry["limit"]["output"]));
-
-    Ok(ModelLimits {
-        context_window,
-        max_output,
-    })
-}
-
 async fn read_text_cancellable(
     response: reqwest::Response,
     cancel: &CancellationToken,
@@ -712,6 +693,7 @@ impl LlmClient for OpenAiClient {
             stream_options: Some(StreamOptions {
                 include_usage: true,
             }),
+            reasoning_effort: target.reasoning_effort.as_deref(),
         };
 
         let request = self.build_request(&target, session_id, &payload);
@@ -923,6 +905,7 @@ impl LlmClient for OpenAiClient {
             tools: &[],
             stream: false,
             stream_options: None,
+            reasoning_effort: target.reasoning_effort.as_deref(),
         };
 
         let request = self.build_request(&target, session_id, &payload);
@@ -1011,6 +994,14 @@ impl LlmClient for OpenAiClient {
             *guard = target;
         }
         tracing::info!(model = %model, endpoint = %endpoint, "已热切换 LLM 目标");
+    }
+
+    fn set_reasoning_effort(&self, effort: Option<String>) {
+        tracing::info!(effort = effort.as_deref().unwrap_or("default"), "已调整思考等级");
+        self.target
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reasoning_effort = effort;
     }
 }
 
@@ -1205,50 +1196,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_model_limits_from_both_provider_formats() {
-        let opencode = r#"{"object":"list","data":[
-            {"id":"other","limit":{"context":64000}},
-            {"id":"deepseek-v4.1-flash","limit":{"context":1000000,"output":384000}}
-        ]}"#;
-        assert_eq!(
-            parse_model_limits(opencode, "deepseek-v4.1-flash").unwrap(),
-            ModelLimits {
-                context_window: 1_000_000,
-                max_output: Some(384_000),
-            }
-        );
-        assert_eq!(
-            parse_model_limits(opencode, "other").unwrap(),
-            ModelLimits {
-                context_window: 64_000,
-                max_output: None,
-            }
-        );
-
-        let deepseek = r#"{"object":"list","data":[
-            {"id":"deepseek-v4-pro","context_window":1048576,"max_output_tokens":393216}
-        ]}"#;
-        assert_eq!(
-            parse_model_limits(deepseek, "deepseek-v4-pro").unwrap(),
-            ModelLimits {
-                context_window: 1_048_576,
-                max_output: Some(393_216),
-            }
-        );
-    }
-
-    #[test]
-    fn model_limits_errors_when_window_is_unavailable() {
-        // 标准 OpenAI 格式不含窗口字段；0 视为未声明
-        let body = r#"{"data":[
-            {"id":"plain","object":"model","owned_by":"x"},
-            {"id":"zero","limit":{"context":0,"output":0}}
-        ]}"#;
-        for model in ["plain", "zero", "missing"] {
-            assert!(parse_model_limits(body, model).is_err(), "{model}");
-        }
-        assert!(parse_model_limits(r#"{"error":"nope"}"#, "plain").is_err());
-        assert!(parse_model_limits("<html></html>", "plain").is_err());
+    fn chat_request_carries_reasoning_effort_only_when_configured() {
+        let payload = |reasoning_effort| {
+            serde_json::to_value(ChatRequest {
+                model: "m1",
+                messages: &[],
+                tools: &[],
+                stream: false,
+                stream_options: None,
+                reasoning_effort,
+            })
+            .unwrap()
+        };
+        assert_eq!(payload(Some("high"))["reasoning_effort"], "high");
+        assert!(payload(None).get("reasoning_effort").is_none());
     }
 
     /// 启动只应答一次请求的本地 HTTP 服务，返回 base_url 与收到的请求头
@@ -1285,22 +1246,20 @@ mod tests {
             api_key: "sk-test".into(),
             base_url,
             model: "m1".into(),
-            context_window: None,
-            work_dir: std::env::temp_dir(),
-            config_path: None,
-            project_guide: None,
-            models: BTreeMap::new(),
+            ..Config::default()
         })
         .unwrap()
     }
 
     #[tokio::test]
-    async fn fetches_model_limits_over_http() {
+    async fn fetches_model_catalog_over_http() {
         let (base_url, server) = serve_once(
             "200 OK",
             r#"{"data":[{"id":"m1","limit":{"context":500000,"output":8000}}]}"#,
         );
-        let limits = client_for(base_url).fetch_model_limits().await.unwrap();
+        let client = client_for(base_url);
+        let catalog = client.fetch_models(&client.active_target()).await.unwrap();
+        let limits = catalog.limits("m1").unwrap();
         assert_eq!(limits.context_window, 500_000);
         assert_eq!(limits.max_output, Some(8_000));
 
@@ -1309,7 +1268,8 @@ mod tests {
         assert!(request.contains("authorization: bearer sk-test"));
 
         let (base_url, server) = serve_once("404 Not Found", "{}");
-        let err = client_for(base_url).fetch_model_limits().await.unwrap_err();
+        let client = client_for(base_url);
+        let err = client.fetch_models(&client.active_target()).await.unwrap_err();
         assert!(err.to_string().contains("404"));
         server.join().unwrap();
     }
@@ -1336,6 +1296,7 @@ mod tests {
                 endpoint: "https://api.deepseek.com/v1/chat/completions".to_string(),
                 api_key: "sk-test".to_string(),
                 model: "m1".to_string(),
+                reasoning_effort: None,
             }
         );
 
@@ -1343,10 +1304,21 @@ mod tests {
             endpoint: "https://opencode.ai/zen/go/v1/chat/completions".to_string(),
             api_key: "sk-new".to_string(),
             model: "deepseek-reasoner".to_string(),
+            reasoning_effort: Some("max".to_string()),
         };
         client.switch_target(updated.clone());
 
         assert_eq!(client.active_target(), updated);
+
+        // 单独调整思考等级不影响其余连接信息
+        client.set_reasoning_effort(None);
+        assert_eq!(
+            client.active_target(),
+            LlmTarget {
+                reasoning_effort: None,
+                ..updated
+            }
+        );
         assert_eq!(
             derive_models_url(&client.active_target().endpoint),
             "https://opencode.ai/zen/go/v1/models"
@@ -1366,9 +1338,11 @@ mod tests {
             endpoint: new_endpoint,
             api_key: "sk-switched".to_string(),
             model: "m2".to_string(),
+            reasoning_effort: None,
         });
 
-        let limits = client.fetch_model_limits().await.unwrap();
+        let catalog = client.fetch_models(&client.active_target()).await.unwrap();
+        let limits = catalog.limits("m2").unwrap();
         assert_eq!(limits.context_window, 256_000);
         assert_eq!(limits.max_output, Some(16_000));
 

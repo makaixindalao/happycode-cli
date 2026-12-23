@@ -20,7 +20,7 @@ struct BashArgs {
     timeout_secs: Option<u64>,
 }
 
-/// 生成 `bash` 工具在 Ask 模式下的执行前摘要（只解析不执行）
+/// 生成 `bash` 工具在触发审批时的执行前摘要（只解析不执行）
 pub(super) fn preview_bash(arguments_json: &str) -> Option<String> {
     let args: BashArgs = serde_json::from_str(arguments_json).ok()?;
     let command = args.command.trim();
