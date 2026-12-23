@@ -3,6 +3,10 @@ name = "happycode"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "hac"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -15,6 +19,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustyline = "19"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+similar = "2"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
 tokio-util = "0.7"
 toml = "0.8"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
