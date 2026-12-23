@@ -604,10 +604,14 @@ fn escape_ps_single_quoted(value: &str) -> String {
 }
 
 /// 构造带 UTF-8 BOM 与末尾执行哨兵的 PowerShell 钩子脚本（跨平台纯函数以便在 Unix 下编译测试）。
+/// 使用 `& { ... }` 包裹用户命令：显式 `exit N` 仍会直接退出整个 `hook.ps1` 并跳过哨兵，
+/// 而脚本顶层提前 `return` 仅退出内层脚本块并落入哨兵，避免被中间原生命令残留的 `$LASTEXITCODE` 吞掉有效输出。
 fn build_windows_hook_script(command: &str) -> String {
     let separator = if command.ends_with('\n') { "" } else { "\n" };
     format!(
-        "\u{FEFF}{command}{separator}\
+        "\u{FEFF}& {{\n\
+         {command}{separator}\
+         }}\n\
          $global:__hc_last_ok = $?\n\
          $global:__hc_reached_end = $true\n"
     )
@@ -1630,11 +1634,30 @@ mod tests {
     #[test]
     fn windows_scripts_preserve_exit_semantics_utf8_and_escaping() {
         let hook_comment = build_windows_hook_script("Write-Output 'ok' # trailing comment");
-        assert!(hook_comment.starts_with("\u{FEFF}Write-Output 'ok' # trailing comment\n"));
-        assert!(hook_comment.ends_with("$global:__hc_last_ok = $?\n$global:__hc_reached_end = $true\n"));
+        assert!(hook_comment.starts_with("\u{FEFF}& {\nWrite-Output 'ok' # trailing comment\n}\n"));
+        assert!(
+            hook_comment.ends_with("$global:__hc_last_ok = $?\n$global:__hc_reached_end = $true\n")
+        );
 
         let hook_newline = build_windows_hook_script("Write-Output 'ok'\n");
-        assert!(hook_newline.starts_with("\u{FEFF}Write-Output 'ok'\n$global:__hc_last_ok = $?"));
+        assert!(hook_newline.starts_with(
+            "\u{FEFF}& {\nWrite-Output 'ok'\n}\n$global:__hc_last_ok = $?"
+        ));
+
+        let hook_early_return = build_windows_hook_script(
+            "cmd /c \"exit 1\"\nWrite-Output '{\"decision\":\"block\"}'\nreturn",
+        );
+        let body_end = hook_early_return.rfind("\n}\n").expect("脚本块应正确闭合");
+        let sentinel_pos = hook_early_return
+            .find("$global:__hc_last_ok = $?")
+            .expect("应包含 $__hc_last_ok 哨兵");
+        let reached_pos = hook_early_return
+            .find("$global:__hc_reached_end = $true")
+            .expect("应包含 $__hc_reached_end 哨兵");
+        let return_pos = hook_early_return.find("return").expect("应保留 return 语句");
+        assert!(return_pos < body_end);
+        assert!(body_end < sentinel_pos);
+        assert!(sentinel_pos < reached_pos);
 
         let wrapper = build_windows_wrapper_script(
             r"C:\Users\O'Brien\hook.ps1",
@@ -1954,6 +1977,24 @@ mod tests {
                 .run(&input, &CancellationToken::new())
                 .await,
             HookOutcome::Block(reason.to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_early_return_after_native_failure_preserves_json_block() {
+        let dir = TempDir::new("win_early_return_block");
+        let cmd = "cmd /c \"exit 1\"\nWrite-Output '{\"decision\":\"block\",\"reason\":\"提前返回阻断\"}'\nreturn";
+        let cfg = FileHooksConfig {
+            pre_tool_use: vec![rule("*", cmd, Some(5), false)],
+            ..Default::default()
+        };
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("edit_file"));
+        assert_eq!(
+            HookRunner::new(&cfg, dir.path())
+                .run(&input, &CancellationToken::new())
+                .await,
+            HookOutcome::Block("提前返回阻断".to_string())
         );
     }
 
