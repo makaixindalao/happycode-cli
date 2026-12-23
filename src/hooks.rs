@@ -5,7 +5,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -20,6 +20,8 @@ const MAX_HOOK_TIMEOUT_SECS: u64 = 120;
 const MAX_STREAM_CAPTURE_BYTES: usize = 32 * 1024;
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const TRUNCATION_NOTICE: &str = "\n... (输出超过 32KB 采集上限已截断)";
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// 生命周期钩子事件类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,14 +71,16 @@ pub enum HookOutcome {
     Feedback(String),
 }
 
-#[derive(Debug, Deserialize)]
-struct HookJsonResponse {
-    #[serde(default)]
-    decision: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    feedback: Option<String>,
+#[derive(Default)]
+struct StreamCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl StreamCapture {
+    fn snapshot(&self) -> (Vec<u8>, bool) {
+        (self.bytes.clone(), self.truncated)
+    }
 }
 
 #[derive(Debug)]
@@ -234,9 +238,11 @@ impl HookRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        // Unix 下放入独立进程组，便于超时或取消时可靠清理整个子进程树
+        // 独立进程组，便于超时或取消时可靠清理整个子进程树
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -247,6 +253,7 @@ impl HookRunner {
         };
 
         let pid = child.id();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(rule.timeout_secs);
         // 并发写入 stdin 后立即关闭管道，避免大 payload 在子进程不读 stdin 时产生死锁
         let stdin_task = child.stdin.take().map(|mut stdin| {
             tokio::spawn(async move {
@@ -255,85 +262,123 @@ impl HookRunner {
                 drop(stdin);
             })
         });
-        let stdout_task = child
-            .stdout
-            .take()
-            .map(|pipe| tokio::spawn(read_stream_capped(pipe, MAX_STREAM_CAPTURE_BYTES)));
-        let stderr_task = child
-            .stderr
-            .take()
-            .map(|pipe| tokio::spawn(read_stream_capped(pipe, MAX_STREAM_CAPTURE_BYTES)));
+        let stdout_capture = Arc::new(Mutex::new(StreamCapture::default()));
+        let stderr_capture = Arc::new(Mutex::new(StreamCapture::default()));
+        let stdout_task = child.stdout.take().map(|pipe| {
+            let cap = Arc::clone(&stdout_capture);
+            tokio::spawn(read_stream_capped(pipe, MAX_STREAM_CAPTURE_BYTES, cap))
+        });
+        let stderr_task = child.stderr.take().map(|pipe| {
+            let cap = Arc::clone(&stderr_capture);
+            tokio::spawn(read_stream_capped(pipe, MAX_STREAM_CAPTURE_BYTES, cap))
+        });
+        let stdout_abort = stdout_task.as_ref().map(tokio::task::JoinHandle::abort_handle);
+        let stderr_abort = stderr_task.as_ref().map(tokio::task::JoinHandle::abort_handle);
 
+        // 阶段 1：等待父进程退出，统一受 rule.timeout_secs 截止时间与 cancel 控制
         let status = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                terminate_process_tree(pid, Some(&mut child)).await;
+                abort_task(stdin_task);
+                abort_handle(&stdout_abort);
+                abort_handle(&stderr_abort);
+                return HookOutcome::Block("钩子执行已取消".to_string());
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                terminate_process_tree(pid, Some(&mut child)).await;
+                abort_task(stdin_task);
+                abort_handle(&stdout_abort);
+                abort_handle(&stderr_abort);
+                let msg = format!("钩子执行超过 {} 秒已强制终止", rule.timeout_secs);
+                return handle_hook_failure(event, rule, msg);
+            }
             wait_res = child.wait() => {
                 match wait_res {
                     Ok(status) => status,
                     Err(err) => {
                         abort_task(stdin_task);
-                        abort_task(stdout_task);
-                        abort_task(stderr_task);
+                        abort_handle(&stdout_abort);
+                        abort_handle(&stderr_abort);
                         let msg = format!("等待钩子退出失败：{err}");
                         return handle_hook_failure(event, rule, msg);
                     }
                 }
             }
-            _ = tokio::time::sleep(Duration::from_secs(rule.timeout_secs)) => {
-                terminate_process_tree(pid, &mut child).await;
-                abort_task(stdin_task);
-                abort_task(stdout_task);
-                abort_task(stderr_task);
-                let msg = format!("钩子执行超过 {} 秒已强制终止", rule.timeout_secs);
-                return handle_hook_failure(event, rule, msg);
-            }
-            _ = cancel.cancelled() => {
-                terminate_process_tree(pid, &mut child).await;
-                abort_task(stdin_task);
-                abort_task(stdout_task);
-                abort_task(stderr_task);
-                return HookOutcome::Block("钩子执行已取消".to_string());
-            }
         };
 
         abort_task(stdin_task);
-        let (stdout_bytes, stdout_capped) = drain_reader(stdout_task).await;
-        let (stderr_bytes, stderr_capped) = drain_reader(stderr_task).await;
+
+        // 阶段 2：父进程退出后并发排空管道，仍受同一截止时间、PIPE_DRAIN_TIMEOUT 与 cancel 控制；
+        // 若后台子进程继承了管道，则清理残留进程组并保留已采集输出。
+        let drain_deadline = deadline.min(tokio::time::Instant::now() + PIPE_DRAIN_TIMEOUT);
+        let mut cancelled_during_drain = false;
+        let mut drain_timed_out = false;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled_during_drain = true;
+            }
+            _ = async {
+                tokio::join!(wait_task(stdout_task), wait_task(stderr_task));
+            } => {}
+            _ = tokio::time::sleep_until(drain_deadline) => {
+                drain_timed_out = true;
+            }
+        }
+
+        let unfinished = is_handle_unfinished(&stdout_abort) || is_handle_unfinished(&stderr_abort);
+        if cancelled_during_drain {
+            if unfinished {
+                terminate_process_tree(pid, None).await;
+            }
+            abort_handle(&stdout_abort);
+            abort_handle(&stderr_abort);
+            return HookOutcome::Block("钩子执行已取消".to_string());
+        }
+
+        let mut timed_out_during_drain = false;
+        if drain_timed_out {
+            tracing::warn!(
+                event = %event.as_str(),
+                command = %rule.command,
+                "钩子父进程退出后管道仍未关闭，清理残留进程组并保留已采集输出"
+            );
+            terminate_process_tree(pid, None).await;
+            abort_handle(&stdout_abort);
+            abort_handle(&stderr_abort);
+            timed_out_during_drain = tokio::time::Instant::now() >= deadline;
+        }
+
+        let (stdout_bytes, stdout_capped) = snapshot_capture(&stdout_capture);
+        let (stderr_bytes, stderr_capped) = snapshot_capture(&stderr_capture);
 
         let stdout = String::from_utf8_lossy(&stdout_bytes);
         let stderr = String::from_utf8_lossy(&stderr_bytes);
 
-        match status.code() {
-            Some(0) => interpret_exit_zero(event, &stdout, stdout_capped),
-            Some(2) => {
-                let reason = format_stream_output(&stderr, stderr_capped)
-                    .or_else(|| format_stream_output(&stdout, stdout_capped))
-                    .unwrap_or_else(|| {
-                        format!(
-                            "钩子 ({}) 以退出码 2 阻断：{}",
-                            event.as_str(),
-                            rule.command
-                        )
-                    });
-                HookOutcome::Block(reason)
+        let outcome = interpret_hook_status(
+            event,
+            rule,
+            status.code(),
+            &stdout,
+            stdout_capped,
+            &stderr,
+            stderr_capped,
+        );
+        if timed_out_during_drain {
+            if matches!(outcome, HookOutcome::Block(_)) {
+                return outcome;
             }
-            Some(code) => {
-                let detail = format_stream_output(&stderr, stderr_capped)
-                    .or_else(|| format_stream_output(&stdout, stdout_capped));
-                let msg = match detail {
-                    Some(text) => format!("钩子执行失败（exit_code: {code}）：{text}"),
-                    None => format!("钩子执行失败（exit_code: {code}）"),
-                };
-                handle_hook_failure(event, rule, msg)
-            }
-            None => {
-                let detail = format_stream_output(&stderr, stderr_capped)
-                    .or_else(|| format_stream_output(&stdout, stdout_capped));
-                let msg = match detail {
-                    Some(text) => format!("钩子进程被信号终止：{text}"),
-                    None => "钩子进程被信号终止".to_string(),
-                };
-                handle_hook_failure(event, rule, msg)
-            }
+            let msg = format!("钩子执行超过 {} 秒已强制终止", rule.timeout_secs);
+            let timeout_outcome = handle_hook_failure(event, rule, msg);
+            return match (outcome, timeout_outcome) {
+                (HookOutcome::Feedback(prev), HookOutcome::Feedback(warn)) => {
+                    HookOutcome::Feedback(format!("{prev}\n\n{warn}"))
+                }
+                (_, other) => other,
+            };
         }
+        outcome
     }
 }
 
@@ -380,34 +425,82 @@ fn is_exact_tool_name(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn interpret_hook_status(
+    event: HookEvent,
+    rule: &CompiledHookRule,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stdout_capped: bool,
+    stderr: &str,
+    stderr_capped: bool,
+) -> HookOutcome {
+    match exit_code {
+        Some(0) => interpret_exit_zero(event, stdout, stdout_capped),
+        Some(2) => {
+            let reason = format_stream_output(stderr, stderr_capped)
+                .or_else(|| format_stream_output(stdout, stdout_capped))
+                .unwrap_or_else(|| {
+                    format!(
+                        "钩子 ({}) 以退出码 2 阻断：{}",
+                        event.as_str(),
+                        rule.command
+                    )
+                });
+            HookOutcome::Block(reason)
+        }
+        Some(code) => {
+            let detail = format_stream_output(stderr, stderr_capped)
+                .or_else(|| format_stream_output(stdout, stdout_capped));
+            let msg = match detail {
+                Some(text) => format!("钩子执行失败（exit_code: {code}）：{text}"),
+                None => format!("钩子执行失败（exit_code: {code}）"),
+            };
+            handle_hook_failure(event, rule, msg)
+        }
+        None => {
+            let detail = format_stream_output(stderr, stderr_capped)
+                .or_else(|| format_stream_output(stdout, stdout_capped));
+            let msg = match detail {
+                Some(text) => format!("钩子进程被信号终止：{text}"),
+                None => "钩子进程被信号终止".to_string(),
+            };
+            handle_hook_failure(event, rule, msg)
+        }
+    }
+}
+
 fn interpret_exit_zero(event: HookEvent, stdout: &str, stdout_capped: bool) -> HookOutcome {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return HookOutcome::Allow;
     }
 
-    if !stdout_capped && let Ok(resp) = serde_json::from_str::<HookJsonResponse>(trimmed) {
-        if resp
-            .decision
-            .as_deref()
-            .is_some_and(|d| d.trim().eq_ignore_ascii_case("block"))
-        {
-            let reason = resp
-                .reason
-                .as_deref()
+    if !stdout_capped && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = value.as_object() {
+            let is_block = obj
+                .get("decision")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| d.trim().eq_ignore_ascii_case("block"));
+            if is_block {
+                let reason = obj
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!("钩子 ({}) 返回 decision=block 阻断执行", event.as_str())
+                    });
+                return HookOutcome::Block(reason);
+            }
+            if let Some(feedback) = obj
+                .get("feedback")
+                .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("钩子 ({}) 返回 decision=block 阻断执行", event.as_str()));
-            return HookOutcome::Block(reason);
-        }
-        if let Some(feedback) = resp
-            .feedback
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return HookOutcome::Feedback(feedback.to_string());
+            {
+                return HookOutcome::Feedback(feedback.to_string());
+            }
         }
         return HookOutcome::Allow;
     }
@@ -456,18 +549,27 @@ fn abort_task<T>(task: Option<tokio::task::JoinHandle<T>>) {
     }
 }
 
-async fn drain_reader(task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
-    let Some(handle) = task else {
-        return (Vec::new(), false);
-    };
-    let abort_handle = handle.abort_handle();
-    match tokio::time::timeout(PIPE_DRAIN_TIMEOUT, handle).await {
-        Ok(Ok(res)) => res,
-        _ => {
-            abort_handle.abort();
-            (Vec::new(), false)
-        }
+fn abort_handle(handle: &Option<tokio::task::AbortHandle>) {
+    if let Some(handle) = handle {
+        handle.abort();
     }
+}
+
+fn is_handle_unfinished(handle: &Option<tokio::task::AbortHandle>) -> bool {
+    handle.as_ref().is_some_and(|h| !h.is_finished())
+}
+
+async fn wait_task(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = task {
+        let _ = handle.await;
+    }
+}
+
+fn snapshot_capture(capture: &Mutex<StreamCapture>) -> (Vec<u8>, bool) {
+    capture
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .snapshot()
 }
 
 #[cfg(unix)]
@@ -484,56 +586,175 @@ fn build_shell_command(command: &str) -> Command {
     cmd
 }
 
-async fn terminate_process_tree(pid: Option<u32>, child: &mut Child) {
-    if let Some(pid) = pid {
-        #[cfg(unix)]
-        {
-            let _ = Command::new("kill")
-                .args(["-9", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-    }
-    let _ = child.kill().await;
-    let _ = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, child.wait()).await;
+#[cfg(unix)]
+async fn kill_process_group(pid: u32) {
+    kill_process_group_with_candidates(pid, &["/bin/kill", "/usr/bin/kill", "kill"]).await;
 }
 
-/// 边读边限制内存占用并持续排空管道，避免子进程阻塞在写管道或爆内存。
-async fn read_stream_capped<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
-    let mut captured = Vec::new();
-    let mut truncated = false;
+#[cfg(unix)]
+async fn kill_process_group_with_candidates(pid: u32, candidates: &[&str]) {
+    let pgid = format!("-{pid}");
+    let mut last_spawn_err: Option<String> = None;
+
+    for bin in candidates {
+        match Command::new(bin)
+            .env("LC_ALL", "C")
+            .args(["-9", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+        {
+            Ok(output) => {
+                log_unix_kill_result(bin, pid, &output);
+                return;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                last_spawn_err = Some(format!("{bin}: {err}"));
+            }
+            Err(err) => {
+                last_spawn_err = Some(format!("{bin}: {err}"));
+                tracing::warn!(pid, bin, error = %err, "调用进程组终止命令失败，尝试回退方案");
+            }
+        }
+    }
+
+    // 回退：使用 /bin/bash 内建 kill，避免 PATH 缺少独立 kill 命令时遗留进程树
+    match Command::new("/bin/bash")
+        .env("LC_ALL", "C")
+        .args(["-c", &format!("kill -9 -- -{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        Ok(output) => {
+            log_unix_kill_result("/bin/bash -c kill", pid, &output);
+        }
+        Err(err) => {
+            tracing::warn!(
+                pid,
+                previous = last_spawn_err.as_deref().unwrap_or("none"),
+                error = %err,
+                "终止钩子进程组失败：所有同平台清理方式均无法启动"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn log_unix_kill_result(bin: &str, pid: u32, output: &std::process::Output) {
+    if output.status.success() {
+        return;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.to_ascii_lowercase().contains("no such process") {
+        tracing::debug!(pid, bin, detail, "目标钩子进程组已退出");
+    } else {
+        tracing::warn!(
+            pid,
+            bin,
+            status = ?output.status.code(),
+            detail,
+            "终止钩子进程组返回非零状态"
+        );
+    }
+}
+
+#[cfg(windows)]
+async fn kill_process_group(pid: u32) {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        candidates.push(PathBuf::from(root).join("System32").join("taskkill.exe"));
+    }
+    candidates.push(PathBuf::from("taskkill"));
+
+    let pid_arg = pid.to_string();
+    let mut last_err: Option<String> = None;
+
+    for bin in candidates {
+        match Command::new(&bin)
+            .args(["/T", "/F", "/PID", &pid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+        {
+            Ok(output) => {
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let detail = stderr.trim();
+                    if output.status.code() == Some(128) {
+                        tracing::debug!(pid, bin = %bin.display(), detail, "目标钩子进程树已退出");
+                    } else {
+                        tracing::warn!(
+                            pid,
+                            bin = %bin.display(),
+                            status = ?output.status.code(),
+                            detail,
+                            "taskkill 终止钩子进程树返回非零状态"
+                        );
+                    }
+                }
+                return;
+            }
+            Err(err) => {
+                last_err = Some(format!("{}: {err}", bin.display()));
+            }
+        }
+    }
+
+    tracing::warn!(
+        pid,
+        error = last_err.as_deref().unwrap_or("unknown"),
+        "终止钩子进程树失败：无法启动 taskkill"
+    );
+}
+
+async fn terminate_process_tree(pid: Option<u32>, child: Option<&mut Child>) {
+    if let Some(pid) = pid {
+        kill_process_group(pid).await;
+    }
+    if let Some(child) = child {
+        if let Err(err) = child.kill().await
+            && err.kind() != std::io::ErrorKind::InvalidInput
+        {
+            tracing::warn!(pid, error = %err, "终止钩子直接子进程失败");
+        }
+        let _ = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, child.wait()).await;
+    }
+}
+
+/// 边读边限制内存占用并持续排空管道；写入共享缓冲区，确保异常中止时仍保留已采集内容。
+async fn read_stream_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    capture: Arc<Mutex<StreamCapture>>,
+) {
     let mut buf = [0u8; 4096];
 
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if captured.len() < limit {
-                    let remaining = limit - captured.len();
+                let mut guard = capture.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.bytes.len() < limit {
+                    let remaining = limit - guard.bytes.len();
                     let take = n.min(remaining);
-                    captured.extend_from_slice(&buf[..take]);
+                    guard.bytes.extend_from_slice(&buf[..take]);
                     if take < n {
-                        truncated = true;
+                        guard.truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    guard.truncated = true;
                 }
             }
         }
     }
-
-    (captured, truncated)
 }
 
 #[cfg(test)]
@@ -610,19 +831,92 @@ mod tests {
     async fn wait_for_process_exit(pid: u32) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            let alive = Command::new("kill")
+            let output = match Command::new("/bin/kill")
+                .env("LC_ALL", "C")
                 .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
+                .stderr(Stdio::piped())
+                .output()
                 .await
-                .is_ok_and(|s| s.success());
-            if !alive {
+            {
+                Ok(output) => output,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Command::new("kill")
+                    .env("LC_ALL", "C")
+                    .args(["-0", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .await
+                    .unwrap_or_else(|fallback_err| {
+                        panic!("探测进程存活失败：/bin/kill ({err}) 与 kill ({fallback_err}) 均无法启动")
+                    }),
+                Err(err) => panic!("探测进程存活失败：无法启动 /bin/kill：{err}"),
+            };
+
+            if output.status.success() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.to_ascii_lowercase().contains("no such process") {
                 return true;
+            }
+            panic!(
+                "探测进程 {pid} 存活返回异常状态 {:?}：{}",
+                output.status.code(),
+                stderr.trim()
+            );
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    async fn wait_for_pid_file(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(content) = std::fs::read_to_string(path)
+                && let Ok(pid) = content.trim().parse::<u32>()
+            {
+                return pid;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        panic!("等待子进程 PID 文件超时：{}", path.display());
+    }
+
+    #[cfg(windows)]
+    async fn wait_for_process_exit(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let probe = format!(
+            "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 2 }}"
+        );
+        while Instant::now() < deadline {
+            let output = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &probe])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .unwrap_or_else(|err| panic!("探测 Windows 进程存活失败：{err}"));
+            match output.status.code() {
+                Some(0) => tokio::time::sleep(Duration::from_millis(30)).await,
+                Some(2) => return true,
+                other => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    panic!("探测 Windows 进程 {pid} 存活返回异常状态 {other:?}：{}", stderr.trim());
+                }
+            }
+        }
         false
+    }
+
+    #[cfg(windows)]
+    fn escape_ps_single_quoted(value: &str) -> String {
+        value.replace('\'', "''")
     }
 
     #[test]
@@ -1057,6 +1351,251 @@ mod tests {
 
         let pid = wait_for_pid_file(&pid_file).await;
         assert!(wait_for_process_exit(pid).await, "取消后子进程树仍存活");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn exit_zero_json_parsing_handles_mixed_field_types() {
+        let mixed_block = r#"{"decision":"block","reason":"禁止修改","feedback":["lint"]}"#;
+        for event in [
+            HookEvent::PreToolUse,
+            HookEvent::PostToolUse,
+            HookEvent::Stop,
+        ] {
+            assert_eq!(
+                interpret_exit_zero(event, mixed_block, false),
+                HookOutcome::Block("禁止修改".to_string())
+            );
+        }
+
+        match interpret_exit_zero(
+            HookEvent::PreToolUse,
+            r#"{"decision":"block","reason":123}"#,
+            false,
+        ) {
+            HookOutcome::Block(reason) => assert!(reason.contains("decision=block")),
+            other => panic!("期望 Block，实际 {other:?}"),
+        }
+
+        assert_eq!(
+            interpret_exit_zero(
+                HookEvent::PreToolUse,
+                r#"{"decision":["unexpected"],"feedback":"请检查格式"}"#,
+                false
+            ),
+            HookOutcome::Feedback("请检查格式".to_string())
+        );
+
+        for json_payload in [
+            r#"{"decision":"allow","feedback":["lint"]}"#,
+            r#"{"ok":true}"#,
+            r#"["lint1","lint2"]"#,
+            "123",
+            "true",
+            "null",
+        ] {
+            assert_eq!(
+                interpret_exit_zero(HookEvent::PostToolUse, json_payload, false),
+                HookOutcome::Allow,
+                "合法 JSON 不应回退为 PostToolUse 纯文本：{json_payload}"
+            );
+        }
+
+        assert_eq!(
+            interpret_exit_zero(
+                HookEvent::PostToolUse,
+                "Diff in src/lib.rs at line 3",
+                false
+            ),
+            HookOutcome::Feedback("Diff in src/lib.rs at line 3".to_string())
+        );
+        assert_eq!(
+            interpret_exit_zero(
+                HookEvent::PreToolUse,
+                "Diff in src/lib.rs at line 3",
+                false
+            ),
+            HookOutcome::Allow
+        );
+        match interpret_exit_zero(HookEvent::PostToolUse, r#"{"decision":"block"#, true) {
+            HookOutcome::Feedback(msg) => assert!(msg.contains("超过 32KB 采集上限已截断")),
+            other => panic!("期望带截断提示的 Feedback，实际 {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_exit_with_inherited_pipe_preserves_json_block_and_kills_descendant() {
+        let dir = TempDir::new("early_exit_block");
+        let pid_file = dir.path().join("child.pid");
+        let cmd = format!(
+            "sleep 15 & echo $! > '{}'; printf '{{\"decision\":\"block\",\"reason\":\"保留阻断原因\"}}'; exit 0",
+            pid_file.display()
+        );
+
+        for (event, timeout_secs) in [(HookEvent::PreToolUse, 5), (HookEvent::Stop, 1)] {
+            let _ = std::fs::remove_file(&pid_file);
+            let cfg = match event {
+                HookEvent::PreToolUse => FileHooksConfig {
+                    pre_tool_use: vec![rule("*", &cmd, Some(timeout_secs), false)],
+                    ..Default::default()
+                },
+                HookEvent::Stop => FileHooksConfig {
+                    stop: vec![rule("*", &cmd, Some(timeout_secs), false)],
+                    ..Default::default()
+                },
+                HookEvent::PostToolUse => unreachable!(),
+            };
+            let input = sample_input(event, dir.path(), Some("edit_file"));
+            let start = Instant::now();
+            let outcome = HookRunner::new(&cfg, dir.path())
+                .run(&input, &CancellationToken::new())
+                .await;
+            assert!(start.elapsed() < Duration::from_secs(4));
+            assert_eq!(outcome, HookOutcome::Block("保留阻断原因".to_string()));
+            let pid = wait_for_pid_file(&pid_file).await;
+            assert!(
+                wait_for_process_exit(pid).await,
+                "父 Shell 提前退出后仍遗留后台进程 ({event:?})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parent_exit_with_inherited_pipe_cancel_kills_descendant() {
+        let dir = TempDir::new("early_exit_cancel");
+        let pid_file = dir.path().join("child.pid");
+        let cmd = format!("sleep 20 & echo $! > '{}'; exit 0", pid_file.display());
+        let cfg = FileHooksConfig {
+            pre_tool_use: vec![rule("*", &cmd, Some(30), false)],
+            ..Default::default()
+        };
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("bash"));
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let pid_file_wait = pid_file.clone();
+
+        tokio::spawn(async move {
+            let _ = wait_for_pid_file(&pid_file_wait).await;
+            // 等待父 Shell 退出并进入阶段 2 管道收尾后再触发取消
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+
+        let start = Instant::now();
+        let outcome = HookRunner::new(&cfg, dir.path()).run(&input, &cancel).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(outcome, HookOutcome::Block("钩子执行已取消".to_string()));
+
+        let pid = wait_for_pid_file(&pid_file).await;
+        assert!(
+            wait_for_process_exit(pid).await,
+            "管道收尾阶段取消后后台子进程仍存活"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_process_group_falls_back_when_candidates_missing() {
+        let mut cmd = build_shell_command("sleep 20");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("启动测试进程组失败");
+        let pid = child.id().expect("获取测试进程 PID 失败");
+
+        kill_process_group_with_candidates(pid, &["/nonexistent/happycode_kill"]).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        assert!(
+            wait_for_process_exit(pid).await,
+            "外部 kill 不可用时回退清理未能终止进程组"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_timeout_kills_process_tree_and_respects_strict() {
+        let dir = TempDir::new("win_timeout");
+        let pid_file = dir.path().join("child.pid");
+        let marker = dir.path().join("late.marker");
+        let ps_pid = escape_ps_single_quoted(&pid_file.to_string_lossy());
+        let ps_marker = escape_ps_single_quoted(&marker.to_string_lossy());
+        let cmd = format!(
+            "$child = Start-Process -NoNewWindow -PassThru powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 15; New-Item -ItemType File -Force ''{ps_marker}'' | Out-Null'; Set-Content -Path '{ps_pid}' -Value $child.Id; Start-Sleep -Seconds 20"
+        );
+
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("bash"));
+        let cfg_non_strict = FileHooksConfig {
+            pre_tool_use: vec![rule("*", &cmd, Some(0), false)],
+            ..Default::default()
+        };
+        match HookRunner::new(&cfg_non_strict, dir.path())
+            .run(&input, &CancellationToken::new())
+            .await
+        {
+            HookOutcome::Feedback(msg) => assert!(msg.contains("超过 1 秒")),
+            other => panic!("期望非严格超时告警 Feedback，实际 {other:?}"),
+        }
+        let pid = wait_for_pid_file(&pid_file).await;
+        assert!(wait_for_process_exit(pid).await, "Windows 超时后子进程树仍存活");
+        assert!(!marker.exists());
+
+        let _ = std::fs::remove_file(&pid_file);
+        let cfg_strict = FileHooksConfig {
+            pre_tool_use: vec![rule("*", &cmd, Some(1), true)],
+            ..Default::default()
+        };
+        match HookRunner::new(&cfg_strict, dir.path())
+            .run(&input, &CancellationToken::new())
+            .await
+        {
+            HookOutcome::Block(msg) => assert!(msg.contains("超过 1 秒")),
+            other => panic!("期望严格超时 Block，实际 {other:?}"),
+        }
+        let pid2 = wait_for_pid_file(&pid_file).await;
+        assert!(wait_for_process_exit(pid2).await, "Windows 严格超时后子进程树仍存活");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cancellation_token_kills_process_tree_and_stops_chain() {
+        let dir = TempDir::new("win_cancel");
+        let pid_file = dir.path().join("child.pid");
+        let marker = dir.path().join("after_cancel.marker");
+        let ps_pid = escape_ps_single_quoted(&pid_file.to_string_lossy());
+        let ps_marker = escape_ps_single_quoted(&marker.to_string_lossy());
+        let cmd = format!(
+            "$child = Start-Process -NoNewWindow -PassThru powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 20'; Set-Content -Path '{ps_pid}' -Value $child.Id; Start-Sleep -Seconds 25"
+        );
+        let cfg = FileHooksConfig {
+            pre_tool_use: vec![
+                rule("*", &cmd, Some(30), false),
+                rule(
+                    "*",
+                    &format!("New-Item -ItemType File -Force '{ps_marker}' | Out-Null"),
+                    None,
+                    false,
+                ),
+            ],
+            ..Default::default()
+        };
+        let input = sample_input(HookEvent::PreToolUse, dir.path(), Some("bash"));
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let pid_file_wait = pid_file.clone();
+
+        tokio::spawn(async move {
+            let _ = wait_for_pid_file(&pid_file_wait).await;
+            cancel_trigger.cancel();
+        });
+
+        let outcome = HookRunner::new(&cfg, dir.path()).run(&input, &cancel).await;
+        assert_eq!(outcome, HookOutcome::Block("钩子执行已取消".to_string()));
+        let pid = wait_for_pid_file(&pid_file).await;
+        assert!(wait_for_process_exit(pid).await, "Windows 取消后子进程树仍存活");
         assert!(!marker.exists());
     }
 
