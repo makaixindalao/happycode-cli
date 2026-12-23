@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 #![forbid(unsafe_code)]
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +22,11 @@ use crate::permission::AgentMode;
 const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
 /// Linux bubblewrap 可执行文件名
 const BWRAP_EXECUTABLE: &str = "bwrap";
+/// Unix 下受沙箱封装的子 Shell（探测与正式执行共用同一真值源）
+const SHELL_EXECUTABLE: &str = "/bin/bash";
+/// Seatbelt 运行时探测使用的最小有效 SBPL profile（验证沙箱应用、写拒绝与禁网）
+#[cfg(target_os = "macos")]
+const SEATBELT_PROBE_PROFILE: &str = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write-data (literal \"/dev/null\"))\n(deny network*)";
 
 /// 默认禁止子进程读取与写入的用户敏感凭据路径（相对 `$HOME`）
 const SENSITIVE_HOME_PATHS: &[&str] = &[
@@ -89,6 +94,9 @@ impl SandboxPolicy {
             cfg.allow_network.unwrap_or(false)
         };
 
+        let abs_work = resolve_absolute_path(&work_dir, None);
+        let memory_write_dir =
+            memory_write_dir.map(|dir| resolve_absolute_path(&dir, Some(&abs_work)));
         let extra_writable = cfg
             .extra_writable
             .iter()
@@ -98,17 +106,13 @@ impl SandboxPolicy {
                     return None;
                 }
                 let expanded = expand_tilde(trimmed, home);
-                if expanded.is_absolute() {
-                    Some(expanded)
-                } else {
-                    Some(work_dir.join(expanded))
-                }
+                Some(resolve_absolute_path(&expanded, Some(&abs_work)))
             })
             .collect();
 
         Self {
             mode,
-            work_dir,
+            work_dir: abs_work,
             memory_write_dir,
             extra_writable,
             allow_network,
@@ -146,7 +150,7 @@ pub fn create_sandbox(policy: &SandboxPolicy) -> Arc<dyn ProcessSandbox> {
 
     #[cfg(target_os = "linux")]
     {
-        Arc::new(LinuxSandbox::detect())
+        Arc::new(LinuxSandbox::detect_for_policy(policy))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -209,6 +213,21 @@ impl SeatbeltSandbox {
 
     pub fn with_executable(executable: PathBuf) -> Self {
         let status = if is_executable_file(&executable) {
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(err) = probe_seatbelt_usable(&executable) {
+                    let reason = format!(
+                        "检测到 {} 但运行时探测失败（{}），macOS Seatbelt 沙箱不可用，子进程将以未隔离模式降级运行",
+                        executable.display(),
+                        err
+                    );
+                    tracing::warn!(%reason, "Seatbelt 沙箱运行时探测失败，显式降级");
+                    return Self {
+                        executable,
+                        status: SandboxStatus::Degraded { reason },
+                    };
+                }
+            }
             SandboxStatus::Active {
                 backend: "seatbelt",
             }
@@ -263,14 +282,31 @@ impl LinuxSandbox {
         Self::with_executable(executable)
     }
 
+    pub fn detect_for_policy(policy: &SandboxPolicy) -> Self {
+        let executable = find_executable_in_path(BWRAP_EXECUTABLE);
+        Self::with_executable_for_policy(executable, policy)
+    }
+
     pub fn with_executable(executable: Option<PathBuf>) -> Self {
+        // 默认按需要 `--unshare-net` 的严格隔离档位探测
+        Self::with_executable_and_net(executable, true)
+    }
+
+    pub fn with_executable_for_policy(
+        executable: Option<PathBuf>,
+        policy: &SandboxPolicy,
+    ) -> Self {
+        Self::with_executable_and_net(executable, needs_unshare_net(policy))
+    }
+
+    fn with_executable_and_net(executable: Option<PathBuf>, unshare_net: bool) -> Self {
         let status = match executable.as_deref() {
             Some(path) if is_executable_file(path) => {
                 #[cfg(target_os = "linux")]
                 {
-                    if let Err(err) = probe_bwrap_usable(path) {
+                    if let Err(err) = probe_bwrap_usable(path, unshare_net) {
                         let reason = format!(
-                            "检测到 bwrap ({}) 但无法启用命名空间挂载隔离（{}），且尚未启用 Landlock 后端；子进程将以未隔离模式降级运行",
+                            "检测到 bwrap ({}) 但无法启用当前策略所需的命名空间挂载隔离（{}），且尚未启用 Landlock 后端；子进程将以未隔离模式降级运行",
                             path.display(),
                             err
                         );
@@ -281,6 +317,7 @@ impl LinuxSandbox {
                         };
                     }
                 }
+                let _ = unshare_net;
                 SandboxStatus::Active {
                     backend: "bubblewrap",
                 }
@@ -340,27 +377,26 @@ fn detect_landlock_backend() -> Option<&'static str> {
     None
 }
 
-#[cfg(target_os = "linux")]
-fn probe_bwrap_usable(bwrap_path: &Path) -> Result<()> {
-    let output = std::process::Command::new(bwrap_path)
-        .args([
-            "--die-with-parent",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--",
-            "/bin/sh",
-            "-c",
-            "true",
-        ])
+/// 判断给定策略是否需要禁用网络（`ReadOnly` 或 `allow_network = false`）
+fn needs_unshare_net(policy: &SandboxPolicy) -> bool {
+    policy.mode == SandboxMode::ReadOnly || !policy.allow_network
+}
+
+/// 公共的运行时沙箱探针：以独立进程组（匹配 `tools/bash.rs` 与 `tools/bg.rs`）启动沙箱执行无副作用命令
+fn run_runtime_probe(program: &Path, args: &[OsString]) -> Result<()> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()?;
+        .stderr(std::process::Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let output = cmd.output()?;
     if output.status.success() {
         return Ok(());
     }
@@ -370,6 +406,58 @@ fn probe_bwrap_usable(bwrap_path: &Path) -> Result<()> {
         bail!("退出码 {}", output.status);
     }
     bail!("{detail}");
+}
+
+#[cfg(target_os = "macos")]
+fn probe_seatbelt_usable(executable: &Path) -> Result<()> {
+    let args: Vec<OsString> = vec![
+        "-p".into(),
+        SEATBELT_PROBE_PROFILE.into(),
+        SHELL_EXECUTABLE.into(),
+        "-c".into(),
+        "true".into(),
+    ];
+    run_runtime_probe(executable, &args)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap_usable(bwrap_path: &Path, unshare_net: bool) -> Result<()> {
+    let args = build_bwrap_probe_args(unshare_net);
+    run_runtime_probe(bwrap_path, &args)
+}
+
+/// 构造 `bwrap` 公共基础参数（探测与正式执行共用单一真值源）。
+///
+/// 必须同时传入 `--unshare-pid` 与 `--new-session`：调用方（`tools/bash.rs` / `tools/bg.rs`）会通过
+/// `process_group(0)` 将子进程设为进程组长，若缺少 `--unshare-pid`，`bwrap` 会在原进程直接执行
+/// `setsid()` 触发 `EPERM`，且 `--proc /proc` 会回退绑定宿主机 procfs。
+fn bwrap_base_args(unshare_net: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--die-with-parent".into(),
+        "--unshare-pid".into(),
+        "--new-session".into(),
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+    ];
+    if unshare_net {
+        args.push("--unshare-net".into());
+    }
+    args
+}
+
+/// 构造与正式执行路径一致的 `bwrap` 探测参数
+fn build_bwrap_probe_args(unshare_net: bool) -> Vec<OsString> {
+    let mut args = bwrap_base_args(unshare_net);
+    args.push("--".into());
+    args.push(SHELL_EXECUTABLE.into());
+    args.push("-c".into());
+    args.push("true".into());
+    args
 }
 
 /// 构造当前环境下的 macOS SBPL profile
@@ -406,9 +494,9 @@ fn build_sbpl_profile_with_env(
     if policy.mode == SandboxMode::WorkspaceWrite {
         let mut writable = Vec::new();
         let mut seen = BTreeSet::new();
+        let resolved = resolve_policy_paths(policy);
 
-        let abs_work = resolve_absolute_path(&policy.work_dir, None);
-        push_path_variants(&abs_work, &mut writable, &mut seen)?;
+        push_path_variants(&resolved.work_dir, &mut writable, &mut seen)?;
 
         for fixed in ["/tmp", "/private/tmp"] {
             push_path_variants(Path::new(fixed), &mut writable, &mut seen)?;
@@ -421,14 +509,12 @@ fn build_sbpl_profile_with_env(
             }
         }
 
-        if let Some(mem_dir) = &policy.memory_write_dir {
-            let abs_mem = resolve_absolute_path(mem_dir, Some(&abs_work));
-            push_path_variants(&abs_mem, &mut writable, &mut seen)?;
+        if let Some(mem_dir) = &resolved.memory_write_dir {
+            push_path_variants(mem_dir, &mut writable, &mut seen)?;
         }
 
-        for extra in &policy.extra_writable {
-            let abs_extra = resolve_absolute_path(extra, Some(&abs_work));
-            push_path_variants(&abs_extra, &mut writable, &mut seen)?;
+        for extra in &resolved.extra_writable {
+            push_path_variants(extra, &mut writable, &mut seen)?;
         }
 
         if !writable.is_empty() {
@@ -441,7 +527,7 @@ fn build_sbpl_profile_with_env(
         }
     }
 
-    if policy.mode == SandboxMode::ReadOnly || !policy.allow_network {
+    if needs_unshare_net(policy) {
         lines.push("(deny network*)".to_string());
     }
 
@@ -475,34 +561,44 @@ fn build_bwrap_args(
     home: Option<&Path>,
     tmpdir: Option<&Path>,
 ) -> Result<Vec<OsString>> {
-    let mut args: Vec<OsString> = vec![
-        "--die-with-parent".into(),
-        "--new-session".into(),
-        "--ro-bind".into(),
-        "/".into(),
-        "/".into(),
-        "--dev".into(),
-        "/dev".into(),
-        "--proc".into(),
-        "/proc".into(),
-    ];
-
-    let abs_work = resolve_absolute_path(&policy.work_dir, None);
+    let mut args = bwrap_base_args(needs_unshare_net(policy));
+    let resolved = resolve_policy_paths(policy);
 
     if policy.mode == SandboxMode::WorkspaceWrite {
         let mut seen = BTreeSet::new();
-        let mut bind_targets = vec![abs_work.clone(), PathBuf::from("/tmp")];
+        let mut bind_targets = Vec::new();
+
+        if !resolved.work_dir.exists() {
+            bail!(
+                "bwrap 沙箱工作目录不存在，无法绑定可写挂载: {}",
+                resolved.work_dir.display()
+            );
+        }
+        bind_targets.push(resolved.work_dir);
+
+        let fixed_tmp = PathBuf::from("/tmp");
+        if fixed_tmp.exists() {
+            bind_targets.push(fixed_tmp);
+        }
+
         if let Some(tmp) = tmpdir {
             let abs_tmp = resolve_absolute_path(tmp, None);
             if abs_tmp != Path::new("/") {
-                bind_targets.push(abs_tmp);
+                if abs_tmp.exists() {
+                    bind_targets.push(abs_tmp);
+                } else {
+                    tracing::warn!(path = %abs_tmp.display(), "TMPDIR 不存在，跳过 bwrap 可写绑定");
+                }
             }
         }
-        if let Some(mem_dir) = &policy.memory_write_dir {
-            bind_targets.push(resolve_absolute_path(mem_dir, Some(&abs_work)));
+
+        if let Some(mem_dir) = &resolved.memory_write_dir {
+            ensure_writable_dir(mem_dir, home)?;
+            bind_targets.push(mem_dir.clone());
         }
-        for extra in &policy.extra_writable {
-            bind_targets.push(resolve_absolute_path(extra, Some(&abs_work)));
+        for extra in &resolved.extra_writable {
+            ensure_writable_dir(extra, home)?;
+            bind_targets.push(extra.clone());
         }
 
         for target in bind_targets {
@@ -550,12 +646,8 @@ fn build_bwrap_args(
         }
     }
 
-    if policy.mode == SandboxMode::ReadOnly || !policy.allow_network {
-        args.push("--unshare-net".into());
-    }
-
     args.push("--".into());
-    args.push("/bin/bash".into());
+    args.push(SHELL_EXECUTABLE.into());
     args.push("-c".into());
     args.push(command.into());
 
@@ -637,6 +729,74 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
         return home_dir.join(rest);
     }
     PathBuf::from(raw)
+}
+
+struct ResolvedPolicyPaths {
+    work_dir: PathBuf,
+    memory_write_dir: Option<PathBuf>,
+    extra_writable: Vec<PathBuf>,
+}
+
+/// 统一将策略路径解析为绝对路径（各后端共用单一真值源，避免相对 `work_dir` 二次拼接）
+fn resolve_policy_paths(policy: &SandboxPolicy) -> ResolvedPolicyPaths {
+    let work_dir = resolve_absolute_path(&policy.work_dir, None);
+    let memory_write_dir = policy
+        .memory_write_dir
+        .as_ref()
+        .map(|p| resolve_absolute_path(p, Some(&work_dir)));
+    let extra_writable = policy
+        .extra_writable
+        .iter()
+        .map(|p| resolve_absolute_path(p, Some(&work_dir)))
+        .collect();
+    ResolvedPolicyPaths {
+        work_dir,
+        memory_write_dir,
+        extra_writable,
+    }
+}
+
+fn is_under_sensitive_home(target: &Path, home: Option<&Path>) -> Result<bool> {
+    let Some(home_dir) = home else {
+        return Ok(false);
+    };
+    let abs_home = resolve_absolute_path(home_dir, None);
+    let mut target_variants = Vec::new();
+    let mut target_seen = BTreeSet::new();
+    push_path_variants(target, &mut target_variants, &mut target_seen)?;
+
+    let mut sensitive_variants = Vec::new();
+    let mut sensitive_seen = BTreeSet::new();
+    for rel in SENSITIVE_HOME_PATHS {
+        push_path_variants(
+            &abs_home.join(rel),
+            &mut sensitive_variants,
+            &mut sensitive_seen,
+        )?;
+    }
+
+    Ok(target_variants.iter().any(|t| {
+        let tp = Path::new(t);
+        sensitive_variants.iter().any(|s| tp.starts_with(s))
+    }))
+}
+
+/// 确保 `bwrap` 显式声明的可写目录在宿主侧就绪（首次运行自动创建；失败、断链或落入敏感目录时明确报错）
+fn ensure_writable_dir(target: &Path, home: Option<&Path>) -> Result<()> {
+    if target.exists() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(target).is_ok() {
+        bail!("可写绑定路径为无效软链接，无法挂载: {}", target.display());
+    }
+    if is_under_sensitive_home(target, home)? {
+        bail!(
+            "可写绑定路径位于敏感凭据目录下，拒绝自动创建: {}",
+            target.display()
+        );
+    }
+    std::fs::create_dir_all(target)
+        .with_context(|| format!("创建 bwrap 可写绑定目录失败: {}", target.display()))
 }
 
 fn resolve_absolute_path(path: &Path, base: Option<&Path>) -> PathBuf {
@@ -1000,6 +1160,8 @@ mod tests {
         .collect();
 
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]));
+        assert!(args.contains(&"--unshare-pid".to_string()));
+        assert!(args.contains(&"--new-session".to_string()));
         assert!(args.contains(&"--unshare-net".to_string()));
         let work_str = work.to_string_lossy().into_owned();
         let mem_str = mem.to_string_lossy().into_owned();
@@ -1034,7 +1196,169 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!ro_args.contains(&"--bind".to_string()));
+        assert!(ro_args.contains(&"--unshare-pid".to_string()));
+        assert!(ro_args.contains(&"--new-session".to_string()));
         assert!(ro_args.contains(&"--unshare-net".to_string()));
+
+        // 探测参数必须与正式执行路径复用同一公共参数集和 Shell
+        let probe_net_off: Vec<String> = build_bwrap_probe_args(true)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            probe_net_off,
+            vec![
+                "--die-with-parent",
+                "--unshare-pid",
+                "--new-session",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--unshare-net",
+                "--",
+                "/bin/bash",
+                "-c",
+                "true",
+            ]
+        );
+        let probe_net_on: Vec<String> = build_bwrap_probe_args(false)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!probe_net_on.contains(&"--unshare-net".to_string()));
+        assert!(probe_net_on.contains(&"--unshare-pid".to_string()));
+        assert!(probe_net_on.contains(&"--new-session".to_string()));
+        assert!(probe_net_on.ends_with(&["--".into(), "/bin/bash".into(), "-c".into(), "true".into()]));
+    }
+
+    #[test]
+    fn bwrap_prepares_missing_writable_dirs_and_errors_on_missing_work_dir_or_sensitive_target() {
+        let root = TempGuard::new_in(&std::env::temp_dir(), "bwrap-missing");
+        let work = root.path().join("work");
+        let fake_home = root.path().join("home");
+        let missing_mem = root.path().join("mem_first_run");
+        let missing_extra = root.path().join("extra_first_run");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        // 1) work_dir 不存在时必须明确报错（不静默省略）
+        let missing_work = root.path().join("no_such_work");
+        let bad_work_policy = SandboxPolicy {
+            mode: SandboxMode::WorkspaceWrite,
+            work_dir: missing_work.clone(),
+            memory_write_dir: None,
+            extra_writable: Vec::new(),
+            allow_network: false,
+        };
+        let err = build_bwrap_args("echo hi", &bad_work_policy, Some(&fake_home), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&missing_work.to_string_lossy().into_owned()));
+
+        // 2) 首次运行时尚未创建的 memory_write_dir / extra_writable 应在宿主侧准备并完成 --bind
+        let first_run_policy = SandboxPolicy {
+            mode: SandboxMode::WorkspaceWrite,
+            work_dir: work.clone(),
+            memory_write_dir: Some(missing_mem.clone()),
+            extra_writable: vec![missing_extra.clone()],
+            allow_network: false,
+        };
+        let args: Vec<String> =
+            build_bwrap_args("echo hi", &first_run_policy, Some(&fake_home), None)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+        assert!(missing_mem.is_dir(), "应自动创建首次使用的 memory_write_dir");
+        assert!(missing_extra.is_dir(), "应自动创建首次使用的 extra_writable");
+        let mem_str = missing_mem.to_string_lossy().into_owned();
+        let extra_str = missing_extra.to_string_lossy().into_owned();
+        assert!(args.windows(3).any(|w| w == ["--bind", &mem_str, &mem_str]));
+        assert!(args.windows(3).any(|w| w == ["--bind", &extra_str, &extra_str]));
+
+        // 3) 拒绝在敏感凭据目录下自动创建不存在的路径
+        let sensitive_sub = fake_home.join(".ssh").join("new_sub");
+        let sensitive_policy = SandboxPolicy {
+            extra_writable: vec![sensitive_sub.clone()],
+            ..first_run_policy
+        };
+        let sens_err = build_bwrap_args("echo hi", &sensitive_policy, Some(&fake_home), None)
+            .unwrap_err()
+            .to_string();
+        assert!(sens_err.contains(&sensitive_sub.to_string_lossy().into_owned()));
+        assert!(!sensitive_sub.exists());
+    }
+
+    #[test]
+    fn relative_work_dir_does_not_double_join_relative_extra_writable() {
+        let root = TempGuard::new_in(&std::env::temp_dir(), "rel-ws");
+        let work_dir = root.path().join("repo");
+        let cache_dir = work_dir.join("cache");
+        let mem_dir = work_dir.join("mem");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&mem_dir).unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let rel_work = PathBuf::from("rel_repo_check");
+        let policy = SandboxPolicy::from_config_with_home(
+            &FileSandboxConfig {
+                mode: Some(SandboxMode::WorkspaceWrite),
+                allow_network: Some(false),
+                extra_writable: vec!["cache".to_string()],
+            },
+            AgentMode::Build,
+            rel_work.clone(),
+            Some(PathBuf::from("mem")),
+            Some(Path::new("/home/u")),
+        );
+        let expected_work = cwd.join(&rel_work);
+        let expected_cache = expected_work.join("cache");
+        let expected_mem = expected_work.join("mem");
+        let doubled = expected_work.join("rel_repo_check/cache");
+
+        assert_eq!(policy.work_dir, expected_work);
+        assert_eq!(policy.extra_writable, vec![expected_cache.clone()]);
+        assert_eq!(policy.memory_write_dir, Some(expected_mem.clone()));
+
+        let profile =
+            build_sbpl_profile_with_env(&policy, Some(Path::new("/home/u")), None).unwrap();
+        assert!(profile.contains(&format!("(subpath \"{}\")", expected_cache.display())));
+        assert!(profile.contains(&format!("(subpath \"{}\")", expected_mem.display())));
+        assert!(!profile.contains(&doubled.display().to_string()));
+
+        // bwrap 后端同样不得二次拼接（用临时目录内已存在的相对路径测试，不污染工作区）
+        let raw_policy = SandboxPolicy {
+            mode: SandboxMode::WorkspaceWrite,
+            work_dir: work_dir.clone(),
+            memory_write_dir: Some(PathBuf::from("mem")),
+            extra_writable: vec![PathBuf::from("cache")],
+            allow_network: false,
+        };
+        let bwrap_args: Vec<String> = build_bwrap_args("echo hi", &raw_policy, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let cache_str = cache_dir.to_string_lossy().into_owned();
+        let mem_str = mem_dir.to_string_lossy().into_owned();
+        assert!(bwrap_args.windows(3).any(|w| w == ["--bind", &cache_str, &cache_str]));
+        assert!(bwrap_args.windows(3).any(|w| w == ["--bind", &mem_str, &mem_str]));
+
+        // 当手动构造相对 work_dir 与相对 extra_writable 时，resolve_policy_paths 也只拼接一次
+        let manual = SandboxPolicy {
+            mode: SandboxMode::WorkspaceWrite,
+            work_dir: rel_work,
+            memory_write_dir: Some(PathBuf::from("mem")),
+            extra_writable: vec![PathBuf::from("cache")],
+            allow_network: false,
+        };
+        let resolved = resolve_policy_paths(&manual);
+        assert_eq!(resolved.extra_writable, vec![expected_cache]);
+        assert_eq!(resolved.memory_write_dir, Some(expected_mem));
     }
 
     #[test]
@@ -1061,6 +1385,36 @@ mod tests {
             missing_bwrap.status(),
             SandboxStatus::Degraded { reason } if reason.contains("bwrap") && reason.contains("Landlock")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_probe_reports_stderr_failure_and_seatbelt_degrades() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempGuard::new_in(&std::env::temp_dir(), "probe-fail");
+        let fake_exec = dir.path().join("fake-sandbox-exec");
+        std::fs::write(
+            &fake_exec,
+            "#!/bin/sh\necho \"sandbox_apply: Operation not permitted\" >&2\nexit 71\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_exec).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_exec, perms).unwrap();
+
+        let probe_err = run_runtime_probe(&fake_exec, &[]).unwrap_err().to_string();
+        assert!(probe_err.contains("sandbox_apply: Operation not permitted"));
+
+        #[cfg(target_os = "macos")]
+        {
+            let degraded = SeatbeltSandbox::with_executable(fake_exec);
+            assert!(matches!(
+                degraded.status(),
+                SandboxStatus::Degraded { reason }
+                    if reason.contains("sandbox_apply: Operation not permitted")
+            ));
+        }
     }
 
     #[cfg(target_os = "macos")]
