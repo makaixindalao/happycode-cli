@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config_file::{FileConfig, FileHooksConfig, FileMcpConfig, FileSandboxConfig};
 use crate::inbox::SendMode;
+use crate::llm::LlmTarget;
 use crate::permission::{AgentMode, PermissionConfig};
 
 /// 默认对接 DeepSeek 的 OpenAI 兼容接口
@@ -47,9 +48,27 @@ impl ModelProfile {
     }
 }
 
+/// 当前激活连接信息（供自定义子代理角色按 `[models.*]` 解析目标或复用现有连接）
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct Connection {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+#[allow(dead_code)]
+impl Connection {
+    /// 拼接当前连接对应的 OpenAI 兼容 Chat Completions 接口地址
+    pub fn chat_completions_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+}
+
 /// 【基础设施层】运行时配置
 /// 加载优先级（从低到高）：内置默认值 < config.toml < 环境变量 < CLI 参数。
-/// 使用项目级配置时，其中没有指定的个人偏好（思考等级、发送方式）取自用户级配置
+/// 使用项目级配置时，其中没有指定的个人偏好（思考等级、发送方式）与未写明的新节取自用户级配置
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub api_key: String,
@@ -65,6 +84,15 @@ pub struct Config {
     pub send_mode: SendMode,
     /// `[permission]` 细粒度权限规则配置
     pub permission: PermissionConfig,
+    /// `[sandbox]` 子进程 OS 沙箱配置（项目层写明即覆盖，未写沿用用户层）
+    #[allow(dead_code)]
+    pub sandbox: FileSandboxConfig,
+    /// `[mcp]` 按需 stdio MCP 服务器配置（项目层写明即覆盖，未写沿用用户层）
+    #[allow(dead_code)]
+    pub mcp: FileMcpConfig,
+    /// `[hooks]` 生命周期钩子配置（项目层写明即覆盖，未写沿用用户层）
+    #[allow(dead_code)]
+    pub hooks: FileHooksConfig,
     pub work_dir: PathBuf,
     pub config_path: Option<PathBuf>,
     pub project_guide: Option<(PathBuf, String)>,
@@ -80,44 +108,6 @@ pub struct Config {
     pub preset_windows: BTreeMap<String, u64>,
     /// 下次启动时，按模型 ID 选用模型会连接的地址
     pub default_base_url: String,
-}
-
-/// 对应 config.toml 的文件结构（同时兼容 url/key 简写字段名）
-#[derive(Debug, Default, Deserialize)]
-struct FileConfig {
-    #[serde(default, alias = "url")]
-    base_url: Option<String>,
-    #[serde(default, alias = "key")]
-    api_key: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    context_window: Option<u64>,
-    #[serde(default)]
-    reasoning_effort: Option<String>,
-    #[serde(default)]
-    mode: Option<AgentMode>,
-    #[serde(default)]
-    send_mode: Option<SendMode>,
-    #[serde(default)]
-    permission: PermissionConfig,
-    #[serde(default)]
-    models: BTreeMap<String, FileModelProfile>,
-}
-
-/// 对应 `[models.<alias>]` 单条预设配置，缺省字段继承顶层解析值
-#[derive(Debug, Default, Deserialize)]
-struct FileModelProfile {
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default, alias = "url")]
-    base_url: Option<String>,
-    #[serde(default, alias = "key")]
-    api_key: Option<String>,
-    #[serde(default)]
-    context_window: Option<u64>,
-    #[serde(default)]
-    reasoning_effort: Option<String>,
 }
 
 /// 从环境变量提取的覆盖项（独立结构便于单元测试避免修改全局环境）
@@ -152,17 +142,17 @@ impl Config {
             .or_else(|| non_empty_env("HAPPYCODE_CONFIG").map(PathBuf::from));
         let default_path = work_dir.join(DEFAULT_CONFIG_FILE);
 
-        let (mut file_cfg, config_path) = if let Some(path) = explicit_path {
-            let cfg = read_file_config(&path)?;
-            (cfg, Some(path))
+        let (mut file_cfg, config_path, active_keys) = if let Some(path) = explicit_path {
+            let (cfg, keys) = read_file_config_with_keys(&path)?;
+            (cfg, Some(path), keys)
         } else if default_path.exists() {
-            let cfg = read_file_config(&default_path)?;
-            (cfg, Some(default_path))
+            let (cfg, keys) = read_file_config_with_keys(&default_path)?;
+            (cfg, Some(default_path), keys)
         } else if let Some(global_path) = global_config_path().filter(|p| p.exists()) {
-            let cfg = read_file_config(&global_path)?;
-            (cfg, Some(global_path))
+            let (cfg, keys) = read_file_config_with_keys(&global_path)?;
+            (cfg, Some(global_path), keys)
         } else {
-            (FileConfig::default(), None)
+            (FileConfig::default(), None, BTreeSet::new())
         };
 
         let user_path = global_config_path().filter(|path| path.exists());
@@ -170,7 +160,7 @@ impl Config {
             && !is_same_file(active, &user)
         {
             match read_file_config(&user) {
-                Ok(user_cfg) => file_cfg.inherit_preferences(user_cfg),
+                Ok(user_cfg) => inherit_from_user(&mut file_cfg, user_cfg, &active_keys),
                 Err(err) => tracing::warn!(error = %err, "用户级配置无法读取，忽略其中的偏好"),
             }
         }
@@ -304,14 +294,74 @@ impl Config {
         }
         profile
     }
+
+    /// 供自定义子代理角色解析 `[models.*]` 预设；未命中预设时沿用 `current` 连接替换模型名
+    #[allow(dead_code)]
+    pub fn resolve_model_target(&self, name: &str, current: &Connection) -> Result<LlmTarget> {
+        let key = name.trim();
+        if key.is_empty() {
+            bail!("模型名称或预设别名不能为空");
+        }
+        let reasoning_effort = self.effort_for(key);
+        if let Some(profile) = self.models.get(key) {
+            if profile.base_url.trim().is_empty() {
+                bail!("模型预设 `{key}` 缺少 base_url");
+            }
+            if profile.api_key.trim().is_empty() {
+                bail!("模型预设 `{key}` 缺少 API Key");
+            }
+            return Ok(LlmTarget {
+                endpoint: profile.chat_completions_url(),
+                api_key: profile.api_key.clone(),
+                model: profile.model.clone(),
+                reasoning_effort,
+            });
+        }
+        if current.base_url.trim().is_empty() {
+            bail!("当前连接缺少 base_url，无法解析模型 `{key}`");
+        }
+        if current.api_key.trim().is_empty() {
+            bail!("当前连接缺少 API Key，无法解析模型 `{key}`");
+        }
+        Ok(LlmTarget {
+            endpoint: current.chat_completions_url(),
+            api_key: current.api_key.clone(),
+            model: key.to_string(),
+            reasoning_effort,
+        })
+    }
 }
 
+/// 用用户级配置补上项目层未指定的个人偏好与扩展配置节（`sandbox`/`mcp`/`hooks`）。
+/// 连接信息不继承：用户级的 API Key 不应发往项目配置里写的地址
+fn inherit_from_user(project: &mut FileConfig, user: FileConfig, defined: &BTreeSet<String>) {
+    project.reasoning_effort = project.reasoning_effort.take().or(user.reasoning_effort);
+    project.send_mode = project.send_mode.or(user.send_mode);
+    if !defined.contains("sandbox") {
+        project.sandbox = user.sandbox;
+    }
+    if !defined.contains("mcp") {
+        project.mcp = user.mcp;
+    }
+    if !defined.contains("hooks") {
+        project.hooks = user.hooks;
+    }
+}
+
+#[cfg(test)]
 impl FileConfig {
-    /// 用用户级配置补上未指定的个人偏好。连接信息不继承：
-    /// 用户级的 API Key 不应发往项目配置里写的地址
     fn inherit_preferences(&mut self, user: Self) {
-        self.reasoning_effort = self.reasoning_effort.take().or(user.reasoning_effort);
-        self.send_mode = self.send_mode.or(user.send_mode);
+        let mut defined = BTreeSet::new();
+        if self.sandbox != FileSandboxConfig::default() {
+            defined.insert("sandbox".to_string());
+        }
+        if self.mcp != FileMcpConfig::default() {
+            defined.insert("mcp".to_string());
+        }
+        if self.hooks != FileHooksConfig::default() {
+            defined.insert("hooks".to_string());
+        }
+        inherit_from_user(self, user, &defined);
     }
 }
 
@@ -427,6 +477,9 @@ fn build_config(
         mode,
         send_mode: file_cfg.send_mode.unwrap_or_default(),
         permission: file_cfg.permission,
+        sandbox: file_cfg.sandbox,
+        mcp: file_cfg.mcp,
+        hooks: file_cfg.hooks,
         work_dir,
         config_path,
         project_guide,
@@ -552,9 +605,19 @@ pub fn discover_project_guide(start_dir: &Path) -> Option<(PathBuf, String)> {
 }
 
 fn read_file_config(path: &Path) -> Result<FileConfig> {
+    read_file_config_with_keys(path).map(|(cfg, _)| cfg)
+}
+
+fn read_file_config_with_keys(path: &Path) -> Result<(FileConfig, BTreeSet<String>)> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
-    toml::from_str(&raw).with_context(|| format!("解析 TOML 配置文件失败: {}", path.display()))
+    let table: toml::Table =
+        toml::from_str(&raw).with_context(|| format!("解析 TOML 配置文件失败: {}", path.display()))?;
+    let keys = table.keys().cloned().collect();
+    let cfg = table
+        .try_into::<FileConfig>()
+        .with_context(|| format!("解析 TOML 配置文件失败: {}", path.display()))?;
+    Ok((cfg, keys))
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -991,5 +1054,100 @@ model = "deepseek-v4.1-flash"
         )
         .unwrap();
         assert_eq!(overridden.mode, AgentMode::Build);
+    }
+
+    #[test]
+    fn project_config_overrides_written_sections_and_inherits_omitted_sections() {
+        use crate::config_file::SandboxMode;
+
+        let user: FileConfig = toml::from_str(
+            r#"
+            api_key = "sk-user"
+            [sandbox]
+            mode = "read-only"
+            allow_network = false
+            extra_writable = ["/tmp/user"]
+
+            [mcp.servers.user_srv]
+            command = "user-mcp"
+
+            [[hooks.pre_tool_use]]
+            command = "echo user-hook"
+            "#,
+        )
+        .unwrap();
+
+        // 未写 sandbox / mcp / hooks 时完整沿用用户层
+        let mut omitted: FileConfig = toml::from_str("model = \"m\"\n").unwrap();
+        inherit_from_user(&mut omitted, user.clone(), &BTreeSet::new());
+        assert_eq!(omitted.sandbox, user.sandbox);
+        assert_eq!(omitted.mcp, user.mcp);
+        assert_eq!(omitted.hooks, user.hooks);
+
+        // 显式写了空 [sandbox] / [mcp] / [hooks] 时覆盖该节，不混入用户层内容
+        let mut overridden: FileConfig = toml::from_str(
+            r#"
+            [sandbox]
+            mode = "workspace-write"
+            [mcp]
+            [hooks]
+            "#,
+        )
+        .unwrap();
+        let defined: BTreeSet<String> = ["sandbox", "mcp", "hooks"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        inherit_from_user(&mut overridden, user, &defined);
+        assert_eq!(overridden.sandbox.mode, Some(SandboxMode::WorkspaceWrite));
+        assert_eq!(overridden.sandbox.allow_network, None);
+        assert!(overridden.sandbox.extra_writable.is_empty());
+        assert!(overridden.mcp.servers.is_empty());
+        assert!(overridden.hooks.pre_tool_use.is_empty());
+    }
+
+    #[test]
+    fn resolves_model_target_for_preset_and_bare_model_id() {
+        let cfg = config_from(
+            r#"
+            base_url = "https://api.deepseek.com/v1"
+            api_key = "sk-top"
+            reasoning_effort = "high"
+
+            [models.fast]
+            model = "deepseek-v4.1-flash"
+            base_url = "https://fast.example/v1/"
+            api_key = "sk-fast"
+            reasoning_effort = "low"
+            "#,
+            None,
+        );
+        let current = Connection {
+            base_url: "https://current.example/v1".to_string(),
+            api_key: "sk-cur".to_string(),
+            model: "active-model".to_string(),
+            reasoning_effort: Some("medium".to_string()),
+        };
+
+        let preset = cfg.resolve_model_target(" fast ", &current).unwrap();
+        assert_eq!(preset.endpoint, "https://fast.example/v1/chat/completions");
+        assert_eq!(preset.api_key, "sk-fast");
+        assert_eq!(preset.model, "deepseek-v4.1-flash");
+        assert_eq!(preset.reasoning_effort.as_deref(), Some("low"));
+
+        let bare = cfg.resolve_model_target("gpt-4o-mini", &current).unwrap();
+        assert_eq!(bare.endpoint, "https://current.example/v1/chat/completions");
+        assert_eq!(bare.api_key, "sk-cur");
+        assert_eq!(bare.model, "gpt-4o-mini");
+        assert_eq!(bare.reasoning_effort.as_deref(), Some("high"));
+
+        assert!(cfg.resolve_model_target("   ", &current).is_err());
+        let empty_conn = Connection {
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            reasoning_effort: None,
+        };
+        assert!(cfg.resolve_model_target("gpt-4o-mini", &empty_conn).is_err());
     }
 }

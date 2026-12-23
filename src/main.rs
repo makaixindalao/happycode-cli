@@ -1,20 +1,33 @@
 mod agent;
+mod agents;
+mod checkpoint;
 mod commands;
 mod compact;
 mod composer;
 mod config;
+mod config_file;
+mod headless;
+mod hooks;
 mod inbox;
 mod input;
 mod llm;
 mod logging;
+mod mcp;
 mod models;
+mod orchestrator;
 mod permission;
+mod project;
+mod sandbox;
 mod screen;
 mod session;
+mod skills;
 mod status;
 mod style;
+mod subagent;
 mod tools;
 mod ui;
+mod workflow;
+mod worktree;
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -26,7 +39,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentEvent, AgentOptions};
-use crate::commands::{BUILTINS, CommandRegistry};
+use crate::commands::{BUILTINS, Command, CommandRegistry};
 use crate::composer::Draft;
 use crate::config::{CliOverrides, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_EFFORT};
 use crate::inbox::{Inbox, SendMode};
@@ -616,6 +629,60 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                 Err(err) => notice(Notice::Fail, &format!("压缩失败，对话历史不变：{err:#}")),
             }
             continue;
+        }
+
+        if let Some(cmd) = Command::parse(trimmed) {
+            match cmd {
+                Command::Rewind(arg) => {
+                    let msg = if arg.is_empty() {
+                        "/rewind 暂未接入，将在后续模块启用".to_string()
+                    } else {
+                        format!("/rewind {arg} 暂未接入，将在后续模块启用")
+                    };
+                    notice(Notice::Info, &msg);
+                    continue;
+                }
+                Command::Fork(arg) => {
+                    let msg = if arg.is_empty() {
+                        "/fork 暂未接入，将在后续模块启用".to_string()
+                    } else {
+                        format!("/fork {arg} 暂未接入，将在后续模块启用")
+                    };
+                    notice(Notice::Info, &msg);
+                    continue;
+                }
+                Command::Workflow(arg) => {
+                    let msg = if arg.is_empty() {
+                        "/workflow 暂未接入，将在后续模块启用".to_string()
+                    } else {
+                        format!("/workflow {arg} 暂未接入，将在后续模块启用")
+                    };
+                    notice(Notice::Info, &msg);
+                    continue;
+                }
+                Command::Skills => {
+                    notice(Notice::Info, "/skills 暂未接入，将在后续模块启用");
+                    continue;
+                }
+                Command::Mcp => {
+                    notice(Notice::Info, "/mcp 暂未接入，将在后续模块启用");
+                    continue;
+                }
+                Command::Agents => {
+                    notice(Notice::Info, "/agents 暂未接入，将在后续模块启用");
+                    continue;
+                }
+                Command::Help
+                | Command::Model(_)
+                | Command::Effort(_)
+                | Command::Mode(_)
+                | Command::Compact(_)
+                | Command::Config(_)
+                | Command::Commands
+                | Command::Sessions
+                | Command::Clear
+                | Command::Exit => {}
+            }
         }
 
         // 检查是否命中 `.happycode/commands/*.md` 自定义快捷命令
