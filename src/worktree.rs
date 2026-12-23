@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -608,6 +608,9 @@ impl WorktreeManager {
         if validate_unit_id(&snapshot.unit_id).is_err() {
             return None;
         }
+        if snapshot.pid == std::process::id() {
+            return None;
+        }
         let Ok(Some(_unit_lock)) = try_acquire_unit_lock(&base_dir_canon, &snapshot.unit_id) else {
             return None;
         };
@@ -861,28 +864,71 @@ fn unit_lock_path(base_dir: &Path, unit_id: &str) -> PathBuf {
 }
 
 struct UnitLockGuard {
+    file: File,
     path: PathBuf,
 }
 
 impl Drop for UnitLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // 仅在路径仍指向当前持锁的同一 inode 时删除锁文件，且必须在释放 file 句柄之前执行，
+        // 避免 unlink 竞态；若进程崩溃/被强杀未执行 Drop，内核仍会自动释放文件锁。
+        if file_matches_path(&self.file, &self.path) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn file_matches_path(file: &File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(fd_meta) = file.metadata() else {
+            return false;
+        };
+        let Ok(path_meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
     }
 }
 
 fn try_acquire_unit_lock(base_dir: &Path, unit_id: &str) -> Result<Option<UnitLockGuard>> {
     let dir = owners_dir(base_dir);
     let path = unit_lock_path(base_dir, unit_id);
-    for _ in 0..3 {
+    for _ in 0..16 {
         fs::create_dir_all(&dir)
             .with_context(|| format!("创建 worktree 锁目录失败: {}", dir.display()))?;
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(Some(UnitLockGuard { path })),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+        {
+            Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("创建 worktree 单元锁失败: {}", path.display()));
+                    .with_context(|| format!("打开 worktree 单元锁失败: {}", path.display()));
+            }
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                // 若在 open 与 try_lock 之间该路径已被旧持锁者 unlink 或替换为新 inode，则重试。
+                if !file_matches_path(&file, &path) {
+                    continue;
+                }
+                return Ok(Some(UnitLockGuard { file, path }));
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(err)) => {
+                return Err(err)
+                    .with_context(|| format!("获取 worktree 单元文件锁失败: {}", path.display()));
             }
         }
     }
@@ -2376,6 +2422,125 @@ mod tests {
 
         mgr_a.cleanup_all();
         assert!(!new_wt.path.exists());
+        assert_eq!(worktree_count(&repo), 1);
+    }
+
+    #[test]
+    fn unit_lock_crash_helper() {
+        let Ok(lock_path) = std::env::var("HAC_TEST_LOCK_HELPER") else {
+            return;
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open helper lock");
+        file.try_lock().expect("acquire helper lock");
+        println!("LOCKED");
+        std::io::stdout().flush().expect("flush stdout");
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_line(&mut buf);
+    }
+
+    #[test]
+    fn lock_file_left_by_killed_process_allows_orphan_recovery_and_recreate() {
+        use std::io::{BufRead, BufReader};
+
+        let root = TestDir::new("lock_crash_recovery");
+        let repo = root.path().join("repo");
+        let base_dir = root.path().join("wts");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        let dead_pid = {
+            let mut child = Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .expect("spawn short-lived process");
+            assert!(child.wait().expect("wait").success());
+            child.id()
+        };
+
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        let wt_path = base_dir.join("u1");
+        fs::create_dir_all(owners_dir(&base_dir)).unwrap();
+        git(
+            &repo,
+            &["worktree", "add", "--detach", wt_path.to_str().unwrap(), &base],
+        );
+        let orphan_owner = WorktreeOwnerRecord {
+            pid: dead_pid,
+            unit_id: "u1".to_string(),
+            repo_root: repo.clone(),
+            worktree_path: wt_path.clone(),
+            instance_id: "orphan-gen-lock".to_string(),
+        };
+        let owner_path = write_owner_record(&base_dir, &orphan_owner).expect("write owner");
+        let lock_path = unit_lock_path(&base_dir, "u1");
+
+        // 启动独立子进程持有 OS 文件锁，确认活跃持锁者不会被抢占
+        let current_exe = std::env::current_exe().expect("current_exe");
+        let mut child = Command::new(current_exe)
+            .args([
+                "--exact",
+                "worktree::tests::unit_lock_crash_helper",
+                "--nocapture",
+            ])
+            .env("HAC_TEST_LOCK_HELPER", &lock_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn lock helper");
+
+        let stdout = child.stdout.take().expect("helper stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut locked = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line).expect("read helper line");
+            if read == 0 {
+                break;
+            }
+            if line.contains("LOCKED") {
+                locked = true;
+                break;
+            }
+        }
+        assert!(locked, "helper did not report LOCKED before exit");
+
+        let mgr = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect");
+        assert!(
+            try_acquire_unit_lock(&base_dir, "u1")
+                .expect("try lock")
+                .is_none(),
+            "active child lock holder must not be preempted"
+        );
+        mgr.cleanup_all();
+        assert!(wt_path.is_dir());
+        assert!(owner_path.is_file());
+
+        // 强杀子进程（模拟 SIGKILL/Ctrl+C 跳过 Drop），残留 .lock 文件仍在磁盘
+        child.kill().expect("kill lock helper");
+        let _ = child.wait();
+        assert!(lock_path.is_file(), "stale lock file should remain on disk");
+
+        // 后续管理器应立即取得锁、回收孤儿并清理 .lock / .json / base_dir
+        mgr.cleanup_all();
+        assert!(!wt_path.exists());
+        assert!(!owner_path.exists());
+        assert!(!lock_path.exists());
+        assert!(!base_dir.exists());
+        assert_eq!(worktree_count(&repo), 1);
+
+        // 同名单元应可立即重建而不超时
+        let recreated = mgr.create_worktree("u1", &base).expect("recreate u1");
+        assert!(recreated.path.is_dir());
+        mgr.cleanup_all();
+        assert!(!base_dir.exists());
         assert_eq!(worktree_count(&repo), 1);
     }
 
