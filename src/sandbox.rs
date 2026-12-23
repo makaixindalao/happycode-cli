@@ -783,20 +783,27 @@ fn is_under_sensitive_home(target: &Path, home: Option<&Path>) -> Result<bool> {
 
 /// 确保 `bwrap` 显式声明的可写目录在宿主侧就绪（首次运行自动创建；失败、断链或落入敏感目录时明确报错）
 fn ensure_writable_dir(target: &Path, home: Option<&Path>) -> Result<()> {
-    if target.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() && !target.exists() {
+                bail!("可写绑定路径为无效软链接，无法挂载: {}", target.display());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if is_under_sensitive_home(target, home)? {
+                bail!(
+                    "可写绑定路径位于敏感凭据目录下，拒绝自动创建: {}",
+                    target.display()
+                );
+            }
+            std::fs::create_dir_all(target)
+                .with_context(|| format!("创建 bwrap 可写绑定目录失败: {}", target.display()))
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("检查 bwrap 可写绑定路径失败: {}", target.display()))
+        }
     }
-    if std::fs::symlink_metadata(target).is_ok() {
-        bail!("可写绑定路径为无效软链接，无法挂载: {}", target.display());
-    }
-    if is_under_sensitive_home(target, home)? {
-        bail!(
-            "可写绑定路径位于敏感凭据目录下，拒绝自动创建: {}",
-            target.display()
-        );
-    }
-    std::fs::create_dir_all(target)
-        .with_context(|| format!("创建 bwrap 可写绑定目录失败: {}", target.display()))
 }
 
 fn resolve_absolute_path(path: &Path, base: Option<&Path>) -> PathBuf {
@@ -1291,6 +1298,37 @@ mod tests {
             .to_string();
         assert!(sens_err.contains(&sensitive_sub.to_string_lossy().into_owned()));
         assert!(!sensitive_sub.exists());
+
+        // 4) 断链仍应明确报错，不得被当作可写目录
+        #[cfg(unix)]
+        {
+            let broken_link = root.path().join("broken_link");
+            std::os::unix::fs::symlink(root.path().join("nonexistent_target"), &broken_link)
+                .unwrap();
+            let link_err = ensure_writable_dir(&broken_link, Some(&fake_home))
+                .unwrap_err()
+                .to_string();
+            assert!(link_err.contains("无效软链接"));
+            assert!(link_err.contains(&broken_link.to_string_lossy().into_owned()));
+        }
+
+        // 5) 并发首次初始化同一共享可写目录必须幂等成功（不误报无效软链接）
+        let shared_dir = root.path().join("shared_concurrent_dir");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dir = shared_dir.clone();
+            let home_clone = fake_home.clone();
+            let gate = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                gate.wait();
+                ensure_writable_dir(&dir, Some(&home_clone))
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().expect("并发首次创建共享目录应成功");
+        }
+        assert!(shared_dir.is_dir());
     }
 
     #[test]
