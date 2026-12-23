@@ -311,6 +311,18 @@ impl PermissionEngine {
                     }
                 }
                 if let Some(owned) = &self.owned_paths {
+                    // 若 owned_paths 与 Plan 计划文件范围存在交集，且未在策略层被整体禁止，则保留工具交由 evaluate 精确裁决
+                    let plan_base_allowed = self.evaluate_single_static(
+                        mode,
+                        tool_name,
+                        ".happycode/plans/__probe__.md",
+                        true,
+                    ) != PermissionAction::Deny;
+                    if plan_base_allowed
+                        && owned.iter().any(|pat| owned_pattern_may_match_plan(pat))
+                    {
+                        return false;
+                    }
                     for pat in owned {
                         for sample in instantiate_path_probes(pat) {
                             if self.evaluate_static(mode, tool_name, &sample)
@@ -770,6 +782,150 @@ fn candidate_non_deny_patterns(ruleset: &PermissionRuleset, tool_name: &str) -> 
         }
     }
     out
+}
+
+/// 保守判断某条 `owned_paths` 规则是否可能匹配 `PLAN_GLOB_PATTERN`（`.happycode/plans/*.md`）。
+/// 宁可返回 `true` 保留工具交由 `evaluate` 精确裁决，也不因探针样本不足而误隐藏工具。
+fn owned_pattern_may_match_plan(raw_pat: &str) -> bool {
+    let trimmed = raw_pat.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "." {
+        return true;
+    }
+    if is_plan_file_path(trimmed) {
+        return true;
+    }
+    if !trimmed.contains(['*', '?']) {
+        let dir_glob = format!("{trimmed}/**");
+        return path_globs_may_intersect(&dir_glob, PLAN_GLOB_PATTERN);
+    }
+    path_globs_may_intersect(trimmed, PLAN_GLOB_PATTERN)
+}
+
+/// 判断两个路径通配模式是否存在某个共同匹配的字符串（`path_mode = true`，单 `*`/`?` 不跨 `/`）
+fn path_globs_may_intersect(a: &str, b: &str) -> bool {
+    let a_vars = expand_path_glob_variants(a);
+    let b_vars = expand_path_glob_variants(b);
+    a_vars
+        .iter()
+        .any(|va| b_vars.iter().any(|vb| wildcard_intersect_dp(va, vb)))
+}
+
+fn expand_path_glob_variants(pattern: &str) -> Vec<String> {
+    let norm = normalize_rel_path(pattern);
+    let mut variants = vec![norm.clone()];
+    let mut idx = 0;
+    while idx < variants.len() && variants.len() < 16 {
+        let cur = variants[idx].clone();
+        idx += 1;
+        if let Some(pos) = cur.find("/**/") {
+            let collapsed = format!("{}/{}", &cur[..pos], &cur[pos + 4..]);
+            if !variants.contains(&collapsed) {
+                variants.push(collapsed);
+            }
+        }
+        if let Some(rest) = cur.strip_prefix("**/") {
+            let stripped = rest.to_string();
+            if !variants.contains(&stripped) {
+                variants.push(stripped);
+            }
+        }
+    }
+    variants
+}
+
+fn wildcard_intersect_dp(pat_a: &str, pat_b: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Tok {
+        Lit(char),
+        AnyNonSlash,
+        Star,
+        DoubleStar,
+    }
+
+    fn tokenize(pat: &str) -> Vec<Tok> {
+        let chars: Vec<char> = pat.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '*' => {
+                    if i + 1 < chars.len() && chars[i + 1] == '*' {
+                        out.push(Tok::DoubleStar);
+                        while i < chars.len() && chars[i] == '*' {
+                            i += 1;
+                        }
+                    } else {
+                        out.push(Tok::Star);
+                        i += 1;
+                    }
+                }
+                '?' => {
+                    out.push(Tok::AnyNonSlash);
+                    i += 1;
+                }
+                c => {
+                    out.push(Tok::Lit(c));
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn step_tokens(a: Tok, b: Tok) -> bool {
+        match (a, b) {
+            (Tok::DoubleStar, _) | (_, Tok::DoubleStar) => true,
+            (Tok::Lit('/'), Tok::Lit('/')) => true,
+            (Tok::Lit('/'), _) | (_, Tok::Lit('/')) => false,
+            (Tok::Lit(x), Tok::Lit(y)) => x == y,
+            _ => true,
+        }
+    }
+
+    fn advances_on_consume(t: Tok, idx: usize) -> usize {
+        match t {
+            Tok::Star | Tok::DoubleStar => idx,
+            Tok::Lit(_) | Tok::AnyNonSlash => idx + 1,
+        }
+    }
+
+    fn is_nullable(t: Tok) -> bool {
+        matches!(t, Tok::Star | Tok::DoubleStar)
+    }
+
+    let a = tokenize(pat_a);
+    let b = tokenize(pat_b);
+    let m = a.len();
+    let n = b.len();
+    let mut visited = vec![false; (m + 1) * (n + 1)];
+    let mut stack = vec![(0usize, 0usize)];
+    visited[0] = true;
+
+    while let Some((i, j)) = stack.pop() {
+        if i == m && j == n {
+            return true;
+        }
+        let mut push = |ni: usize, nj: usize| {
+            let key = ni * (n + 1) + nj;
+            if !visited[key] {
+                visited[key] = true;
+                stack.push((ni, nj));
+            }
+        };
+        if i < m && is_nullable(a[i]) {
+            push(i + 1, j);
+        }
+        if j < n && is_nullable(b[j]) {
+            push(i, j + 1);
+        }
+        if i < m && j < n && step_tokens(a[i], b[j]) {
+            push(advances_on_consume(a[i], i), advances_on_consume(b[j], j));
+        }
+    }
+    false
 }
 
 fn instantiate_path_probes(pattern: &str) -> Vec<String> {
@@ -1752,6 +1908,33 @@ mod tests {
             PermissionAction::Allow
         );
         assert!(!plan_owned.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+
+        // Plan 模式下 owned_paths 为 glob .happycode/plans/feature-* 时，合法 feature-a.md 可写，写工具不得被隐藏
+        let plan_glob = PermissionEngine::default()
+            .with_owned_paths(vec![".happycode/plans/feature-*".to_string()]);
+        assert_eq!(
+            plan_glob.evaluate(AgentMode::Plan, "write_file", ".happycode/plans/feature-a.md"),
+            PermissionAction::Allow
+        );
+        assert!(!plan_glob.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+        assert!(!plan_glob.is_tool_totally_denied(AgentMode::Plan, "edit_file"));
+
+        // Plan 模式下与计划目录无交集的 owned_paths（如 src/*.rs）仍应隐藏写工具；
+        // 但若配置层整体禁止 edit，即使 owned_paths 匹配计划 glob 也应隐藏写工具
+        let plan_src =
+            PermissionEngine::default().with_owned_paths(vec!["src/*.rs".to_string()]);
+        assert!(plan_src.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+        assert!(plan_src.is_tool_totally_denied(AgentMode::Plan, "edit_file"));
+
+        let deny_plan_edit: Wrapper =
+            toml::from_str("[permission.plan]\nedit = \"deny\"\n").unwrap();
+        let blocked_plan_glob = PermissionEngine::new(deny_plan_edit.permission)
+            .with_owned_paths(vec![".happycode/plans/feature-*".to_string()]);
+        assert!(blocked_plan_glob.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+
+        let non_md_glob = PermissionEngine::default()
+            .with_owned_paths(vec![".happycode/plans/*.txt".to_string()]);
+        assert!(non_md_glob.is_tool_totally_denied(AgentMode::Plan, "write_file"));
     }
 
     #[test]

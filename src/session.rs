@@ -431,6 +431,7 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
     // 与 active_messages 位置对齐的用户消息预览槽位；压缩摘要槽位为 None，避免污染预览
     let mut active_previews: Vec<Option<String>> = Vec::new();
     let mut fallback_preview: Option<String> = None;
+    let mut compaction_len: Option<usize> = None;
     let mut pending_parse_failed = false;
 
     for line_res in BufReader::new(file).lines() {
@@ -464,8 +465,10 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
                 if fallback_preview.is_none() {
                     fallback_preview = active_previews.iter().flatten().next().cloned();
                 }
+                let len = 2 + rec.kept_messages.len();
                 active_previews.clear();
-                active_previews.resize(2 + rec.kept_messages.len(), None);
+                active_previews.resize(len, None);
+                compaction_len = Some(len);
             }
             Ok(SessionEntry::Rewind {
                 keep_messages, ts, ..
@@ -473,8 +476,11 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
                 updated_at_secs = updated_at_secs.max(ts);
                 message_count = message_count.min(keep_messages);
                 active_previews.truncate(keep_messages);
-                if keep_messages == 0 {
+                if keep_messages == 0
+                    || compaction_len.is_some_and(|len| keep_messages < len)
+                {
                     fallback_preview = None;
+                    compaction_len = None;
                 }
             }
             Err(_) => {
@@ -998,6 +1004,22 @@ mod tests {
         let sum2 = SessionStore::list_sessions(dir2.path(), None, 5).unwrap();
         assert_eq!(sum2[0].message_count, 2);
         assert_eq!(sum2[0].preview, "替换问题");
+
+        // 压缩后再回退到压缩边界之内，旧的压缩前预览必须同步清空
+        s2.append_compaction(&CompactionRecord {
+            summary_message: Message::user("【压缩摘要】旧内容"),
+            ack_message: assistant_msg("明白"),
+            kept_messages: Vec::new(),
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+            created_at_secs: now_unix_secs(),
+        })
+        .unwrap();
+        let sum2 = SessionStore::list_sessions(dir2.path(), None, 5).unwrap();
+        assert_eq!(sum2[0].preview, "替换问题");
+        s2.append_rewind(1, None).unwrap();
+        let sum2 = SessionStore::list_sessions(dir2.path(), None, 5).unwrap();
+        assert_eq!(sum2[0].preview, "");
     }
 
     #[test]
