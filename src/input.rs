@@ -53,6 +53,7 @@ pub struct InputBox {
     open_editor: EditorTrigger,
     inserting_newline: Arc<AtomicBool>,
     non_default_prompt: Arc<AtomicBool>,
+    search_exit_move: SharedSearchExitMove,
     pending_move: SharedCursorMove,
     menu: SharedMenu,
     file_menu: SharedFileMenu,
@@ -71,6 +72,7 @@ impl InputBox {
         let open_editor = EditorTrigger::default();
         let inserting_newline = Arc::new(AtomicBool::new(false));
         let non_default_prompt = Arc::new(AtomicBool::new(false));
+        let search_exit_move = SharedSearchExitMove::default();
         let pending_move = SharedCursorMove::default();
         let menu = SharedMenu::new(commands);
         let file_menu = SharedFileMenu::default();
@@ -91,6 +93,7 @@ impl InputBox {
             open_editor: open_editor.clone(),
             inserting_newline: inserting_newline.clone(),
             non_default_prompt: non_default_prompt.clone(),
+            search_exit_move: search_exit_move.clone(),
             pending_move: pending_move.clone(),
             menu: menu.clone(),
             file_menu: file_menu.clone(),
@@ -113,7 +116,7 @@ impl InputBox {
                 key,
                 EventHandler::Conditional(Box::new(NewlineKey {
                     inserting_newline: inserting_newline.clone(),
-                    non_default_prompt: non_default_prompt.clone(),
+                    search_exit_move: search_exit_move.clone(),
                 })),
             );
         }
@@ -125,13 +128,13 @@ impl InputBox {
                 open_editor: open_editor.clone(),
             })),
         );
-        // Enter：优先交回 / 命令菜单提交；@path 菜单打开时插入补全；行尾反斜杠时续行
+        // Enter：优先交回 / 命令菜单提交；@path 菜单已展示时插入补全；行尾反斜杠时续行
         editor.bind_sequence(
             KeyEvent(KeyCode::Enter, Modifiers::NONE),
             EventHandler::Conditional(Box::new(EnterKey {
                 menu: menu.clone(),
                 file_menu: file_menu.clone(),
-                file_index: file_index.clone(),
+                search_exit_move: search_exit_move.clone(),
                 pending_move: pending_move.clone(),
                 non_default_prompt: non_default_prompt.clone(),
             })),
@@ -159,6 +162,7 @@ impl InputBox {
                 key,
                 EventHandler::Conditional(Box::new(CursorMoveKey {
                     file_menu: file_menu.clone(),
+                    search_exit_move: search_exit_move.clone(),
                     pending_move: pending_move.clone(),
                     non_default_prompt: non_default_prompt.clone(),
                     kind,
@@ -171,20 +175,20 @@ impl InputBox {
                 EventHandler::Conditional(Box::new(MenuKey {
                     menu: menu.clone(),
                     file_menu: file_menu.clone(),
-                    file_index: file_index.clone(),
+                    search_exit_move: search_exit_move.clone(),
                     pending_move: pending_move.clone(),
                     non_default_prompt: non_default_prompt.clone(),
                     down,
                 })),
             );
         }
-        // Tab：菜单关闭时切换 build / plan，`/` 或 `@path` 菜单打开时回退给补全
+        // Tab：菜单关闭时切换 build / plan，`/` 或 `@path` 菜单已展示时回退给补全
         editor.bind_sequence(
             KeyEvent(KeyCode::Tab, Modifiers::NONE),
             EventHandler::Conditional(Box::new(ModeToggle {
                 menu: menu.clone(),
                 file_menu: file_menu.clone(),
-                file_index: file_index.clone(),
+                search_exit_move: search_exit_move.clone(),
                 pending_move: pending_move.clone(),
                 non_default_prompt: non_default_prompt.clone(),
                 mode: mode.clone(),
@@ -202,7 +206,7 @@ impl InputBox {
                 EventHandler::Conditional(Box::new(ModeToggle {
                     menu: menu.clone(),
                     file_menu: file_menu.clone(),
-                    file_index: file_index.clone(),
+                    search_exit_move: search_exit_move.clone(),
                     pending_move: pending_move.clone(),
                     non_default_prompt: non_default_prompt.clone(),
                     mode: mode.clone(),
@@ -217,6 +221,7 @@ impl InputBox {
             open_editor,
             inserting_newline,
             non_default_prompt,
+            search_exit_move,
             pending_move,
             menu,
             file_menu,
@@ -254,6 +259,7 @@ impl InputBox {
             self.open_editor.clear();
             self.inserting_newline.store(false, Ordering::Relaxed);
             self.non_default_prompt.store(false, Ordering::Relaxed);
+            self.search_exit_move.clear();
             self.pending_move.clear();
             self.file_menu.lock().close();
 
@@ -985,7 +991,7 @@ fn window_range(total: usize, selected: usize, max_rows: usize) -> (usize, usize
     (start, visible, overflow)
 }
 
-/// 光标处 `@path` 模糊补全菜单
+/// 光标处 `@path` 模糊补全菜单（单一真值源：仅在 `hint()` 渲染到屏幕时更新，避免未展示菜单被误拦截）
 #[derive(Default)]
 struct FileMenu {
     max_rows: usize,
@@ -995,8 +1001,6 @@ struct FileMenu {
     at_start: usize,
     matches: Vec<String>,
     selected: usize,
-    /// 记录最近一次由历史翻阅在行尾展示的行，避免 ↑↓ 翻阅时误抢方向键
-    recalled_line: Option<String>,
 }
 
 impl FileMenu {
@@ -1004,7 +1008,7 @@ impl FileMenu {
         !self.matches.is_empty()
     }
 
-    fn close_keeping_recall(&mut self) {
+    fn close(&mut self) {
         self.line.clear();
         self.pos = 0;
         self.at_start = 0;
@@ -1012,18 +1016,13 @@ impl FileMenu {
         self.selected = 0;
     }
 
-    fn close(&mut self) {
-        self.close_keeping_recall();
-        self.recalled_line = None;
-    }
-
-    fn sync(&mut self, line: &str, pos: usize, index: &SharedFileIndex) {
-        if self.max_rows == 0 {
-            self.close_keeping_recall();
+    fn update(&mut self, line: &str, pos: usize, recalled: bool, index: &SharedFileIndex) {
+        if self.max_rows == 0 || (recalled && pos == line.len()) {
+            self.close();
             return;
         }
         let Some((at_start, query)) = at_token(line, pos) else {
-            self.close_keeping_recall();
+            self.close();
             return;
         };
         let (version, results) = index.search(query, MAX_FILE_MATCHES);
@@ -1040,36 +1039,6 @@ impl FileMenu {
                 self.selected = 0;
             }
         }
-    }
-
-    /// 供按键处理器依据实时 `(line, pos)` 同步候选状态（覆盖未经过 `hint()` 的光标移动）
-    fn sync_for_cursor(
-        &mut self,
-        line: &str,
-        pos: usize,
-        index: &SharedFileIndex,
-    ) -> Option<(usize, &str)> {
-        if pos == line.len() && self.recalled_line.as_deref() == Some(line) {
-            self.close_keeping_recall();
-            return None;
-        }
-        self.recalled_line = None;
-        self.sync(line, pos, index);
-        self.current(line, pos)
-    }
-
-    fn update(&mut self, line: &str, pos: usize, recalled: bool, index: &SharedFileIndex) {
-        if self.max_rows == 0 || (recalled && pos == line.len()) {
-            if recalled && pos == line.len() {
-                self.recalled_line = Some(line.to_string());
-            } else {
-                self.recalled_line = None;
-            }
-            self.close_keeping_recall();
-            return;
-        }
-        self.recalled_line = None;
-        self.sync(line, pos, index);
     }
 
     fn current(&self, line: &str, pos: usize) -> Option<(usize, &str)> {
@@ -1336,17 +1305,90 @@ fn move_cursor_line_down(
     Some(dest_start + byte_offset_for_col(&buf[dest_start..dest_end], target_col))
 }
 
-/// 快捷键插入换行前设置标记，防止 `command::execute` 的 `ForcedRefresh` 误判为已提交
+struct NoopListener;
+
+impl rustyline::line_buffer::DeleteListener for NoopListener {
+    fn delete(&mut self, _: usize, _: &str, _: rustyline::line_buffer::Direction) {}
+}
+
+impl rustyline::line_buffer::ChangeListener for NoopListener {
+    fn insert_char(&mut self, _: usize, _: char) {}
+    fn insert_str(&mut self, _: usize, _: &str) {}
+    fn replace(&mut self, _: usize, _: &str, _: &str) {}
+}
+
+fn apply_cursor_move(line: &mut LineBuffer, kind: CursorMove, n: RepeatCount) {
+    match kind {
+        CursorMove::Backward => {
+            line.move_backward(n);
+        }
+        CursorMove::Forward => {
+            line.move_forward(n);
+        }
+        CursorMove::Home => {
+            line.move_home();
+        }
+        CursorMove::End => {
+            line.move_end();
+        }
+        CursorMove::PrevWord => {
+            line.move_to_prev_word(Word::Emacs, n);
+        }
+        CursorMove::NextWord => {
+            line.move_to_next_word(At::AfterEnd, Word::Emacs, n);
+        }
+        CursorMove::LineUp => {
+            if let Some(target) = move_cursor_line_up(line.as_str(), line.pos(), n, PROMPT.width())
+            {
+                line.set_pos(target);
+            }
+        }
+        CursorMove::LineDown => {
+            if let Some(target) =
+                move_cursor_line_down(line.as_str(), line.pos(), n, PROMPT.width())
+            {
+                line.set_pos(target);
+            }
+        }
+    }
+}
+
+fn preview_cursor_move(line: &str, pos: usize, kind: CursorMove, n: RepeatCount) -> usize {
+    let mut buf = LineBuffer::with_capacity(line.len());
+    let mut noop = NoopListener;
+    buf.update(line, pos, &mut noop);
+    apply_cursor_move(&mut buf, kind, n);
+    buf.pos()
+}
+
+/// 记录反向搜索期间以原生移动键退出时的目标动作，供 `refresh_line() -> hint()` 按移动后光标计算菜单
+#[derive(Clone, Default)]
+struct SharedSearchExitMove(Arc<Mutex<Option<(CursorMove, RepeatCount)>>>);
+
+impl SharedSearchExitMove {
+    fn set(&self, kind: CursorMove, n: RepeatCount) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((kind, n));
+    }
+
+    fn take(&self) -> Option<(CursorMove, RepeatCount)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// 快捷键插入换行前设置标记，防止 `command::execute` 的 `ForcedRefresh` 误判为已提交；
+/// 反向历史搜索期间同样直接返回 `Cmd::Newline`，避免回退原生 `Ctrl+J` 意外提交
 struct NewlineKey {
     inserting_newline: Arc<AtomicBool>,
-    non_default_prompt: Arc<AtomicBool>,
+    search_exit_move: SharedSearchExitMove,
 }
 
 impl NewlineKey {
     fn on_newline(&self) -> Option<Cmd> {
-        if self.non_default_prompt.load(Ordering::Relaxed) {
-            return None;
-        }
+        self.search_exit_move.clear();
         self.inserting_newline.store(true, Ordering::Relaxed);
         Some(Cmd::Newline)
     }
@@ -1402,24 +1444,31 @@ impl SharedCursorMove {
 
 struct CursorMoveKey {
     file_menu: SharedFileMenu,
+    search_exit_move: SharedSearchExitMove,
     pending_move: SharedCursorMove,
     non_default_prompt: Arc<AtomicBool>,
     kind: CursorMove,
 }
 
 impl CursorMoveKey {
-    fn on_move(&self, line: &str, n: RepeatCount, positive: bool) -> Option<Cmd> {
-        if self.non_default_prompt.load(Ordering::Relaxed) {
-            return None;
-        }
-        if !line.contains('@') && !self.file_menu.lock().is_open() {
-            return None;
-        }
+    fn on_move(&self, line: &str, pos: usize, n: RepeatCount, positive: bool) -> Option<Cmd> {
         let kind = if positive {
             self.kind
         } else {
             self.kind.reverse()
         };
+        if self.non_default_prompt.load(Ordering::Relaxed) {
+            // 行尾按 → 若回退原生会命中 Cmd::CompleteHint 导致搜索提示卡死，改用 Repaint 恢复提示符
+            if kind == CursorMove::Forward && pos == line.len() {
+                self.search_exit_move.clear();
+                return Some(Cmd::Repaint);
+            }
+            self.search_exit_move.set(kind, n);
+            return None;
+        }
+        if !line.contains('@') && !self.file_menu.lock().is_open() {
+            return None;
+        }
         self.pending_move.queue(kind, n);
         Some(Cmd::Complete)
     }
@@ -1427,15 +1476,15 @@ impl CursorMoveKey {
 
 impl ConditionalEventHandler for CursorMoveKey {
     fn handle(&self, _: &Event, n: RepeatCount, positive: bool, ctx: &EventContext) -> Option<Cmd> {
-        self.on_move(ctx.line(), n, positive)
+        self.on_move(ctx.line(), ctx.pos(), n, positive)
     }
 }
 
-/// 菜单打开时由 ↑↓ 移动选中项；多行编辑且含 `@` 时跨行移动也经 `Cmd::Complete` 刷新菜单
+/// 菜单已渲染时由 ↑↓ 移动选中项；多行编辑且含 `@` 时跨行移动也经 `Cmd::Complete` 刷新菜单
 struct MenuKey {
     menu: SharedMenu,
     file_menu: SharedFileMenu,
-    file_index: SharedFileIndex,
+    search_exit_move: SharedSearchExitMove,
     pending_move: SharedCursorMove,
     non_default_prompt: Arc<AtomicBool>,
     down: bool,
@@ -1444,7 +1493,9 @@ struct MenuKey {
 impl MenuKey {
     fn on_step(&self, line: &str, pos: usize, n: RepeatCount) -> Option<Cmd> {
         if self.non_default_prompt.load(Ordering::Relaxed) {
-            return None;
+            self.search_exit_move.clear();
+            // 显式 Repaint 退出反向搜索并恢复默认提示符，避免历史末项无刷新返回
+            return Some(Cmd::Repaint);
         }
         {
             let mut menu = self.menu.lock();
@@ -1455,10 +1506,7 @@ impl MenuKey {
         }
         {
             let mut file_menu = self.file_menu.lock();
-            if file_menu
-                .sync_for_cursor(line, pos, &self.file_index)
-                .is_some()
-            {
+            if file_menu.current(line, pos).is_some() {
                 file_menu.step(self.down);
                 return Some(Cmd::Repaint);
             }
@@ -1487,29 +1535,25 @@ impl ConditionalEventHandler for MenuKey {
     }
 }
 
-/// 回车处理：`/` 命令菜单优先提交；`@path` 菜单打开时插入补全；行尾反斜杠则续行
+/// 回车处理：`/` 命令菜单优先提交；仅当 `@path` 菜单已渲染时插入补全；行尾反斜杠则续行
 struct EnterKey {
     menu: SharedMenu,
     file_menu: SharedFileMenu,
-    file_index: SharedFileIndex,
+    search_exit_move: SharedSearchExitMove,
     pending_move: SharedCursorMove,
     non_default_prompt: Arc<AtomicBool>,
 }
 
 impl EnterKey {
     fn on_enter(&self, line: &str, pos: usize) -> Option<Cmd> {
+        self.search_exit_move.clear();
         if self.non_default_prompt.load(Ordering::Relaxed) {
             return None;
         }
         if self.menu.lock().current(line).is_some() {
             return None;
         }
-        if self
-            .file_menu
-            .lock()
-            .sync_for_cursor(line, pos, &self.file_index)
-            .is_some()
-        {
+        if self.file_menu.lock().current(line, pos).is_some() {
             self.pending_move.clear();
             return Some(Cmd::Complete);
         }
@@ -1551,11 +1595,11 @@ impl SharedMode {
     }
 }
 
-/// Tab / Shift+Tab 切换 `build` / `plan` 权限模式（菜单打开且按普通 Tab 时交给菜单补全）
+/// Tab / Shift+Tab 切换 `build` / `plan` 权限模式（仅在菜单已渲染且按普通 Tab 时交给菜单补全）
 struct ModeToggle {
     menu: SharedMenu,
     file_menu: SharedFileMenu,
-    file_index: SharedFileIndex,
+    search_exit_move: SharedSearchExitMove,
     pending_move: SharedCursorMove,
     non_default_prompt: Arc<AtomicBool>,
     mode: SharedMode,
@@ -1565,20 +1609,17 @@ struct ModeToggle {
 
 impl ModeToggle {
     fn on_toggle(&self, line: &str, pos: usize) -> Option<Cmd> {
+        self.search_exit_move.clear();
         if self.non_default_prompt.load(Ordering::Relaxed) {
-            return None;
+            // 避免回退原生 Tab 产生被主循环忽略的 Cmd::Complete / CompleteBackward 导致提示滞留
+            return Some(Cmd::Repaint);
         }
         if self.allow_menu_complete {
             if pos == line.len() && self.menu.lock().current(line).is_some() {
                 self.pending_move.clear();
                 return None;
             }
-            if self
-                .file_menu
-                .lock()
-                .sync_for_cursor(line, pos, &self.file_index)
-                .is_some()
-            {
+            if self.file_menu.lock().current(line, pos).is_some() {
                 self.pending_move.clear();
                 return None;
             }
@@ -1621,6 +1662,7 @@ struct InputHelper {
     open_editor: EditorTrigger,
     inserting_newline: Arc<AtomicBool>,
     non_default_prompt: Arc<AtomicBool>,
+    search_exit_move: SharedSearchExitMove,
     pending_move: SharedCursorMove,
     menu: SharedMenu,
     file_menu: SharedFileMenu,
@@ -1639,10 +1681,16 @@ impl Hinter for InputHelper {
         if !line.is_empty() {
             self.exit_guard.disarm();
         }
-        let recalled = ctx
-            .history()
-            .get(ctx.history_index(), SearchDirection::Forward)
-            .is_ok_and(|found| found.is_some_and(|entry| entry.entry == line));
+        let search_exit = self.search_exit_move.take();
+        let effective_pos = match search_exit {
+            Some((kind, n)) => preview_cursor_move(line, pos, kind, n),
+            None => pos,
+        };
+        let recalled = search_exit.is_none()
+            && ctx
+                .history()
+                .get(ctx.history_index(), SearchDirection::Forward)
+                .is_ok_and(|found| found.is_some_and(|entry| entry.entry == line));
         let mut menu = self.menu.lock();
         menu.update(line, recalled);
         let cmd_open = menu.current(line).is_some();
@@ -1651,7 +1699,7 @@ impl Hinter for InputHelper {
         if cmd_open {
             file_menu.close();
         } else {
-            file_menu.update(line, pos, recalled, &self.file_index);
+            file_menu.update(line, effective_pos, recalled, &self.file_index);
         }
 
         let footer = self.footer.as_ref()?;
@@ -1686,7 +1734,7 @@ impl Hinter for InputHelper {
 impl Completer for InputHelper {
     type Candidate = String;
 
-    /// 统一处理光标移动重绘、`/` 命令补全、`@path` 相对路径补全与行尾反斜杠续行替换
+    /// 统一处理光标移动重绘、`/` 命令补全、已展示的 `@path` 补全与行尾反斜杠续行替换
     fn complete(
         &self,
         line: &str,
@@ -1706,10 +1754,8 @@ impl Completer for InputHelper {
             menu.current(line).is_some()
         };
         if !cmd_open {
-            let mut file_menu = self.file_menu.lock();
-            if let Some((at_start, path)) =
-                file_menu.sync_for_cursor(line, pos, &self.file_index)
-            {
+            let file_menu = self.file_menu.lock();
+            if let Some((at_start, path)) = file_menu.current(line, pos) {
                 return Ok((at_start, vec![format!("@{path} ")]));
             }
         }
@@ -1733,40 +1779,7 @@ impl InputHelper {
         cl: &mut impl rustyline::line_buffer::ChangeListener,
     ) {
         if let Some((kind, n)) = self.pending_move.take_for_apply() {
-            match kind {
-                CursorMove::Backward => {
-                    line.move_backward(n);
-                }
-                CursorMove::Forward => {
-                    line.move_forward(n);
-                }
-                CursorMove::Home => {
-                    line.move_home();
-                }
-                CursorMove::End => {
-                    line.move_end();
-                }
-                CursorMove::PrevWord => {
-                    line.move_to_prev_word(Word::Emacs, n);
-                }
-                CursorMove::NextWord => {
-                    line.move_to_next_word(At::AfterEnd, Word::Emacs, n);
-                }
-                CursorMove::LineUp => {
-                    if let Some(target) =
-                        move_cursor_line_up(line.as_str(), line.pos(), n, PROMPT.width())
-                    {
-                        line.set_pos(target);
-                    }
-                }
-                CursorMove::LineDown => {
-                    if let Some(target) =
-                        move_cursor_line_down(line.as_str(), line.pos(), n, PROMPT.width())
-                    {
-                        line.set_pos(target);
-                    }
-                }
-            }
+            apply_cursor_move(line, kind, n);
             return;
         }
         let end = line.pos();
@@ -2125,6 +2138,7 @@ mod tests {
             open_editor: EditorTrigger::default(),
             inserting_newline: Arc::new(AtomicBool::new(false)),
             non_default_prompt: Arc::new(AtomicBool::new(false)),
+            search_exit_move: SharedSearchExitMove::default(),
             pending_move: SharedCursorMove::default(),
             menu: SharedMenu(Arc::new(Mutex::new(menu))),
             file_menu: SharedFileMenu(Arc::new(Mutex::new(FileMenu {
@@ -2136,18 +2150,6 @@ mod tests {
             submitted: Cell::new(false),
             use_color: false,
         }
-    }
-
-    struct DummyListener;
-
-    impl rustyline::line_buffer::DeleteListener for DummyListener {
-        fn delete(&mut self, _: usize, _: &str, _: rustyline::line_buffer::Direction) {}
-    }
-
-    impl rustyline::line_buffer::ChangeListener for DummyListener {
-        fn insert_char(&mut self, _: usize, _: char) {}
-        fn insert_str(&mut self, _: usize, _: &str) {}
-        fn replace(&mut self, _: usize, _: &str, _: &str) {}
     }
 
     impl SharedFileIndex {
@@ -2199,7 +2201,7 @@ mod tests {
         let tab = ModeToggle {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             mode: helper.mode.clone(),
@@ -2209,7 +2211,7 @@ mod tests {
         let shift_tab = ModeToggle {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             mode: helper.mode.clone(),
@@ -2388,14 +2390,14 @@ mod tests {
         let enter = EnterKey {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
         };
         let tab = ModeToggle {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             mode: helper.mode.clone(),
@@ -2458,7 +2460,7 @@ mod tests {
         let enter = EnterKey {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
         };
@@ -2471,7 +2473,7 @@ mod tests {
         assert_eq!(enter.on_enter("first\\", 3), None);
 
         let mut buf = LineBuffer::with_capacity(64);
-        let mut listener = DummyListener;
+        let mut listener = NoopListener;
         buf.update("first\\", 6, &mut listener);
         let (start, cands) = helper.complete(buf.as_str(), buf.pos(), &ctx).unwrap();
         assert_eq!((start, cands.as_slice()), (5, &["\n".to_string()][..]));
@@ -2508,14 +2510,14 @@ mod tests {
         let enter = EnterKey {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
         };
         let tab = ModeToggle {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             mode: helper.mode.clone(),
@@ -2524,37 +2526,41 @@ mod tests {
         };
         let move_left = CursorMoveKey {
             file_menu: helper.file_menu.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             kind: CursorMove::Backward,
         };
 
-        // 输入「检查 @ag 」后左移到 g 后方（不经 hint()），Tab/Enter/菜单均应立即感知新词元
+        // 输入「检查 @ag 」后左移到 g 后方：菜单未渲染前不会静默劫持，经 refresh_line(hint) 后立即弹出并可补全
         let mut buf = LineBuffer::with_capacity(64);
-        let mut listener = DummyListener;
+        let mut listener = NoopListener;
         let line = "检查 @ag ";
         buf.update(line, line.len(), &mut listener);
         let _ = helper.hint(buf.as_str(), buf.pos(), &ctx);
         assert!(!helper.file_menu.lock().is_open());
 
-        assert_eq!(move_left.on_move(buf.as_str(), 1, true), Some(Cmd::Complete));
+        assert_eq!(move_left.on_move(buf.as_str(), buf.pos(), 1, true), Some(Cmd::Complete));
         let (start, cands) = helper.complete(buf.as_str(), buf.pos(), &ctx).unwrap();
         helper.apply_update(&mut buf, start, &cands[0], &mut listener);
         assert_eq!(buf.pos(), 10);
-        // 即使未重新调用 hint()，Tab 与 Enter 也会按实时光标位置同步候选
+        // 菜单尚未渲染到屏幕时 Enter/Tab 不会对不可见菜单误触发补全
+        assert_eq!(enter.on_enter(buf.as_str(), buf.pos()), None);
+        // complete_line 紧接着调用 refresh_line() -> hint() 展示菜单，随后 Tab/Enter 均按可见菜单补全
+        assert!(helper.hint(buf.as_str(), buf.pos(), &ctx).unwrap().0.contains("❯ @src/agent.rs"));
         assert_eq!(tab.on_toggle(buf.as_str(), buf.pos()), None);
         assert_eq!(helper.mode.get(), AgentMode::Build);
         assert_eq!(enter.on_enter(buf.as_str(), buf.pos()), Some(Cmd::Complete));
-        assert!(helper.hint(buf.as_str(), buf.pos(), &ctx).unwrap().0.contains("❯ @src/agent.rs"));
 
         // 未经 hint() 直接移出 @ 词元到行首，残留菜单不会误拦截 Tab 或 Enter
         assert_eq!(tab.on_toggle(buf.as_str(), 0), Some(Cmd::Repaint));
         assert_eq!(helper.mode.get(), AgentMode::Plan);
         assert_eq!(enter.on_enter(buf.as_str(), 0), None);
+        let _ = helper.hint(buf.as_str(), 0, &ctx);
         assert!(!helper.file_menu.lock().is_open());
 
         // 无 @ 且菜单关闭时不介入默认光标移动
-        assert_eq!(move_left.on_move("plain text", 1, true), None);
+        assert_eq!(move_left.on_move("plain text", 1, 1, true), None);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -2623,7 +2629,7 @@ mod tests {
         let helper = helper(ExitGuard::default(), Menu::default());
         let newline = NewlineKey {
             inserting_newline: helper.inserting_newline.clone(),
-            non_default_prompt: helper.non_default_prompt.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
         };
 
         // 模拟 Ctrl+J / Alt+Enter -> command::execute(ForcedRefresh) -> edit_insert(Other)
@@ -2655,57 +2661,94 @@ mod tests {
 
         let move_end = CursorMoveKey {
             file_menu: helper.file_menu.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             kind: CursorMove::End,
         };
+        let move_right = CursorMoveKey {
+            file_menu: helper.file_menu.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
+            pending_move: helper.pending_move.clone(),
+            non_default_prompt: helper.non_default_prompt.clone(),
+            kind: CursorMove::Forward,
+        };
         let enter = EnterKey {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
         };
         let tab = ModeToggle {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             mode: helper.mode.clone(),
             exit_guard: helper.exit_guard.clone(),
             allow_menu_complete: true,
         };
-        let up = MenuKey {
+        let down = MenuKey {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
-            down: false,
+            down: true,
         };
         let newline = NewlineKey {
             inserting_newline: helper.inserting_newline.clone(),
-            non_default_prompt: helper.non_default_prompt.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
         };
 
         // Ctrl+R 搜索期间 highlight_prompt 传入 default=false
-        let _ = helper.highlight_prompt("(reverse-i-search)`ag': ", false);
+        let _ = helper.highlight_prompt("(reverse-i-search)`g': ", false);
         assert!(helper.non_default_prompt.load(Ordering::Relaxed));
-        let recalled = "检查 @ag";
-        assert_eq!(move_end.on_move(recalled, 1, true), None);
-        assert_eq!(enter.on_enter(recalled, recalled.len()), None);
-        assert_eq!(tab.on_toggle(recalled, recalled.len()), None);
-        assert_eq!(up.on_step(recalled, recalled.len(), 1), None);
-        assert_eq!(newline.on_newline(), None);
-        assert!(!helper.pending_move.prepare_complete());
+        let recalled = "检查 @ag 并解释";
 
-        // 恢复默认提示符后，正常补全与 Enter 防御性清零残留 pending_move
+        // 1) Tab / ↓ 返回 Repaint 退出搜索并恢复默认提示符，避免卡在 reverse-i-search
+        assert_eq!(tab.on_toggle(recalled, 9), Some(Cmd::Repaint));
+        assert_eq!(down.on_step(recalled, 9, 1), Some(Cmd::Repaint));
+        assert_eq!(enter.on_enter(recalled, 9), None);
+        // 行尾按 → 也返回 Repaint，避免命中 Cmd::CompleteHint 滞留搜索提示
+        assert_eq!(move_right.on_move("检查 @ag", 10, 1, true), Some(Cmd::Repaint));
+
+        // 2) 搜索期间按 Ctrl+J / Alt+Enter 直接返回 Cmd::Newline 并置位防误提交标记
+        assert_eq!(newline.on_newline(), Some(Cmd::Newline));
+        helper.highlight_char(recalled, 9, CmdKind::ForcedRefresh);
+        assert!(!helper.submitted.get());
         let _ = helper.highlight_prompt("──\n❯ ", true);
         assert!(!helper.non_default_prompt.load(Ordering::Relaxed));
+        helper.highlight_char("检查 @ag\n 并解释", 10, CmdKind::Other);
+
+        // 3) 搜索 `g`（光标在 g 前 pos=9）后按 → 退出：hint() 按移动后位置 pos=10 渲染菜单，随后 Enter 补全所见项
+        let _ = helper.highlight_prompt("(reverse-i-search)`g': ", false);
+        assert_eq!(move_right.on_move(recalled, 9, 1, true), None);
+        assert!(!helper.pending_move.prepare_complete());
+        let shown = helper.hint(recalled, 9, &ctx).unwrap().0;
+        let _ = helper.highlight_prompt("──\n❯ ", true);
+        assert!(shown.contains("❯ @src/agent.rs"), "{shown}");
+        assert_eq!(enter.on_enter(recalled, 10), Some(Cmd::Complete));
+        let (start, items) = helper.complete(recalled, 10, &ctx).unwrap();
+        assert_eq!(start, 7);
+        assert_eq!(items, ["@src/agent.rs "]);
+
+        // 4) 搜索含 @token 记录后按 End 移到行尾退出：菜单与 Enter/Tab 严格一致
+        let short = "检查 @ag";
+        let _ = helper.highlight_prompt("(reverse-i-search)`ag': ", false);
+        assert_eq!(move_end.on_move(short, 0, 1, true), None);
+        let shown = helper.hint(short, 0, &ctx).unwrap().0;
+        let _ = helper.highlight_prompt("──\n❯ ", true);
+        assert!(shown.contains("❯ @src/agent.rs"), "{shown}");
+        assert_eq!(enter.on_enter(short, short.len()), Some(Cmd::Complete));
+        assert_eq!(tab.on_toggle(short, short.len()), None);
+
+        // 5) 防御性清零残留 pending_move
         helper.pending_move.queue(CursorMove::End, 1);
-        assert_eq!(enter.on_enter(recalled, recalled.len()), Some(Cmd::Complete));
-        let (start, items) = helper.complete(recalled, recalled.len(), &ctx).unwrap();
+        assert_eq!(enter.on_enter(short, short.len()), Some(Cmd::Complete));
+        let (start, items) = helper.complete(short, short.len(), &ctx).unwrap();
         assert_eq!(start, 7);
         assert_eq!(items, ["@src/agent.rs "]);
 
@@ -2747,7 +2790,7 @@ mod tests {
         let up = MenuKey {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             down: false,
@@ -2755,14 +2798,14 @@ mod tests {
         let down = MenuKey {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
-            file_index: helper.file_index.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
             pending_move: helper.pending_move.clone(),
             non_default_prompt: helper.non_default_prompt.clone(),
             down: true,
         };
 
         let mut buf = LineBuffer::with_capacity(128);
-        let mut listener = DummyListener;
+        let mut listener = NoopListener;
         let text = "请检查 @ag\n第二行很长呀";
         buf.update(text, text.len(), &mut listener);
         assert!(!helper.hint(buf.as_str(), buf.pos(), &ctx).unwrap().0.contains("@src/agent.rs"));
