@@ -1076,13 +1076,21 @@ fn archive_dir_replacements(target_dirs: &[(PathBuf, PathBuf); 3]) -> Vec<(Strin
         if !pairs.iter().any(|(old, _)| old == &src_str) {
             pairs.push((src_str, dst_str.clone()));
         }
-        if let Ok(canon) = src.canonicalize() {
+        // 当源归档目录缺失时回退规范化父目录 + 文件名，确保 /var -> /private/var 等别名仍能改写并被校验
+        let canon_opt = src.canonicalize().ok().or_else(|| {
+            src.parent()
+                .and_then(|p| p.canonicalize().ok())
+                .and_then(|p| src.file_name().map(|n| p.join(n)))
+        });
+        if let Some(canon) = canon_opt {
             let canon_str = canon.to_string_lossy().into_owned();
             if !pairs.iter().any(|(old, _)| old == &canon_str) {
                 pairs.push((canon_str, dst_str));
             }
         }
     }
+    // 按前缀长度降序排序，避免短前缀抢先匹配
+    pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     pairs
 }
 
@@ -1108,6 +1116,15 @@ fn rewrite_message_archive_refs(
         && let Some(updated) = rewrite_archive_refs_in_str(content, replacements)
     {
         *content = updated;
+    }
+    if let Some(tool_calls) = msg.tool_calls.as_mut() {
+        for call in tool_calls {
+            if let Some(updated) =
+                rewrite_archive_refs_in_str(&call.function.arguments, replacements)
+            {
+                call.function.arguments = updated;
+            }
+        }
     }
     msg
 }
@@ -1159,34 +1176,202 @@ fn copy_dir_rewriting_refs(
     Ok(())
 }
 
+fn is_archive_ref_terminator(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | ':'
+                | '*'
+                | '?'
+                | '|'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '《'
+                | '》'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '、'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
+        || (cfg!(unix) && c == '\\')
+}
+
+fn extract_archive_refs_from_text(text: &str, new_dir_strs: &[String]) -> Result<Vec<PathBuf>> {
+    let mut refs = Vec::new();
+    for prefix in new_dir_strs {
+        if prefix.is_empty() {
+            continue;
+        }
+        let mut offset = 0usize;
+        while let Some(pos) = text[offset..].find(prefix.as_str()) {
+            let start = offset + pos;
+            let after_prefix = start + prefix.len();
+            let Some(next_ch) = text[after_prefix..].chars().next() else {
+                break;
+            };
+            if next_ch != '/' && next_ch != std::path::MAIN_SEPARATOR {
+                offset = after_prefix;
+                continue;
+            }
+            let rel_start = after_prefix + next_ch.len_utf8();
+            let rest = &text[rel_start..];
+            let end_rel = rest.find(is_archive_ref_terminator).unwrap_or(rest.len());
+            let raw_rel = rest[..end_rel].trim_end_matches('.');
+            let clean_rel = raw_rel.trim_start_matches(['/', std::path::MAIN_SEPARATOR]);
+            if !clean_rel.is_empty() {
+                let rel_path = Path::new(clean_rel);
+                if rel_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    bail!(
+                        "跨目录 fork 校验失败：归档引用包含非法上级路径: {prefix}/{clean_rel}"
+                    );
+                }
+                refs.push(Path::new(prefix).join(clean_rel));
+            }
+            offset = rel_start + end_rel;
+        }
+    }
+    Ok(refs)
+}
+
+fn extract_archive_refs_from_json_value(
+    value: &serde_json::Value,
+    new_dir_strs: &[String],
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    match value {
+        serde_json::Value::String(s) => {
+            out.extend(extract_archive_refs_from_text(s, new_dir_strs)?);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                extract_archive_refs_from_json_value(item, new_dir_strs, out)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                extract_archive_refs_from_json_value(item, new_dir_strs, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn extract_archive_refs_from_file_text(
+    text: &str,
+    new_dir_strs: &[String],
+) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let trimmed_all = text.trim();
+    if (trimmed_all.starts_with('{') || trimmed_all.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed_all)
+    {
+        extract_archive_refs_from_json_value(&val, new_dir_strs, &mut out)?;
+        return Ok(out);
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            extract_archive_refs_from_json_value(&val, new_dir_strs, &mut out)?;
+        } else {
+            out.extend(extract_archive_refs_from_text(line, new_dir_strs)?);
+        }
+    }
+    Ok(out)
+}
+
 fn ensure_forked_archive_refs_exist(
     msgs: &[crate::llm::Message],
     new_dir_strs: &[String],
 ) -> Result<()> {
+    let allowed_canon_dirs: Vec<PathBuf> = new_dir_strs
+        .iter()
+        .filter_map(|d| Path::new(d).canonicalize().ok())
+        .collect();
+    let mut queue = std::collections::VecDeque::new();
     for msg in msgs {
-        let Some(content) = msg.content.as_deref() else {
-            continue;
-        };
-        for prefix in new_dir_strs {
-            let mut offset = 0usize;
-            while let Some(pos) = content[offset..].find(prefix.as_str()) {
-                let start = offset + pos;
-                let rest = &content[start..];
-                let end_rel = rest
-                    .find(|c: char| {
-                        c.is_whitespace()
-                            || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '）' | '，' | '；')
-                    })
-                    .unwrap_or(rest.len());
-                let candidate = &rest[..end_rel];
-                if candidate.len() > prefix.len() + 1 {
-                    let path = Path::new(candidate);
-                    if !path.is_file() {
-                        bail!("跨目录 fork 校验失败：引用的归档文件缺失或为软链接: {candidate}");
-                    }
+        if let Some(content) = msg.content.as_deref() {
+            queue.extend(extract_archive_refs_from_text(content, new_dir_strs)?);
+        }
+        if let Some(tool_calls) = msg.tool_calls.as_deref() {
+            for call in tool_calls {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                {
+                    let mut nested = Vec::new();
+                    extract_archive_refs_from_json_value(&val, new_dir_strs, &mut nested)?;
+                    queue.extend(nested);
+                } else {
+                    queue.extend(extract_archive_refs_from_text(
+                        &call.function.arguments,
+                        new_dir_strs,
+                    )?);
                 }
-                offset = start + end_rel.max(prefix.len());
             }
+        }
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    while let Some(path) = queue.pop_front() {
+        let meta = std::fs::symlink_metadata(&path).map_err(|_| {
+            anyhow::anyhow!(
+                "跨目录 fork 校验失败：引用的归档文件缺失或不可访问: {}",
+                path.display()
+            )
+        })?;
+        if !meta.file_type().is_file() {
+            bail!(
+                "跨目录 fork 校验失败：引用的归档文件不是普通文件（可能为软链接或目录）: {}",
+                path.display()
+            );
+        }
+        let canon = path.canonicalize().map_err(|err| {
+            anyhow::anyhow!(
+                "跨目录 fork 校验失败：无法规范化归档路径 {}: {err}",
+                path.display()
+            )
+        })?;
+        if !allowed_canon_dirs.iter().any(|dir| canon.starts_with(dir)) {
+            bail!(
+                "跨目录 fork 校验失败：引用的归档路径越出新会话归档目录: {}",
+                path.display()
+            );
+        }
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        let bytes = std::fs::read(&canon)?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            queue.extend(extract_archive_refs_from_file_text(text, new_dir_strs)?);
         }
     }
     Ok(())
@@ -1663,6 +1848,222 @@ mod tests {
         assert!(entries.contains(&"sess_sym.jsonl".to_string()));
         assert!(entries.contains(&"sess_sym_subagents".to_string()));
         assert_eq!(std::fs::read_to_string(store_a.file_path()).unwrap(), raw_a_before);
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn cross_dir_resume_handles_real_full_report_format_and_markdown_backticks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_resume_fork_fmt_{nanos}"));
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        let sessions_dir = base.join("sessions with space");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let store_a =
+            SessionStore::create(sessions_dir.clone(), "sess_fmt".into(), &dir_a, "mock").unwrap();
+        std::fs::create_dir_all(store_a.outputs_dir()).unwrap();
+        let orig_report = store_a.outputs_dir().join("dispatch_tasks_1.log");
+        std::fs::write(&orig_report, "REAL_OVERFLOW_REPORT\n").unwrap();
+
+        // 模拟 agent.rs:2603,2709 真实超长报告提示格式（紧跟中文全角左括号）及 Markdown 反引号包裹
+        store_a
+            .append_message(&crate::llm::Message::assistant(format!(
+                "full_report: {}（总长 9000 字节，已超过 8192 字节上限，请按需 read_file 查阅）\n参考 `{}`.",
+                orig_report.display(),
+                orig_report.display()
+            )))
+            .unwrap();
+
+        let (store_b, msgs_b, _, epoch_b) =
+            resolve_resume_session(Some("sess_fmt"), &sessions_dir, &dir_b, "mock").unwrap();
+        let new_report = store_b.outputs_dir().join("dispatch_tasks_1.log");
+        assert!(new_report.is_file());
+        assert!(
+            msgs_b[0]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains(&format!("{}（总长 9000 字节", new_report.display()))
+        );
+        let opts_b = build_agent_options(
+            &Config::default(),
+            &dir_b,
+            &store_b,
+            DEFAULT_LIMITS,
+            AgentMode::Build,
+            epoch_b,
+        );
+        let agent_b = Agent::new(
+            crate::llm::OpenAiClient::new(&Config::default()).unwrap(),
+            ToolBox::new(dir_b.clone()).unwrap(),
+            opts_b,
+            Some(store_b),
+            msgs_b,
+        );
+        let read_out = agent_b
+            .subagent_env()
+            .tools
+            .execute_sync_read(
+                "read_file",
+                &serde_json::json!({ "path": new_report.to_string_lossy() }).to_string(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(read_out.contains("REAL_OVERFLOW_REPORT"), "{read_out}");
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn cross_dir_resume_rejects_nested_missing_and_symlink_archive_refs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_resume_fork_nested_{nanos}"));
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        let sessions_dir = base.join("sessions");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // 用例 1：主消息只引用 1.jsonl，但 1.jsonl 内部 JSON 工具结果引用缺失的 bash_1.log
+        let store_miss =
+            SessionStore::create(sessions_dir.clone(), "sess_nmiss".into(), &dir_a, "mock").unwrap();
+        std::fs::create_dir_all(store_miss.subagents_dir()).unwrap();
+        let missing_log = store_miss.outputs_dir().join("bash_1.log");
+        let trace_miss = store_miss.subagents_dir().join("1.jsonl");
+        let line_miss = serde_json::json!({
+            "type": "tool_result",
+            "output": format!("完整输出见 {}（总长 9000 字节）\nnext line", missing_log.display()),
+        });
+        std::fs::write(&trace_miss, format!("{line_miss}\n")).unwrap();
+        store_miss
+            .append_message(&crate::llm::Message::assistant(format!(
+                "trace: {}",
+                trace_miss.display()
+            )))
+            .unwrap();
+
+        let err_miss = resolve_resume_session(Some("sess_nmiss"), &sessions_dir, &dir_b, "mock")
+            .unwrap_err();
+        assert!(
+            err_miss.to_string().contains("跨目录 fork 校验失败"),
+            "unexpected error: {err_miss:#}"
+        );
+        let entries_after_miss: Vec<String> = std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_after_miss.len(), 2, "{entries_after_miss:?}");
+
+        // 用例 2：1.jsonl 内部 JSON 工具结果引用的是被跳过的软链接 bash_1.log
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside.log");
+            std::fs::write(&outside, "EXTERNAL\n").unwrap();
+            let store_sym =
+                SessionStore::create(sessions_dir.clone(), "sess_nsym".into(), &dir_a, "mock")
+                    .unwrap();
+            std::fs::create_dir_all(store_sym.subagents_dir()).unwrap();
+            std::fs::create_dir_all(store_sym.outputs_dir()).unwrap();
+            let sym_log = store_sym.outputs_dir().join("bash_1.log");
+            std::os::unix::fs::symlink(&outside, &sym_log).unwrap();
+            let trace_sym = store_sym.subagents_dir().join("1.jsonl");
+            let line_sym = serde_json::json!({
+                "type": "tool_result",
+                "output": format!("full_report: {}\n", sym_log.display()),
+            });
+            std::fs::write(&trace_sym, format!("{line_sym}\n")).unwrap();
+            store_sym
+                .append_message(&crate::llm::Message::assistant(format!(
+                    "trace: {}",
+                    trace_sym.display()
+                )))
+                .unwrap();
+
+            let err_sym = resolve_resume_session(Some("sess_nsym"), &sessions_dir, &dir_b, "mock")
+                .unwrap_err();
+            assert!(
+                err_sym.to_string().contains("跨目录 fork 校验失败"),
+                "unexpected error: {err_sym:#}"
+            );
+            let entries_after_sym: Vec<String> = std::fs::read_dir(&sessions_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries_after_sym.len(), 5, "{entries_after_sym:?}");
+        }
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn cross_dir_resume_cleans_staging_on_parent_dir_escape_and_copy_failure() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_resume_fork_copyfail_{nanos}"));
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        let sessions_dir = base.join("sessions");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // 非法上级路径 `..` 逃逸引用必须拒绝且不发布分叉
+        let store_esc =
+            SessionStore::create(sessions_dir.clone(), "sess_esc".into(), &dir_a, "mock").unwrap();
+        store_esc
+            .append_message(&crate::llm::Message::assistant(format!(
+                "trace: {}/../sess_esc.jsonl",
+                store_esc.subagents_dir().display()
+            )))
+            .unwrap();
+        let err_esc = resolve_resume_session(Some("sess_esc"), &sessions_dir, &dir_b, "mock")
+            .unwrap_err();
+        assert!(err_esc.to_string().contains("非法上级路径"), "{err_esc:#}");
+        let entries_esc: Vec<String> = std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_esc, vec!["sess_esc.jsonl".to_string()]);
+
+        // 源归档文件读取/复制失败时同样不得发布分叉或残留暂存目录（非 root 用户验证 chmod 000）
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let store_cf =
+                SessionStore::create(sessions_dir.clone(), "sess_cf".into(), &dir_a, "mock")
+                    .unwrap();
+            std::fs::create_dir_all(store_cf.subagents_dir()).unwrap();
+            let unreadable = store_cf.subagents_dir().join("1.jsonl");
+            std::fs::write(&unreadable, "data\n").unwrap();
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let actually_unreadable = std::fs::read(&unreadable).is_err();
+            if actually_unreadable {
+                let err_cf =
+                    resolve_resume_session(Some("sess_cf"), &sessions_dir, &dir_b, "mock")
+                        .unwrap_err();
+                assert!(
+                    err_cf.to_string().contains("Permission denied")
+                        || err_cf.to_string().contains("os error 13"),
+                    "unexpected copy failure error: {err_cf:#}"
+                );
+                let entries_cf: Vec<String> = std::fs::read_dir(&sessions_dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(entries_cf.len(), 3, "{entries_cf:?}");
+            }
+            let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600));
+        }
 
         std::fs::remove_dir_all(base).unwrap();
     }
