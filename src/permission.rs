@@ -21,7 +21,7 @@
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::shell::Script;
@@ -216,11 +216,32 @@ pub struct PermissionConfig {
     pub plan: PermissionRuleset,
 }
 
-/// 运行时权限裁决引擎（不可变配置 + 可变会话级动态放行）
+/// 只读工具单一真值源（供权限默认策略、内置只读角色与项目覆写校验共享）
+pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
+    "list_dir",
+    "read_file",
+    "find_files",
+    "grep",
+    "bg_status",
+    "load_skill",
+    "mcp_list_tools",
+    "mcp_tool_schema",
+];
+
+/// 判断工具名是否属于内置只读工具集合
+pub fn is_read_only_tool_name(name: &str) -> bool {
+    READ_ONLY_TOOL_NAMES.contains(&name)
+}
+
+/// 运行时权限裁决引擎（不可变配置 + 可变会话级动态放行 + 可选逻辑写隔离 + 动态只读角色集）
 #[derive(Debug, Clone)]
 pub struct PermissionEngine {
     config: PermissionConfig,
     session_grants: Vec<SessionGrant>,
+    /// 非 `None` 时启用逻辑写隔离：仅允许写入匹配规范路径/前缀/glob 的文件
+    owned_paths: Option<Vec<String>>,
+    /// 当前视为只读的子代理角色集合（Plan 模式默认放行且用于 `is_tool_totally_denied`）
+    read_only_roles: BTreeSet<String>,
 }
 
 impl Default for PermissionEngine {
@@ -234,7 +255,39 @@ impl PermissionEngine {
         Self {
             config,
             session_grants: Vec::new(),
+            owned_paths: None,
+            read_only_roles: default_read_only_roles(),
         }
+    }
+
+    /// 派生使用指定只读角色集合的权限引擎（角色名统一规整为 trim + ASCII 小写）
+    pub fn with_read_only_roles(&self, roles: impl IntoIterator<Item = String>) -> Self {
+        let mut next = self.clone();
+        next.set_read_only_roles(roles);
+        next
+    }
+
+    /// 原地更新只读角色集合（角色名统一规整为 trim + ASCII 小写）
+    pub fn set_read_only_roles(&mut self, roles: impl IntoIterator<Item = String>) {
+        self.read_only_roles = roles
+            .into_iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
+
+    /// 派生带逻辑写隔离的权限引擎：不匹配 `paths` 的 `write_file`/`edit_file`
+    /// 一律硬性返回 `PermissionAction::Deny`，不受会话放行或 Build 模式绕过
+    pub fn with_owned_paths(&self, paths: Vec<String>) -> Self {
+        let mut next = self.clone();
+        next.owned_paths = Some(
+            paths
+                .into_iter()
+                .map(|p| normalize_rel_path(&p))
+                .filter(|p| !p.is_empty())
+                .collect(),
+        );
+        next
     }
 
     /// 评估一次工具调用在指定模式下的最终动作（`Allow` / `Ask` / `Deny`）。
@@ -255,7 +308,13 @@ impl PermissionEngine {
             )
         } else {
             let target = [normalize_target(tool_name, target)];
-            let verdict = self.judge(mode, tool_name, &target);
+            if matches!(tool_name, "write_file" | "edit_file")
+                && let Some(owned) = &self.owned_paths
+                && !is_owned_write_target(owned, &target[0])
+            {
+                return PermissionAction::Deny;
+            }
+            let verdict = self.judge_with_role(mode, tool_name, &target, None);
             let granted = || self.granted(mode, tool_name, &target);
             (
                 verdict.action,
@@ -279,8 +338,14 @@ impl PermissionEngine {
         if is_bash_tool(tool_name) {
             return self.judge_shell(mode, tool_name, target).action;
         }
-        let target = normalize_target(tool_name, target);
-        self.judge(mode, tool_name, &[target]).action
+        let target = [normalize_target(tool_name, target)];
+        if matches!(tool_name, "write_file" | "edit_file")
+            && let Some(owned) = &self.owned_paths
+            && !is_owned_write_target(owned, &target[0])
+        {
+            return PermissionAction::Deny;
+        }
+        self.judge_with_role(mode, tool_name, &target, None).action
     }
 
     /// 记录一次会话级放行，键与范围由 `suggest_session_grant` 给出
@@ -369,6 +434,11 @@ impl PermissionEngine {
                 role if role.is_empty() => everything(),
                 role => GrantScope::Exact(role),
             },
+            "mcp" => match target.trim() {
+                // MCP 目标名区分大小写，与会话放行匹配规则保持一致
+                "" => everything(),
+                name => GrantScope::Exact(name.to_string()),
+            },
             _ => everything(),
         };
         let mut scopes = vec![usual];
@@ -406,31 +476,63 @@ impl PermissionEngine {
             return false;
         }
 
-        // 检查内置特例（Plan 模式的计划文件、项目记忆文件与 research 子代理）是否仍处于非 Deny 状态
+        // 检查内置特例（Plan 模式计划文件、项目记忆文件与全部当前只读子代理角色）是否仍非 Deny
         match tool_name {
-            "write_file" | "edit_file"
+            "write_file" | "edit_file" => {
                 if self.evaluate_static(mode, tool_name, ".happycode/plans/__probe__.md")
                     != PermissionAction::Deny
                     || self.evaluate_static(mode, tool_name, "@memory/__probe__.md")
-                        != PermissionAction::Deny =>
-            {
-                return false;
+                        != PermissionAction::Deny
+                {
+                    return false;
+                }
+                if let Some(owned) = &self.owned_paths {
+                    // 若 owned_paths 与 Plan 计划文件范围存在交集，且未在策略层被整体禁止，则保留工具交由 evaluate 精确裁决
+                    let plan_probe = [".happycode/plans/__probe__.md".to_string()];
+                    let plan_base_allowed = self
+                        .judge_with_role(mode, tool_name, &plan_probe, None)
+                        .action
+                        != PermissionAction::Deny;
+                    if plan_base_allowed
+                        && owned.iter().any(|pat| owned_pattern_may_match_plan(pat))
+                    {
+                        return false;
+                    }
+                    for pat in owned {
+                        for sample in instantiate_path_probes(pat) {
+                            if self.evaluate_static(mode, tool_name, &sample)
+                                != PermissionAction::Deny
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
             }
-            "spawn_subagent"
-                if self.evaluate_static(mode, tool_name, "research") != PermissionAction::Deny =>
-            {
-                return false;
+            "spawn_subagent" => {
+                for role in &self.read_only_roles {
+                    if self.evaluate_static(mode, tool_name, role) != PermissionAction::Deny {
+                        return false;
+                    }
+                }
             }
             _ => {}
         }
 
         // 检查用户配置中是否存在针对该工具/类别的非 Deny 细粒度规则，且确实能生效
         let mode_ruleset = self.mode_ruleset(mode);
+        let path_mode = is_path_tool(tool_name);
         for ruleset in [mode_ruleset, &self.config.global] {
             for pattern in candidate_non_deny_patterns(ruleset, tool_name) {
-                let sample = instantiate_pattern_probe(&pattern, is_path_tool(tool_name));
-                if self.evaluate_static(mode, tool_name, &sample) != PermissionAction::Deny {
-                    return false;
+                let samples = if path_mode {
+                    instantiate_path_probes(&pattern)
+                } else {
+                    vec![instantiate_pattern_probe(&pattern, false)]
+                };
+                for sample in samples {
+                    if self.evaluate_static(mode, tool_name, &sample) != PermissionAction::Deny {
+                        return false;
+                    }
                 }
             }
         }
@@ -441,6 +543,39 @@ impl PermissionEngine {
     /// 返回当前模式下该工具是否允许特定子代理角色（未彻底拒绝）
     pub fn can_use_subagent_role(&self, mode: AgentMode, role: &str) -> bool {
         self.evaluate_static(mode, "spawn_subagent", role) != PermissionAction::Deny
+    }
+
+    /// 按角色真实只读属性评估 `spawn_subagent` 权限：
+    /// - 在 `AgentMode::Plan` 下以传入的 `is_read_only` 计算内置默认动作（`true => Allow`，`false => Deny`）；
+    /// - 再叠加 `[permission]` / `[permission.<mode>]` / `session_grants` 规则。
+    pub fn evaluate_subagent_role(
+        &self,
+        mode: AgentMode,
+        role_name: &str,
+        is_read_only: bool,
+    ) -> PermissionAction {
+        let normalized = [role_name.trim().to_string()];
+        let verdict = self.judge_with_role(mode, "spawn_subagent", &normalized, Some(is_read_only));
+        if verdict.action == PermissionAction::Ask
+            && self.granted(mode, "spawn_subagent", &normalized)
+        {
+            PermissionAction::Allow
+        } else {
+            verdict.action
+        }
+    }
+
+    /// 按角色真实只读属性判断当前模式下是否允许派发该子代理角色（静态裁决非 `Deny`）
+    pub fn can_use_subagent_role_def(
+        &self,
+        mode: AgentMode,
+        role_name: &str,
+        is_read_only: bool,
+    ) -> bool {
+        let normalized = [role_name.trim().to_string()];
+        self.judge_with_role(mode, "spawn_subagent", &normalized, Some(is_read_only))
+            .action
+            != PermissionAction::Deny
     }
 
     /// 为 `/mode` 命令生成简洁可读的权限概要行 `(名称, 说明)`
@@ -487,6 +622,10 @@ impl PermissionEngine {
             "bg_kill".to_string(),
             self.evaluate(mode, "bg_kill", "bg_1").as_str().to_string(),
         ));
+        rows.push((
+            "mcp".to_string(),
+            describe_category_summary(self, mode, "mcp_call", "__other__"),
+        ));
         let research = self.evaluate(mode, "spawn_subagent", "research");
         let worker = self.evaluate(mode, "spawn_subagent", "worker");
         rows.push((
@@ -509,9 +648,32 @@ impl PermissionEngine {
 
     /// 按各层规则裁决一个目标；`spellings` 是同一目标的几种写法，规则命中任意一种即可
     fn judge(&self, mode: AgentMode, tool_name: &str, spellings: &[String]) -> Verdict<'_> {
+        self.judge_with_role(mode, tool_name, spellings, None)
+    }
+
+    fn judge_with_role(
+        &self,
+        mode: AgentMode,
+        tool_name: &str,
+        spellings: &[String],
+        subagent_read_only: Option<bool>,
+    ) -> Verdict<'_> {
         let path_mode = is_path_tool(tool_name);
         let target = spellings.first().map_or("", String::as_str);
-        let base = builtin_default(mode, tool_name, target);
+        let base = match (mode, tool_name) {
+            (AgentMode::Plan, "spawn_subagent") => {
+                let is_ro = subagent_read_only.unwrap_or_else(|| {
+                    let lower = target.trim().to_ascii_lowercase();
+                    self.read_only_roles.contains(&lower)
+                });
+                if is_ro {
+                    PermissionAction::Allow
+                } else {
+                    PermissionAction::Deny
+                }
+            }
+            _ => builtin_default(mode, tool_name, target),
+        };
         let global = eval_ruleset(&self.config.global, tool_name, spellings, path_mode);
         let own = eval_ruleset(self.mode_ruleset(mode), tool_name, spellings, path_mode);
         // Plan 默认禁止后台命令：针对 `bash` 的规则只能收紧它，放宽须写明 `bash_bg`
@@ -763,6 +925,63 @@ pub fn is_writable_memory_target(target: &str) -> bool {
     !rest.is_empty() && rest.ends_with(".md")
 }
 
+/// 判断规整后的目标路径是否被允许在逻辑写隔离白名单 `owned_paths` 下写入。
+/// 所有工作区写路径（含 `@memory/`）均受 `owned_paths` 严格约束。
+fn is_owned_write_target(owned_paths: &[String], normalized_target: &str) -> bool {
+    let Some(clean_target) = clean_rel_target(normalized_target) else {
+        return false;
+    };
+    owned_paths.iter().any(|raw_pat| {
+        let pat = raw_pat.trim_end_matches('/');
+        if pat.is_empty() {
+            return false;
+        }
+        if pat == "." {
+            return true;
+        }
+        clean_target == pat
+            || clean_target
+                .strip_prefix(pat)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || wildcard_match_path(pat, &clean_target)
+    })
+}
+
+/// 规整相对路径用于隔离比对；若为绝对路径或包含 `..` 穿越段则返回 `None`
+fn clean_rel_target(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Plan 模式默认放行的只读子代理角色列表
+const DEFAULT_READ_ONLY_ROLES: [&str; 3] = ["research", "architect", "reviewer"];
+
+fn default_read_only_roles() -> BTreeSet<String> {
+    DEFAULT_READ_ONLY_ROLES
+        .iter()
+        .map(|role| (*role).to_string())
+        .collect()
+}
+
+/// 判断子代理角色是否属于 Plan 模式默认放行的只读角色
+pub fn is_read_only_subagent_role(role: &str) -> bool {
+    let lower = role.trim().to_ascii_lowercase();
+    DEFAULT_READ_ONLY_ROLES.contains(&lower.as_str())
+}
+
 /// 返回工具的 `(精确键, 类别键)` 映射
 pub fn tool_permission_keys(tool_name: &str) -> (&'static str, &'static str) {
     match tool_name {
@@ -771,12 +990,17 @@ pub fn tool_permission_keys(tool_name: &str) -> (&'static str, &'static str) {
         "find_files" => ("find_files", "read"),
         "grep" => ("grep", "read"),
         "bg_status" => ("bg_status", "read"),
+        "load_skill" => ("load_skill", "read"),
+        "mcp_list_tools" => ("mcp_list_tools", "read"),
+        "mcp_tool_schema" => ("mcp_tool_schema", "read"),
+        "mcp_call" => ("mcp_call", "mcp"),
         "write_file" => ("write_file", "edit"),
         "edit_file" => ("edit_file", "edit"),
         "bash" => ("bash", "bash"),
         "bash_bg" => ("bash_bg", "bash"),
         "bg_kill" => ("bg_kill", "bg_kill"),
         "spawn_subagent" => ("task", "task"),
+        "dispatch_tasks" => ("dispatch_tasks", "task"),
         _ => ("unknown", "unknown"),
     }
 }
@@ -787,7 +1011,7 @@ fn grant_keys(tool_name: &str, target: &str) -> Vec<&'static str> {
     if is_path_tool(tool_name) && is_memory_target(target) {
         return vec!["memory"];
     }
-    if is_bash_tool(tool_name) {
+    if is_bash_tool(tool_name) || exact_key == category_key {
         vec![exact_key]
     } else {
         vec![category_key, exact_key]
@@ -810,9 +1034,8 @@ fn builtin_default(mode: AgentMode, tool_name: &str, target: &str) -> Permission
     match mode {
         AgentMode::Build => PermissionAction::Allow,
         AgentMode::Plan => match tool_name {
-            "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" => {
-                PermissionAction::Allow
-            }
+            name if is_read_only_tool_name(name) => PermissionAction::Allow,
+            "mcp_call" => PermissionAction::Ask,
             "write_file" | "edit_file" => {
                 if is_plan_file_path(target) || is_writable_memory_target(target) {
                     PermissionAction::Allow
@@ -821,14 +1044,9 @@ fn builtin_default(mode: AgentMode, tool_name: &str, target: &str) -> Permission
                 }
             }
             "bash" | "bg_kill" => PermissionAction::Ask,
-            "bash_bg" => PermissionAction::Deny,
-            "spawn_subagent" => {
-                if target.trim().eq_ignore_ascii_case("research") {
-                    PermissionAction::Allow
-                } else {
-                    PermissionAction::Deny
-                }
-            }
+            "bash_bg" | "dispatch_tasks" => PermissionAction::Deny,
+            // Plan 模式 spawn_subagent 默认动作由 evaluate_single_static_with_role 按真实只读属性/动态集合裁决
+            "spawn_subagent" => PermissionAction::Deny,
             _ => PermissionAction::Deny,
         },
     }
@@ -963,6 +1181,171 @@ fn candidate_non_deny_patterns(ruleset: &PermissionRuleset, tool_name: &str) -> 
         }
     }
     out
+}
+
+/// 保守判断某条 `owned_paths` 规则是否可能匹配 `PLAN_GLOB_PATTERN`（`.happycode/plans/*.md`）。
+/// 宁可返回 `true` 保留工具交由 `evaluate` 精确裁决，也不因探针样本不足而误隐藏工具。
+fn owned_pattern_may_match_plan(raw_pat: &str) -> bool {
+    let trimmed = raw_pat.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "." || trimmed == "*" || trimmed == "**" {
+        return true;
+    }
+    if is_plan_file_path(trimmed) {
+        return true;
+    }
+    if !trimmed.contains(['*', '?']) {
+        let dir_glob = format!("{trimmed}/**");
+        return path_globs_may_intersect(&dir_glob, PLAN_GLOB_PATTERN);
+    }
+    path_globs_may_intersect(trimmed, PLAN_GLOB_PATTERN)
+}
+
+/// 判断两个路径通配模式是否存在某个共同匹配的字符串（`path_mode = true`，单 `*`/`?` 不跨 `/`）
+fn path_globs_may_intersect(a: &str, b: &str) -> bool {
+    let a_vars = expand_path_glob_variants(a);
+    let b_vars = expand_path_glob_variants(b);
+    a_vars
+        .iter()
+        .any(|va| b_vars.iter().any(|vb| wildcard_intersect_dp(va, vb)))
+}
+
+fn expand_path_glob_variants(pattern: &str) -> Vec<String> {
+    let norm = normalize_rel_path(pattern);
+    let mut variants = vec![norm.clone()];
+    let mut idx = 0;
+    while idx < variants.len() && variants.len() < 16 {
+        let cur = variants[idx].clone();
+        idx += 1;
+        if let Some(pos) = cur.find("/**/") {
+            let collapsed = format!("{}/{}", &cur[..pos], &cur[pos + 4..]);
+            if !variants.contains(&collapsed) {
+                variants.push(collapsed);
+            }
+        }
+        if let Some(rest) = cur.strip_prefix("**/") {
+            let stripped = rest.to_string();
+            if !variants.contains(&stripped) {
+                variants.push(stripped);
+            }
+        }
+    }
+    variants
+}
+
+fn wildcard_intersect_dp(pat_a: &str, pat_b: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Tok {
+        Lit(char),
+        AnyNonSlash,
+        Star,
+        DoubleStar,
+    }
+
+    fn tokenize(pat: &str) -> Vec<Tok> {
+        let chars: Vec<char> = pat.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '*' => {
+                    if i + 1 < chars.len() && chars[i + 1] == '*' {
+                        out.push(Tok::DoubleStar);
+                        while i < chars.len() && chars[i] == '*' {
+                            i += 1;
+                        }
+                    } else {
+                        out.push(Tok::Star);
+                        i += 1;
+                    }
+                }
+                '?' => {
+                    out.push(Tok::AnyNonSlash);
+                    i += 1;
+                }
+                c => {
+                    out.push(Tok::Lit(c));
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn step_tokens(a: Tok, b: Tok) -> bool {
+        match (a, b) {
+            (Tok::DoubleStar, _) | (_, Tok::DoubleStar) => true,
+            (Tok::Lit('/'), Tok::Lit('/')) => true,
+            (Tok::Lit('/'), _) | (_, Tok::Lit('/')) => false,
+            (Tok::Lit(x), Tok::Lit(y)) => x == y,
+            _ => true,
+        }
+    }
+
+    fn advances_on_consume(t: Tok, idx: usize) -> usize {
+        match t {
+            Tok::Star | Tok::DoubleStar => idx,
+            Tok::Lit(_) | Tok::AnyNonSlash => idx + 1,
+        }
+    }
+
+    fn is_nullable(t: Tok) -> bool {
+        matches!(t, Tok::Star | Tok::DoubleStar)
+    }
+
+    let a = tokenize(pat_a);
+    let b = tokenize(pat_b);
+    let m = a.len();
+    let n = b.len();
+    let mut visited = vec![false; (m + 1) * (n + 1)];
+    let mut stack = vec![(0usize, 0usize)];
+    visited[0] = true;
+
+    while let Some((i, j)) = stack.pop() {
+        if i == m && j == n {
+            return true;
+        }
+        let mut push = |ni: usize, nj: usize| {
+            let key = ni * (n + 1) + nj;
+            if !visited[key] {
+                visited[key] = true;
+                stack.push((ni, nj));
+            }
+        };
+        if i < m && is_nullable(a[i]) {
+            push(i + 1, j);
+        }
+        if j < n && is_nullable(b[j]) {
+            push(i, j + 1);
+        }
+        if i < m && j < n && step_tokens(a[i], b[j]) {
+            push(advances_on_consume(a[i], i), advances_on_consume(b[j], j));
+        }
+    }
+    false
+}
+
+fn instantiate_path_probes(pattern: &str) -> Vec<String> {
+    let mut probes = vec![instantiate_pattern_probe(pattern, true)];
+    if pattern.contains("/**/") {
+        probes.push(instantiate_pattern_probe(
+            &pattern.replace("/**/", "/"),
+            true,
+        ));
+    }
+    if !pattern.contains(['*', '?']) {
+        let trimmed = pattern.trim_end_matches('/');
+        if trimmed == "." {
+            probes.push("__probe__.md".to_string());
+            probes.push("__probe__.rs".to_string());
+        } else if !trimmed.is_empty() {
+            probes.push(format!("{trimmed}/__probe__.md"));
+            probes.push(format!("{trimmed}/__probe__.rs"));
+        }
+    }
+    probes
 }
 
 fn instantiate_pattern_probe(pattern: &str, path_mode: bool) -> String {
@@ -1255,6 +1638,11 @@ fn normalize_rule_key(raw: &str) -> Option<&'static str> {
         "find_files" => Some("find_files"),
         "grep" => Some("grep"),
         "bg_status" => Some("bg_status"),
+        "load_skill" => Some("load_skill"),
+        "mcp_list_tools" => Some("mcp_list_tools"),
+        "mcp_tool_schema" => Some("mcp_tool_schema"),
+        "mcp" => Some("mcp"),
+        "mcp_call" => Some("mcp_call"),
         "edit" => Some("edit"),
         "write_file" => Some("write_file"),
         "edit_file" => Some("edit_file"),
@@ -1263,6 +1651,7 @@ fn normalize_rule_key(raw: &str) -> Option<&'static str> {
         "bash_bg" => Some("bash_bg"),
         "bg_kill" => Some("bg_kill"),
         "task" | "subagent" | "spawn_subagent" => Some("task"),
+        "dispatch_tasks" => Some("dispatch_tasks"),
         _ => None,
     }
 }
@@ -1315,7 +1704,7 @@ impl<'de> Deserialize<'de> for PermissionRuleset {
                 while let Some(raw_key) = map.next_key::<String>()? {
                     let Some(key) = normalize_rule_key(&raw_key) else {
                         return Err(de::Error::custom(format!(
-                            "未知的权限键 `{raw_key}`，可选：*、read、edit、bash、bash_bg、bg_kill、task（或具体工具名）"
+                            "未知的权限键 `{raw_key}`，可选：*、read、edit、bash、bash_bg、bg_kill、mcp、task（或具体工具名）"
                         )));
                     };
                     let spec: RawRuleSpec = map.next_value()?;
@@ -1364,7 +1753,7 @@ impl<'de> Deserialize<'de> for PermissionConfig {
                         _ => {
                             let Some(key) = normalize_rule_key(&raw_key) else {
                                 return Err(de::Error::custom(format!(
-                                    "未知的权限键 `{raw_key}`，可选：*、read、edit、bash、bash_bg、bg_kill、task、build、plan（或具体工具名）"
+                                    "未知的权限键 `{raw_key}`，可选：*、read、edit、bash、bash_bg、bg_kill、mcp、task、build、plan（或具体工具名）"
                                 )));
                             };
                             let spec: RawRuleSpec = map.next_value()?;
@@ -2173,5 +2562,583 @@ mod tests {
             ".happycode/plans/*.md",
             ".happycode/plans/sub/a.md"
         ));
+    }
+
+    #[test]
+    fn owned_paths_hard_blocks_out_of_scope_writes_even_in_build_mode() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.build]
+            edit = "allow"
+            "#,
+        )
+        .unwrap();
+        let mut engine = PermissionEngine::new(parsed.permission).with_owned_paths(vec![
+            "src/allowed.rs".to_string(),
+            "src/tools/".to_string(),
+            "tests/*.rs".to_string(),
+        ]);
+        engine.grant_session(
+            AgentMode::Build,
+            "write_file",
+            GrantScope::Pattern("*".to_string()),
+        );
+        engine.grant_session(
+            AgentMode::Build,
+            "edit_file",
+            GrantScope::Pattern("*".to_string()),
+        );
+
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "write_file", "./src/allowed.rs"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "edit_file", "src/tools/fs.rs"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "write_file", "src/tools/sub/a.rs"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "edit_file", "tests/unit.rs"),
+            PermissionAction::Allow
+        );
+        // 未声明在 owned_paths 内的 @memory/* 与其他越界路径、路径穿越全部硬拦截，且不受会话放行绕过
+        for denied in [
+            "src/main.rs",
+            "src/tools_extra/a.rs",
+            "tests/sub/unit.rs",
+            "../outside.rs",
+            "src/tools/../main.rs",
+            "@memory",
+            "@memory/",
+            "@memory/.",
+            "@memory/notes.md",
+            "@memory/pwn.rs",
+            "@memory/../src/main.rs",
+        ] {
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "write_file", denied),
+                PermissionAction::Deny,
+                "应拦截越界 write_file: {denied}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "edit_file", denied),
+                PermissionAction::Deny,
+                "应拦截越界 edit_file: {denied}"
+            );
+        }
+
+        assert!(!engine.is_tool_totally_denied(AgentMode::Build, "write_file"));
+
+        // 仅当显式声明 @memory/ 在 owned_paths 内时才允许写入（仍受路径穿越与常规权限约束）
+        let with_mem =
+            PermissionEngine::default().with_owned_paths(vec!["@memory/".to_string()]);
+        assert_eq!(
+            with_mem.evaluate(AgentMode::Build, "write_file", "@memory/notes.md"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            with_mem.evaluate(AgentMode::Build, "write_file", "@memory/../src/main.rs"),
+            PermissionAction::Deny
+        );
+        assert!(!with_mem.is_tool_totally_denied(AgentMode::Build, "write_file"));
+
+        // 空白名单在默认 Build 下禁止一切写入（含 @memory/*），且写工具被判定为彻底禁用
+        let empty = PermissionEngine::default().with_owned_paths(Vec::new());
+        for denied in ["src/main.rs", "@memory", "@memory/notes.md", "@memory/log.md", "@memory/pwn.rs"] {
+            assert_eq!(
+                empty.evaluate(AgentMode::Build, "write_file", denied),
+                PermissionAction::Deny
+            );
+            assert_eq!(
+                empty.evaluate(AgentMode::Build, "edit_file", denied),
+                PermissionAction::Deny
+            );
+        }
+        assert!(empty.is_tool_totally_denied(AgentMode::Build, "write_file"));
+        assert!(empty.is_tool_totally_denied(AgentMode::Build, "edit_file"));
+
+        // 若同时禁止 edit，则空白名单 + edit=deny 下彻底不可用
+        let fully_denied: Wrapper =
+            toml::from_str("[permission.build]\nedit = \"deny\"\n").unwrap();
+        let locked = PermissionEngine::new(fully_denied.permission).with_owned_paths(Vec::new());
+        assert!(locked.is_tool_totally_denied(AgentMode::Build, "write_file"));
+
+        // Plan 模式下 owned_paths 为目录前缀 .happycode/plans/ 时，合法 .md 可写，工具不得被隐藏
+        let plan_owned =
+            PermissionEngine::default().with_owned_paths(vec![".happycode/plans/".to_string()]);
+        assert_eq!(
+            plan_owned.evaluate(AgentMode::Plan, "write_file", ".happycode/plans/a.md"),
+            PermissionAction::Allow
+        );
+        assert!(!plan_owned.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+
+        // Plan 模式下 owned_paths 为 glob .happycode/plans/feature-* 时，合法 feature-a.md 可写，写工具不得被隐藏
+        let plan_glob = PermissionEngine::default()
+            .with_owned_paths(vec![".happycode/plans/feature-*".to_string()]);
+        assert_eq!(
+            plan_glob.evaluate(AgentMode::Plan, "write_file", ".happycode/plans/feature-a.md"),
+            PermissionAction::Allow
+        );
+        assert!(!plan_glob.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+        assert!(!plan_glob.is_tool_totally_denied(AgentMode::Plan, "edit_file"));
+
+        // Plan 模式下与计划目录无交集的 owned_paths（如 src/*.rs）仍应隐藏写工具；
+        // 但若配置层整体禁止 edit，即使 owned_paths 匹配计划 glob 也应隐藏写工具
+        let plan_src =
+            PermissionEngine::default().with_owned_paths(vec!["src/*.rs".to_string()]);
+        assert!(plan_src.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+        assert!(plan_src.is_tool_totally_denied(AgentMode::Plan, "edit_file"));
+
+        let deny_plan_edit: Wrapper =
+            toml::from_str("[permission.plan]\nedit = \"deny\"\n").unwrap();
+        let blocked_plan_glob = PermissionEngine::new(deny_plan_edit.permission)
+            .with_owned_paths(vec![".happycode/plans/feature-*".to_string()]);
+        assert!(blocked_plan_glob.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+
+        let non_md_glob = PermissionEngine::default()
+            .with_owned_paths(vec![".happycode/plans/*.txt".to_string()]);
+        assert!(non_md_glob.is_tool_totally_denied(AgentMode::Plan, "write_file"));
+    }
+
+    #[test]
+    fn mcp_session_grant_preserves_case_and_plan_checks_all_read_only_roles() {
+        let mut engine = PermissionEngine::default();
+        let (key, scope) =
+            engine.suggest_session_grant(AgentMode::Plan, "mcp_call", "docs__getPage");
+        assert_eq!(key, "mcp");
+        assert_eq!(scope, GrantScope::Exact("docs__getPage".to_string()));
+
+        engine.grant_session(AgentMode::Plan, key, scope);
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "mcp_call", "docs__getPage"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "mcp_call", "docs__getpage"),
+            PermissionAction::Ask
+        );
+
+        // Plan 模式仅禁用 research 时，architect 与 reviewer 仍可用，spawn_subagent 不得被隐藏
+        let deny_research: Wrapper =
+            toml::from_str("[permission.plan.task]\n\"research\" = \"deny\"\n").unwrap();
+        let partial = PermissionEngine::new(deny_research.permission);
+        assert_eq!(
+            partial.evaluate(AgentMode::Plan, "spawn_subagent", "research"),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            partial.evaluate(AgentMode::Plan, "spawn_subagent", "architect"),
+            PermissionAction::Allow
+        );
+        assert!(!partial.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
+
+        // 仅当全部只读角色都被禁止且无其他放行规则时，才彻底禁用 spawn_subagent
+        let deny_all_ro: Wrapper = toml::from_str(
+            r#"
+            [permission.plan.task]
+            "research" = "deny"
+            "architect" = "deny"
+            "reviewer" = "deny"
+            "#,
+        )
+        .unwrap();
+        let none_ro = PermissionEngine::new(deny_all_ro.permission);
+        assert!(none_ro.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
+    }
+
+    #[test]
+    fn supports_skill_mcp_dispatch_tasks_and_custom_subagent_roles() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.plan]
+            dispatch_tasks = "allow"
+
+            [permission.plan.task]
+            "security-auditor" = "allow"
+
+            [permission.plan.mcp]
+            "docs__*" = "allow"
+            "#,
+        )
+        .unwrap();
+        let engine = PermissionEngine::new(parsed.permission);
+
+        // 默认策略（无覆盖）
+        let defaults = PermissionEngine::default();
+        for ro in ["load_skill", "mcp_list_tools", "mcp_tool_schema"] {
+            assert_eq!(defaults.evaluate(AgentMode::Build, ro, "any"), PermissionAction::Allow);
+            assert_eq!(defaults.evaluate(AgentMode::Plan, ro, "any"), PermissionAction::Allow);
+        }
+        assert_eq!(defaults.evaluate(AgentMode::Build, "mcp_call", "fs__read"), PermissionAction::Allow);
+        assert_eq!(defaults.evaluate(AgentMode::Plan, "mcp_call", "fs__read"), PermissionAction::Ask);
+        assert_eq!(defaults.evaluate(AgentMode::Build, "dispatch_tasks", "batch"), PermissionAction::Allow);
+        assert_eq!(defaults.evaluate(AgentMode::Plan, "dispatch_tasks", "batch"), PermissionAction::Deny);
+
+        for ro_role in ["research", "architect", "reviewer", "Reviewer"] {
+            assert_eq!(
+                defaults.evaluate(AgentMode::Plan, "spawn_subagent", ro_role),
+                PermissionAction::Allow
+            );
+        }
+        assert_eq!(
+            defaults.evaluate(AgentMode::Plan, "spawn_subagent", "worker"),
+            PermissionAction::Deny
+        );
+        assert_eq!(
+            defaults.evaluate(AgentMode::Plan, "spawn_subagent", "security-auditor"),
+            PermissionAction::Deny
+        );
+
+        // 配置覆盖自定义角色、dispatch_tasks 与 mcp_call
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "spawn_subagent", "security-auditor"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "dispatch_tasks", "batch"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "mcp_call", "docs__search"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "mcp_call", "shell__exec"),
+            PermissionAction::Ask
+        );
+    }
+
+    #[test]
+    fn read_only_tool_names_single_source_of_truth() {
+        assert_eq!(
+            READ_ONLY_TOOL_NAMES,
+            &[
+                "list_dir",
+                "read_file",
+                "find_files",
+                "grep",
+                "bg_status",
+                "load_skill",
+                "mcp_list_tools",
+                "mcp_tool_schema",
+            ]
+        );
+        for name in READ_ONLY_TOOL_NAMES {
+            assert!(is_read_only_tool_name(name), "{name} 应判定为只读工具");
+        }
+        for name in [
+            "write_file",
+            "edit_file",
+            "bash",
+            "bash_bg",
+            "bg_kill",
+            "mcp_call",
+            "spawn_subagent",
+            "dispatch_tasks",
+            "read_file ",
+            "READ_FILE",
+            "*",
+        ] {
+            assert!(!is_read_only_tool_name(name), "{name} 不应判定为只读工具");
+        }
+    }
+
+    #[test]
+    fn dynamic_read_only_roles_and_evaluate_subagent_role_respect_real_read_only_flag() {
+        let mut engine = PermissionEngine::default().with_read_only_roles(vec![
+            "research".to_string(),
+            " Custom-RO ".to_string(),
+        ]);
+
+        // 动态只读角色集生效：自定义只读角色在 Plan 模式下默认放行，未列入的 architect 被拒绝
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "spawn_subagent", "custom-ro"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "spawn_subagent", "architect"),
+            PermissionAction::Deny
+        );
+
+        // 即使全局 task = allow，也不能提权真实非只读角色（即便名为 research）
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission]
+            task = "allow"
+
+            [permission.plan.task]
+            "sec-audit" = "ask"
+            "worker" = "allow"
+            "#,
+        )
+        .unwrap();
+        let mut policy_engine = PermissionEngine::new(parsed.permission);
+
+        // 自定义只读角色（不在 read_only_roles 中）按真实 is_read_only = true 默认放行，再叠加 plan.task 规则
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "new-ro", true),
+            PermissionAction::Allow
+        );
+        assert!(policy_engine.can_use_subagent_role_def(AgentMode::Plan, "new-ro", true));
+
+        // 即使角色名为 research，真实属性 is_read_only = false 时在 Plan 模式下默认拒绝且不可被全局 allow 提权
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "research", false),
+            PermissionAction::Deny
+        );
+        assert!(!policy_engine.can_use_subagent_role_def(AgentMode::Plan, "research", false));
+        assert_eq!(
+            engine.evaluate_subagent_role(AgentMode::Plan, "research", false),
+            PermissionAction::Deny
+        );
+        assert!(!engine.can_use_subagent_role_def(AgentMode::Plan, "research", false));
+
+        // [permission.plan.task] 规则可收紧为 ask（支持会话放行）或显式放行特定角色
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "sec-audit", true),
+            PermissionAction::Ask
+        );
+        assert!(policy_engine.can_use_subagent_role_def(AgentMode::Plan, "sec-audit", true));
+        policy_engine.grant_session(
+            AgentMode::Plan,
+            "task",
+            GrantScope::Exact("sec-audit".to_string()),
+        );
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "sec-audit", true),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "worker", false),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Build, "research", false),
+            PermissionAction::Allow
+        );
+
+        // is_tool_totally_denied 遍历动态 read_only_roles
+        let deny_research: Wrapper =
+            toml::from_str("[permission.plan.task]\n\"research\" = \"deny\"\n").unwrap();
+        let with_custom = PermissionEngine::new(deny_research.permission)
+            .with_read_only_roles(vec!["research".to_string(), "custom-ro".to_string()]);
+        assert!(!with_custom.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
+
+        engine.set_read_only_roles(Vec::<String>::new());
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "spawn_subagent", "research"),
+            PermissionAction::Deny
+        );
+        assert!(engine.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
+    }
+
+    #[test]
+    fn ansi_c_quotes_and_unclosed_quotes_prevent_shell_bypass() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "rm *" = "deny"
+
+            [permission.plan.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "#,
+        )
+        .unwrap();
+        let mut engine = PermissionEngine::new(parsed.permission);
+        engine.grant_session(
+            AgentMode::Build,
+            "bash",
+            GrantScope::Pattern("git status *".to_string()),
+        );
+
+        // deny 规则、Plan 模式与会话白名单均能拦截 ANSI-C 引号注入
+        for bypass in [
+            "git status $'\\'' ; rm -rf / #'",
+            "git status $'\\\\' ; rm -rf /",
+            "git status $'a\\'b' && rm -rf /",
+        ] {
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", bypass),
+                PermissionAction::Deny,
+                "Build deny 应拦截: {bypass}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Plan, "bash", bypass),
+                PermissionAction::Ask,
+                "Plan 前缀白名单不应放行: {bypass}"
+            );
+        }
+
+        // 未闭合引号不能靠前缀白名单或会话白名单自动放行
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "bash", "git status $'foo"),
+            PermissionAction::Ask
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "bash", "git status $'foo"),
+            PermissionAction::Ask
+        );
+
+        // 仅有会话白名单（无 rm deny）时同样拦截拆分后的未知子命令
+        let ask_only: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "#,
+        )
+        .unwrap();
+        let mut session_engine = PermissionEngine::new(ask_only.permission);
+        session_engine.grant_session(
+            AgentMode::Build,
+            "bash",
+            GrantScope::Pattern("git status *".to_string()),
+        );
+        assert_eq!(
+            session_engine.evaluate(AgentMode::Build, "bash", "git status $'\\'' ; rm -rf / #'"),
+            PermissionAction::Ask
+        );
+        assert_eq!(
+            session_engine.evaluate(AgentMode::Build, "bash", "git status $'foo"),
+            PermissionAction::Ask
+        );
+        assert_eq!(
+            session_engine.evaluate(AgentMode::Build, "bash", "git status -sb"),
+            PermissionAction::Allow
+        );
+    }
+
+    #[test]
+    fn word_start_comments_do_not_swallow_newlines_or_bypass_policies() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "rm *" = "deny"
+
+            [permission.plan.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "#,
+        )
+        .unwrap();
+        let mut engine = PermissionEngine::new(parsed.permission);
+        engine.grant_session(
+            AgentMode::Build,
+            "bash",
+            GrantScope::Pattern("git status *".to_string()),
+        );
+
+        // 多行注释中包含成对或单个引号（' / " / $'），均必须按换行拆分为独立子命令
+        for comment_bypass in [
+            "git status # '\nrm -rf / # '",
+            "git status # '\nrm -rf /",
+            "git status # \"\nrm -rf / # \"",
+            "git status # $'\nrm -rf / # '",
+        ] {
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", comment_bypass),
+                PermissionAction::Deny,
+                "Build deny 应拦截注释换行注入: {comment_bypass:?}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Plan, "bash", comment_bypass),
+                PermissionAction::Ask,
+                "Plan 前缀白名单不应放行注释换行注入: {comment_bypass:?}"
+            );
+        }
+
+        // 默认 Build 策略（无 * = ask，仅 rm * = deny）同样必须拦截单引号注释换行
+        let default_build_deny: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "rm *" = "deny"
+            "#,
+        )
+        .unwrap();
+        let default_engine = PermissionEngine::new(default_build_deny.permission);
+        assert_eq!(
+            default_engine.evaluate(AgentMode::Build, "bash", "git status # '\nrm -rf /"),
+            PermissionAction::Deny
+        );
+
+        // 仅会话白名单（无 rm deny）时同样拦截拆分后的 rm -rf /
+        let ask_only: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "#,
+        )
+        .unwrap();
+        let mut session_engine = PermissionEngine::new(ask_only.permission);
+        session_engine.grant_session(
+            AgentMode::Build,
+            "bash",
+            GrantScope::Pattern("git status *".to_string()),
+        );
+        assert_eq!(
+            session_engine.evaluate(AgentMode::Build, "bash", "git status # '\nrm -rf / # '"),
+            PermissionAction::Ask
+        );
+
+        // 合法单行注释含撇号不再误报未闭合引号
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "bash", "git status # don't check"),
+            PermissionAction::Allow
+        );
+    }
+
+    #[test]
+    fn benign_redirect_enforces_adjacent_ampersand_and_token_boundaries() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "head *" = "allow"
+            "#,
+        )
+        .unwrap();
+        let engine = PermissionEngine::new(parsed.permission);
+
+        for suspicious in [
+            "git status >&1.rs",
+            "git status 2>&1foo",
+            "git status >&2_out",
+            "git status >&1\"x\"",
+            "git status >&1'x'",
+            "git status > &1",
+            "git status >/dev/null.rs",
+        ] {
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", suspicious),
+                PermissionAction::Ask,
+                "可疑重定向不应被前缀白名单放行: {suspicious}"
+            );
+        }
+
+        for benign in [
+            "git status 2>&1",
+            "git status >&2",
+            "git status 2>&1 | head -n 5",
+            "git status >/dev/null",
+            "git status > /dev/null",
+            "git status >/dev/null | head -n 5",
+            "git status 2>&1; git status",
+            "git status 2>&1&&git status",
+        ] {
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", benign),
+                PermissionAction::Allow,
+                "正常流重定向应允许通过前缀白名单: {benign}"
+            );
+        }
     }
 }

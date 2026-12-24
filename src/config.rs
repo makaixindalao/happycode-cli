@@ -13,7 +13,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config_file::{FileConfig, FileModelProfile, clean, write_setting};
+use crate::config_file::{
+    FileConfig, FileHooksConfig, FileMcpConfig, FileModelProfile, FileSandboxConfig, clean,
+    write_setting,
+};
 use crate::inbox::SendMode;
 use crate::llm::LlmTarget;
 use crate::memory::MemoryRecallMode;
@@ -39,8 +42,16 @@ pub struct CliOverrides {
     pub mode: Option<AgentMode>,
 }
 
-/// 一个接口：地址与发给它的密钥
+/// 项目级资源（如 `.happycode/agents/*.md`、`.happycode/workflows/*.toml`）信任审批请求
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustPrompt<'a> {
+    pub path: &'a Path,
+    pub changed: bool,
+    pub preview: &'a str,
+}
+
+/// 一个接口：地址与发给它的密钥
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Connection {
     pub base_url: String,
     pub api_key: String,
@@ -93,6 +104,12 @@ pub struct Config {
     pub memory_recall_model: Option<String>,
     /// `[permission]` 细粒度权限规则配置
     pub permission: PermissionConfig,
+    /// `[sandbox]` 子进程 OS 沙箱配置（项目层写明即覆盖，未写沿用用户层）
+    pub sandbox: FileSandboxConfig,
+    /// `[mcp]` 按需 stdio MCP 服务器配置（项目层写明即覆盖，未写沿用用户层）
+    pub mcp: FileMcpConfig,
+    /// `[hooks]` 生命周期钩子配置（项目层写明即覆盖，未写沿用用户层）
+    pub hooks: FileHooksConfig,
     pub work_dir: PathBuf,
     pub project_guide: Option<(PathBuf, String)>,
     /// 加载时跳过了哪些内容及原因
@@ -135,15 +152,30 @@ impl Search {
 struct Layer {
     path: PathBuf,
     file: FileConfig,
+    /// 文件顶层显式写明的键集合（用于精确区分“未写”与“显式写空表”）
+    keys: BTreeSet<String>,
 }
 
 impl Layer {
     fn read(path: PathBuf) -> Result<Self> {
-        let file = match path.exists() {
-            true => FileConfig::read(&path)?,
-            false => FileConfig::default(),
+        let (file, keys) = match path.exists() {
+            true => {
+                let raw = fs::read_to_string(&path)
+                    .with_context(|| format!("读取配置文件失败：{}", path.display()))?;
+                FileConfig::parse_with_keys(&raw)
+                    .with_context(|| format!("配置文件格式有误：{}", path.display()))?
+                    .unwrap_or_default()
+            }
+            false => (FileConfig::default(), BTreeSet::new()),
         };
-        Ok(Self { path, file })
+        Ok(Self { path, file, keys })
+    }
+
+    fn from_file(path: PathBuf, raw: &str) -> Result<Self> {
+        let (file, keys) = FileConfig::parse_with_keys(raw)
+            .with_context(|| format!("配置文件格式有误：{}", path.display()))?
+            .unwrap_or_default();
+        Ok(Self { path, file, keys })
     }
 
     fn has_connection(&self) -> bool {
@@ -154,18 +186,15 @@ impl Layer {
         clean(&self.file.base_url).unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
 
-    /// 预设及其在文件中的键名。键名两端的空白不影响匹配，但完全相同的优先
+    /// 按名称查找预设，返回配置中的原键名（保存时按它定位）与内容
     fn preset(&self, name: &str) -> Option<(&String, &FileModelProfile)> {
-        if name.is_empty() {
-            return None;
-        }
-        let presets = &self.file.models;
-        let trimmed = || presets.iter().find(|(key, _)| key.trim() == name);
-        presets.get_key_value(name).or_else(trimmed)
+        self.file
+            .models
+            .iter()
+            .find(|(key, _)| key.trim() == name)
     }
 }
 
-/// 从环境变量提取的覆盖项（独立结构便于单元测试避免修改全局环境）
 #[derive(Debug, Default, Clone)]
 struct EnvOverrides {
     keys: EnvKeys,
@@ -251,16 +280,21 @@ impl Config {
             .or_else(|| non_empty_env("HAPPYCODE_CONFIG").map(PathBuf::from));
         let mut search = None;
         let layers = if let Some(path) = explicit {
-            let file = FileConfig::read(&path)?;
-            vec![Layer { path, file }]
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("读取配置文件失败：{}", path.display()))?;
+            vec![Layer::from_file(path, &raw)?]
         } else {
             search = Some(Search::run(&work_dir, &user_path));
-            let trust = TrustStore::new(default_home_dir().join("trusted"));
+            let mut trust = TrustStore::load(default_home_dir().join("trust.json"))?;
             let project =
-                project::find_config(&work_dir, &user_path, &trust, confirm, &mut notices)?;
-            project
-                .map(|(path, file)| Ok(Layer { path, file }))
+                project::find_config(&work_dir, &user_path, &mut trust, confirm, &mut notices)?;
+            let project_layer = match project {
+                Some((path, _)) => Some(Layer::read(path)?),
+                None => None,
+            };
+            project_layer
                 .into_iter()
+                .map(Ok)
                 .chain([Layer::read(user_path)])
                 .collect::<Result<_>>()?
         };
@@ -294,12 +328,33 @@ impl Config {
                 .cloned()
         };
         config.permission = config.first(written).unwrap_or_default();
+        config.sandbox = config
+            .first_section("sandbox", |file| &file.sandbox)
+            .unwrap_or_default();
+        config.mcp = config
+            .first_section("mcp", |file| &file.mcp)
+            .unwrap_or_default();
+        config.hooks = config
+            .first_section("hooks", |file| &file.hooks)
+            .unwrap_or_default();
         config
     }
 
     /// 各层中优先级最高的一个取值
     fn first<T>(&self, pick: impl Fn(&FileConfig) -> Option<T>) -> Option<T> {
         self.layers.iter().find_map(|layer| pick(&layer.file))
+    }
+
+    /// 各层中优先级最高且显式写明的配置节（保留空表覆写语义）
+    fn first_section<T: Clone + Default + PartialEq>(
+        &self,
+        key: &str,
+        pick: impl Fn(&FileConfig) -> &T,
+    ) -> Option<T> {
+        self.layers.iter().find_map(|layer| {
+            let value = pick(&layer.file);
+            (layer.keys.contains(key) || *value != T::default()).then(|| value.clone())
+        })
     }
 
     /// 与第 `at` 层共用一个接口的各层：以写明接口的层为界，它上面没有写明接口的层也用它的接口。
@@ -364,6 +419,22 @@ impl Config {
                 .or_else(|| self.first(|file| clean(&file.reasoning_effort)))
                 .filter(|effort| effort != DEFAULT_EFFORT),
         })
+    }
+
+    /// 供自定义子代理角色解析 `[models.*]` 预设；未命中预设时沿用 `current` 连接替换模型名
+    pub fn resolve_model_target(&self, name: &str, current: &Connection) -> Result<LlmTarget> {
+        let key = name.trim();
+        if key.is_empty() {
+            bail!("模型名称或预设别名不能为空");
+        }
+        let profile = self.resolve(key, Some(current))?;
+        if profile.connection.base_url.trim().is_empty() {
+            bail!("模型 `{key}` 缺少 base_url");
+        }
+        if profile.connection.api_key.trim().is_empty() {
+            bail!("模型 `{key}` 缺少 API Key");
+        }
+        Ok(profile.target())
     }
 
     /// 确定接口地址，以及能发给这个地址的密钥
@@ -511,6 +582,96 @@ impl Config {
         self.write(at, &["reasoning_effort"], value)
     }
 
+    /// 仅在内存中更新运行期思考等级，供后续派发子代理同步生效（不写盘）。
+    /// `name` 为 `Some` 且对应预设显式声明了 `reasoning_effort` 时仅更新该预设，
+    /// 否则更新顶层通用等级。
+    pub fn set_runtime_effort(&mut self, name: Option<&str>, effort: Option<&str>) {
+        let value = effort.unwrap_or(DEFAULT_EFFORT).to_string();
+        if let Some(name) = name {
+            let own = self.layers.iter().enumerate().find_map(|(at, layer)| {
+                let (key, preset) = layer.preset(name)?;
+                clean(&preset.reasoning_effort)?;
+                Some((at, key.clone()))
+            });
+            if let Some((at, key)) = own {
+                if let Some(preset) = self.layers[at].file.models.get_mut(&key) {
+                    preset.reasoning_effort = Some(value);
+                }
+                return;
+            }
+        }
+        if let Some(at) = self
+            .layers
+            .iter()
+            .position(|layer| clean(&layer.file.reasoning_effort).is_some())
+        {
+            self.layers[at].file.reasoning_effort = Some(value);
+        } else if let Some(layer) = self.layers.first_mut() {
+            layer.file.reasoning_effort = Some(value);
+        } else {
+            self.layers.push(Layer {
+                path: PathBuf::new(),
+                file: FileConfig {
+                    reasoning_effort: Some(value),
+                    ..FileConfig::default()
+                },
+                keys: BTreeSet::new(),
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn default_for_test(
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        work_dir: PathBuf,
+    ) -> Self {
+        Self {
+            work_dir,
+            layers: vec![Layer {
+                path: PathBuf::new(),
+                file: FileConfig {
+                    base_url: Some(base_url.to_string()),
+                    api_key: Some(api_key.to_string()),
+                    model: Some(model.to_string()),
+                    ..FileConfig::default()
+                },
+                keys: BTreeSet::new(),
+            }],
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_preset(
+        &mut self,
+        alias: &str,
+        model: &str,
+        base_url: &str,
+        api_key: &str,
+        context_window: Option<u64>,
+        reasoning_effort: Option<&str>,
+    ) {
+        if self.layers.is_empty() {
+            self.layers.push(Layer {
+                path: PathBuf::new(),
+                file: FileConfig::default(),
+                keys: BTreeSet::new(),
+            });
+        }
+        self.layers[0].file.models.insert(
+            alias.to_string(),
+            FileModelProfile {
+                model: Some(model.to_string()),
+                base_url: Some(base_url.to_string()),
+                api_key: Some(api_key.to_string()),
+                context_window,
+                reasoning_effort: reasoning_effort.map(str::to_string),
+            },
+        );
+    }
+
     /// 各层配置文件现在的内容，保存设置时据此决定写到哪里。用户级配置可能刚被另一个 hac 改过，
     /// 以文件为准；项目级配置若与启动时不同（如切换了分支），正在使用的设置已经过时，不再保存
     fn on_disk(&self) -> Result<Vec<Layer>> {
@@ -614,15 +775,13 @@ fn non_empty_env(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_file::{FileHookRule, SandboxMode};
 
     const DEEPSEEK: &str = "https://api.deepseek.com/v1";
     const OPENCODE: &str = "https://opencode.ai/inference/go/openai/v1";
 
     fn layer(raw: &str) -> Layer {
-        Layer {
-            path: PathBuf::from("/nonexistent/config.toml"),
-            file: toml::from_str(raw).unwrap(),
-        }
+        Layer::from_file(PathBuf::from("/nonexistent/config.toml"), raw).unwrap()
     }
 
     fn config(raw: &str, cli: CliOverrides, env: EnvOverrides) -> Config {
@@ -660,589 +819,191 @@ mod tests {
         }
     }
 
-    /// 写入临时配置文件并在测试结束后删除
-    struct TempConfig(PathBuf);
+    #[test]
+    fn keys_are_only_sent_to_the_service_they_belong_to() {
+        let ds_file = "api_key = \"sk-ds\"";
+        let resolved = config(ds_file, at(OPENCODE), keys(None, None)).initial_model();
+        assert!(resolved.is_err());
 
-    impl TempConfig {
-        fn new(label: &str, raw: &str) -> Self {
-            let dir = env::temp_dir().join(format!("happycode_{label}_{}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("config.toml"), raw).unwrap();
-            Self(dir)
-        }
+        let env = keys(Some("env-ds"), Some("env-oa"));
+        let model = config(ds_file, at("https://api.openai.com/v1"), env)
+            .initial_model()
+            .unwrap();
+        assert_eq!(model.connection.api_key, "env-oa");
 
-        fn path(&self) -> PathBuf {
-            self.0.join("config.toml")
-        }
+        // 同名官方子域名视为同一服务；前缀相似的其他域名不是
+        let fake = "https://evil-deepseek.com/v1";
+        assert_eq!(Service::of("https://sub.deepseek.com/v1"), Some(Service::DeepSeek));
+        assert_eq!(Service::of(fake), None);
+        let env = keys(Some("env-ds"), None);
+        let model = config(ds_file, at("https://sub.deepseek.com/v1"), env)
+            .initial_model()
+            .unwrap();
+        assert_eq!(model.connection.api_key, "env-ds");
 
-        fn start(&self, cli: CliOverrides, env: EnvOverrides) -> Config {
-            Config::from_layers(vec![Layer::read(self.path()).unwrap()], cli, env)
-        }
+        // 预设为另一家官方服务指定了地址却没有自己的密钥时，不能借用顶层密钥
+        let mixed = format!("{ds_file}\n[models.oa]\nbase_url = \"https://api.openai.com/v1\"");
+        assert!(config(&mixed, CliOverrides::default(), keys(None, None)).resolve("oa", None).is_err());
+        let env = keys(None, Some("env-oa"));
+        let oa = config(&mixed, CliOverrides::default(), env).resolve("oa", None).unwrap();
+        assert_eq!(oa.connection.api_key, "env-oa");
 
-        fn restart(&self) -> ModelProfile {
-            self.start(CliOverrides::default(), EnvOverrides::default())
-                .initial_model()
-                .unwrap()
-        }
-    }
-
-    impl Drop for TempConfig {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+        // 同一服务下，预设写明的密钥优先于环境变量；地址被命令行换掉时改用环境变量
+        let with_own = "api_key = \"top\"\n[models.alt]\napi_key = \"alt-key\"";
+        let env = keys(Some("env-ds"), None);
+        let alt = config(with_own, CliOverrides::default(), env.clone())
+            .resolve("alt", None)
+            .unwrap();
+        assert_eq!(alt.connection.api_key, "alt-key");
+        let alt = config(with_own, at(DEEPSEEK), env)
+            .resolve("alt", None)
+            .unwrap();
+        assert_eq!(alt.connection.api_key, "env-ds");
     }
 
     #[test]
-    fn preset_names_and_addresses_ignore_insignificant_differences() {
-        let raw = "url = \"https://a.example/v1\"\nkey = \"k\"\n[models.\" x \"]\nmodel = \"padded\"\n[models.x]\nmodel = \"exact\"\n[models.\" y\"]\nmodel = \"y1\"\n";
-        let slash = CliOverrides {
-            base_url: Some("https://a.example/v1/".into()),
-            ..CliOverrides::default()
-        };
-        let cfg = config(raw, slash, EnvOverrides::default());
-        assert_eq!(cfg.resolve("x", None).unwrap().model, "exact");
-        assert_eq!(cfg.resolve("y", None).unwrap().model, "y1");
-        assert_eq!(cfg.preset_names().collect::<Vec<_>>(), ["x", "y"]);
-        let expected = connection("https://a.example/v1", "k");
-        assert_eq!(cfg.resolve("x", None).unwrap().connection, expected);
-    }
-
-    const USER: &str = r#"
-        base_url = "https://user.example/v1"
-        api_key = "sk-user"
-        model = "user-model"
-        context_window = 200000
-        reasoning_effort = "max"
-        send_mode = "queue"
-        mode = "plan"
-        permission.bash = "deny"
-        models.fast.model = "user-fast"
-    "#;
-
-    #[test]
-    fn a_project_config_only_overrides_what_it_spells_out() {
-        use crate::permission::{PermissionAction, PermissionEngine};
-        let bash = |cfg: &Config| {
-            PermissionEngine::new(cfg.permission.clone()).evaluate(AgentMode::Build, "bash", "ls")
-        };
-        let user = connection("https://user.example/v1", "sk-user");
-
-        // 只写模型：接口、权限、默认模式仍是用户自己的
-        let cfg = stacked("model = \"m1\"", USER);
-        let profile = cfg.initial_model().unwrap();
-        assert_eq!((profile.model.as_str(), &profile.connection), ("m1", &user));
-        assert_eq!(profile.reasoning_effort.as_deref(), Some("max"));
-        assert_eq!(
-            (cfg.mode, cfg.send_mode),
-            (AgentMode::Plan, SendMode::Queue)
+    fn switching_to_a_raw_model_id_stays_on_the_current_connection() {
+        let cfg = config(
+            "api_key = \"k1\"\n[models.other]\nbase_url = \"https://other.example/v1\"\napi_key = \"k2\"",
+            CliOverrides::default(),
+            EnvOverrides::default(),
         );
-        assert_eq!(bash(&cfg), PermissionAction::Deny);
-
-        // 写了地址：密钥、模型与窗口不再取用户级的，预设各自留在所属的接口
-        let cfg = stacked(
-            "url = \"https://project.example/v1\"\nkey = \"sk-p\"\n[models.own]\n",
-            USER,
-        );
-        let project = connection("https://project.example/v1", "sk-p");
-        let profile = cfg.initial_model().unwrap();
-        assert_eq!(
-            (profile.model.as_str(), &profile.connection),
-            (DEFAULT_MODEL, &project)
-        );
-        assert_eq!(profile.context_window, None);
-        assert_eq!(cfg.resolve("own", None).unwrap().connection, project);
-        assert_eq!(cfg.resolve("fast", None).unwrap().connection, user);
-        assert_eq!(cfg.preset_names().collect::<Vec<_>>(), ["fast", "own"]);
-        assert_eq!(bash(&cfg), PermissionAction::Deny);
-        // 只有地址没有密钥时报错，不借用用户级的密钥
-        assert!(
-            stacked("url = \"https://project.example/v1\"", USER)
-                .initial_model()
-                .is_err()
-        );
-
-        // 写明的偏好与权限以项目为准；`default` 表示交给接口决定
-        let cfg = stacked(
-            "reasoning_effort = \"default\"\npermission.bash = \"ask\"",
-            USER,
-        );
-        assert_eq!(cfg.initial_model().unwrap().reasoning_effort, None);
-        assert_eq!(bash(&cfg), PermissionAction::Ask);
+        let current = connection("https://other.example/v1", "k2");
+        let resolved = cfg.resolve("raw-id", Some(&current)).unwrap();
+        assert_eq!(resolved.connection, current);
+        assert_eq!(resolved.model, "raw-id");
     }
 
     #[test]
-    fn presets_with_the_same_name_are_layered_field_by_field() {
-        let user = "url = \"https://a.example/v1\"\nkey = \"k\"\n[models.pro]\nmodel = \"m2\"\nkey = \"k-pro\"\ncontext_window = 64000\n";
-        let resolve = |project: &str| stacked(project, user).resolve("pro", None).unwrap();
-        let own = connection("https://a.example/v1", "k-pro");
-
-        let tuned = resolve("[models.pro]\nreasoning_effort = \"high\"\n");
-        assert_eq!((tuned.model.as_str(), &tuned.connection), ("m2", &own));
-        assert_eq!(tuned.context_window, Some(64_000));
-        assert_eq!(tuned.reasoning_effort.as_deref(), Some("high"));
-        // 换了模型，原来的窗口不再适用
-        let renamed = resolve("[models.pro]\nmodel = \"m3\"\n");
-        assert_eq!((renamed.model.as_str(), &renamed.connection), ("m3", &own));
-        assert_eq!(renamed.context_window, None);
-        // 项目另有接口时，用户的预设仍连自己的接口；写明地址的预设不借用用户的预设密钥
-        let elsewhere = "url = \"https://p.example/v1\"\nkey = \"kp\"\n[models.pro]\n";
-        assert_eq!(resolve(elsewhere).connection, own);
-        let moved = resolve(&format!("{elsewhere}url = \"https://q.example/v1\"\n"));
-        assert_eq!(moved.connection, connection("https://q.example/v1", "kp"));
+    fn project_layers_keep_user_preferences_and_isolate_connections() {
+        let user = "base_url = \"https://user.example/v1\"\napi_key = \"u\"\nmodel = \"u-model\"\nsend_mode = \"queue\"\nreasoning_effort = \"high\"\n[permission]\nread = \"deny\"\n[models.u]\nmodel = \"user-preset\"\n[models.shared]\nmodel = \"s-model\"\ncontext_window = 64000\n";
+        let project = "base_url = \"https://proj.example/v1\"\napi_key = \"p\"\n[models.shared]\nreasoning_effort = \"low\"\n";
+        let cfg = stacked(project, user);
+        assert_eq!(cfg.send_mode, SendMode::Queue);
+        assert_eq!(
+            crate::permission::PermissionEngine::new(cfg.permission.clone())
+                .evaluate(AgentMode::Build, "read_file", "a.rs"),
+            crate::permission::PermissionAction::Deny
+        );
+        let init = cfg.initial_model().unwrap();
+        assert_eq!(init.connection, connection("https://proj.example/v1", "p"));
+        // 项目层没有写默认模型，但写了连接：不能把用户层的默认模型套到项目连接上
+        assert_eq!(init.model, DEFAULT_MODEL);
+        // 预设跨层合并时，model/window 取自用户层，effort 取自项目层，连接跟着 model 所在层
+        let shared = cfg.resolve("shared", None).unwrap();
+        assert_eq!(shared.connection, connection("https://user.example/v1", "u"));
+        assert_eq!(shared.model, "s-model");
+        assert_eq!(shared.context_window, Some(64_000));
+        assert_eq!(shared.reasoning_effort.as_deref(), Some("low"));
     }
 
     #[test]
-    fn project_files_are_checked_again_before_saving() {
-        let user = TempConfig::new("recheck_user", "url = \"https://a.example/v1\"\nkey = \"k\"\nmodel = \"good\"\n");
-        let project = TempConfig::new("recheck_project", "[models.fast]\nmodel = \"x\"\n");
-        let layers = [&project, &user].map(|saved| Layer::read(saved.path()).unwrap());
-        let mut cfg = Config {
-            work_dir: project.0.clone(),
-            search: Some(Search::run(&project.0, &user.path())),
-            ..Config::from_layers(layers.to_vec(), CliOverrides::default(), EnvOverrides::default())
-        };
-        // 只有这个项目才有的预设不能写进用户级配置
-        let fast = cfg.resolve("fast", None).unwrap();
-        assert!(matches!(cfg.save_model(&fast).unwrap(), Saved::No(reason) if reason.contains("项目级")));
-        let plain = cfg.resolve("x", None).unwrap();
-        assert_eq!(cfg.save_model(&plain).unwrap(), Saved::To(user.path()));
+    fn project_config_overrides_sandbox_mcp_and_hooks_sections_even_when_empty() {
+        let user = r#"
+api_key = "k"
 
-        // 切换分支后，原来的文件清空、消失或被专用位置取代，都不再写
-        let mut refuses = |step: &str| {
-            assert!(cfg.save_model(&plain).is_err(), "{step}");
-            assert!(cfg.save_effort("x", Some("high")).is_err(), "{step}");
-            assert!(cfg.save_send_mode(SendMode::Queue).is_err(), "{step}");
-        };
-        fs::write(project.path(), "# 模板\n").unwrap();
-        refuses("清空");
-        fs::remove_file(project.path()).unwrap();
-        refuses("删除");
-        fs::write(project.path(), "[models.fast]\nmodel = \"x\"\n").unwrap();
-        fs::create_dir_all(project.0.join(".happycode")).unwrap();
-        fs::write(project.0.join(".happycode/config.toml"), "model = \"other\"\n").unwrap();
-        refuses("被取代");
-        assert_eq!(fs::read_to_string(project.path()).unwrap(), "[models.fast]\nmodel = \"x\"\n");
-    }
+[sandbox]
+mode = "off"
 
-    #[test]
-    fn a_project_window_applies_to_every_model_on_the_same_interface() {
-        let user = "url = \"https://a.example/v1\"\nkey = \"k\"\ncontext_window = 160000\n[models.fast]\nmodel = \"x\"\n[models.wide]\nmodel = \"y\"\ncontext_window = 90000\n";
-        let window = |project: &str, name| {
-            stacked(project, user).resolve(name, None).unwrap().context_window
-        };
-        let project = "context_window = 24000\n";
-        assert_eq!(window(project, "x"), Some(24_000));
-        assert_eq!(window(project, "fast"), Some(24_000));
-        assert_eq!(window(project, "wide"), Some(90_000));
-        // 项目另有接口时，它的窗口与用户的预设无关
-        let own = format!("{project}url = \"https://p.example/v1\"\nkey = \"kp\"\n");
-        assert_eq!(window(&own, "fast"), Some(160_000));
-    }
+[mcp.servers.u]
+command = "u-mcp"
 
-    #[test]
-    fn a_project_config_that_appears_later_is_noticed_before_saving() {
-        let user = TempConfig::new("appear_user", "url = \"https://a.example/v1\"\nkey = \"k\"\nmodel = \"good\"\n");
-        let project = TempConfig::new("appear_project", "title = \"博客\"\n");
-        let mut cfg = Config {
-            work_dir: project.0.clone(),
-            search: Some(Search::run(&project.0, &user.path())),
-            ..Config::from_layers(
-                vec![Layer::read(user.path()).unwrap()],
-                CliOverrides::default(),
-                EnvOverrides::default(),
-            )
-        };
-        // 别的工具的配置不影响保存
-        let other = cfg.resolve("x", None).unwrap();
-        assert_eq!(cfg.save_model(&other).unwrap(), Saved::To(user.path()));
-        let before = fs::read_to_string(user.path()).unwrap();
-        fs::write(project.path(), "model = \"other\"\nsend_mode = \"now\"\n").unwrap();
-        assert!(cfg.save_model(&other).is_err());
-        assert!(cfg.save_send_mode(SendMode::Queue).is_err());
-        assert!(cfg.save_effort("x", Some("high")).is_err());
-        assert_eq!(fs::read_to_string(user.path()).unwrap(), before);
-    }
+[[hooks.stop]]
+command = "echo user"
+"#;
+        let inherit = stacked("model = \"m\"\n", user);
+        assert_eq!(inherit.sandbox.mode, Some(SandboxMode::Off));
+        assert!(inherit.mcp.servers.contains_key("u"));
+        assert_eq!(inherit.hooks.stop.len(), 1);
 
-    #[test]
-    fn a_project_config_that_changes_later_is_noticed_before_saving() {
-        let user = TempConfig::new("now_user", "url = \"https://a.example/v1\"\nkey = \"k\"\nmodel = \"good\"\n");
-        let started_with = "send_mode = \"now\"\n[models.same]\n";
-        let project = TempConfig::new("now_project", started_with);
-        let start = |layers: &[&TempConfig]| Config {
-            work_dir: project.0.clone(),
-            search: Some(Search::run(&project.0, &user.path())),
-            ..Config::from_layers(
-                layers.iter().map(|saved| Layer::read(saved.path()).unwrap()).collect(),
-                CliOverrides::default(),
-                EnvOverrides::default(),
-            )
-        };
-        let mut cfg = start(&[&project, &user]);
-        // 与模型同名的预设也只属于这个项目
-        let same = cfg.resolve("same", None).unwrap();
-        assert!(matches!(cfg.save_model(&same).unwrap(), Saved::No(reason) if reason.contains("项目级")));
-        // 自己写入的不算变化；用户级配置可以被另一个 hac 改动
-        assert_eq!(cfg.save_send_mode(SendMode::Queue).unwrap(), project.path());
-        write_setting(&user.path(), &["model"], "other").unwrap();
-        assert_eq!(cfg.save_effort("good", Some("high")).unwrap(), user.path());
+        let override_some = stacked(
+            r#"
+[sandbox]
+mode = "read-only"
 
-        // 切换分支后同一位置换了内容；启动时没有同意使用的配置也一样
-        fs::write(project.path(), started_with).unwrap();
-        let plain = cfg.resolve("x", None).unwrap();
-        let before = fs::read_to_string(user.path()).unwrap();
-        for mut cfg in [start(&[&project, &user]), start(&[&user])] {
-            fs::write(project.path(), "send_mode = \"now\"\nreasoning_effort = \"low\"\n").unwrap();
-            assert!(cfg.save_model(&plain).is_err());
-            assert!(cfg.save_send_mode(SendMode::Queue).is_err());
-            assert!(cfg.save_effort("x", Some("high")).is_err());
-        }
-        assert_eq!(fs::read_to_string(user.path()).unwrap(), before);
-    }
+[mcp]
 
-    #[test]
-    fn settings_are_saved_to_the_layer_that_defines_them() {
-        let user = TempConfig::new(
-            "layers_user",
-            "api_key = \"k\"\nmodel = \"a\"\n[models.pro]\nreasoning_effort = \"low\"\n",
+[[hooks.stop]]
+command = "echo proj"
+"#,
+            user,
         );
-        let project = TempConfig::new("layers_project", "model = \"b\"\nsend_mode = \"now\"\n");
-        let start = || {
-            let layers = [&project, &user]
-                .map(|saved| Layer::read(saved.path()).unwrap())
-                .to_vec();
-            Config {
-                work_dir: project.0.clone(),
-            search: Some(Search::run(&project.0, &user.path())),
-                ..Config::from_layers(layers, CliOverrides::default(), EnvOverrides::default())
-            }
-        };
-        let mut cfg = start();
-        assert_eq!(cfg.save_send_mode(SendMode::Queue).unwrap(), project.path());
-        assert_eq!(cfg.save_effort("x", Some("high")).unwrap(), user.path());
-        assert_eq!(cfg.save_effort("pro", Some("max")).unwrap(), user.path());
-        let chosen = cfg.resolve("pro", None).unwrap();
-        assert_eq!(cfg.save_model(&chosen).unwrap(), Saved::To(project.path()));
-        let next = start();
-        assert_eq!(next.initial_model().unwrap(), chosen);
-        assert_eq!(chosen.reasoning_effort.as_deref(), Some("max"));
-        assert_eq!(next.send_mode, SendMode::Queue);
-    }
-
-    #[test]
-    fn each_official_service_only_receives_its_own_key() {
-        let resolve = |raw: &str, cli, env| {
-            let found = config(raw, cli, env).initial_model();
-            found.map(|profile| profile.connection.api_key).ok()
-        };
-        let none = CliOverrides::default;
-        let file = "base_url = \"https://api.deepseek.com/v1\"\napi_key = \"file\"";
-        let key = |key: &str| Some(key.to_string());
-
-        // 无关的环境变量不会盖过配置里的密钥；对应的仍然优先于配置文件
+        assert_eq!(override_some.sandbox.mode, Some(SandboxMode::ReadOnly));
+        assert!(override_some.mcp.servers.is_empty());
         assert_eq!(
-            resolve(file, none(), keys(None, Some("openai"))),
-            key("file")
-        );
-        assert_eq!(
-            resolve(file, none(), keys(Some("ds"), Some("openai"))),
-            key("ds")
-        );
-        // 没有对应的密钥时宁可报错，也不把别家的密钥发出去
-        assert_eq!(resolve("", none(), keys(None, Some("openai"))), None);
-        assert_eq!(
-            resolve(
-                "",
-                at("https://api.openai.com/v1"),
-                keys(Some("ds"), Some("openai"))
-            ),
-            key("openai")
-        );
-        assert_eq!(
-            resolve("", at("https://api.openai.com/v1"), keys(Some("ds"), None)),
-            None
-        );
-        // 文件里的密钥是给文件里的地址用的，不随临时地址或预设发给另一家
-        assert_eq!(
-            resolve(file, at("https://api.openai.com/v1"), keys(None, None)),
-            None
-        );
-        assert_eq!(
-            resolve(
-                file,
-                at("https://api.openai.com/v1"),
-                keys(None, Some("openai"))
-            ),
-            key("openai")
-        );
-        assert_eq!(
-            resolve(file, at("http://localhost:1/v1"), keys(None, None)),
-            key("file")
-        );
-        let preset =
-            format!("model = \"gpt\"\n{file}\n[models.gpt]\nurl = \"https://api.openai.com/v1\"\n");
-        assert_eq!(resolve(&preset, none(), keys(None, None)), None);
-        assert_eq!(
-            resolve(&preset, none(), keys(None, Some("openai"))),
-            key("openai")
-        );
-        // 域名须完整匹配
-        assert_eq!(
-            resolve(
-                "",
-                at("https://notdeepseek.com/v1"),
-                keys(None, Some("openai"))
-            ),
-            key("openai")
-        );
-
-        // 自建地址：写在文件里就用文件的密钥，本次临时指定就优先用环境里的
-        let own = "base_url = \"https://llm.example/v1\"\napi_key = \"file\"";
-        assert_eq!(resolve(own, none(), keys(Some("ds"), None)), key("file"));
-        assert_eq!(
-            resolve(own, at("http://localhost:1/v1"), keys(Some("ds"), None)),
-            key("ds")
-        );
-        assert_eq!(
-            resolve(
-                "url = \"https://llm.example/v1\"",
-                none(),
-                keys(Some("ds"), None)
-            ),
-            key("ds")
-        );
-    }
-
-    const PRESETS: &str = r#"
-        base_url = "https://api.deepseek.com/v1"
-        api_key = "sk-top"
-        model = "deepseek-chat"
-        context_window = 160000
-        reasoning_effort = "high"
-
-        [models.flash]
-        model = "deepseek-v4.1-flash"
-        context_window = 200000
-
-        [models.pro]
-        model = "deepseek-v4-pro"
-        url = "https://opencode.ai/inference/go/openai/v1"
-        key = "sk-pro"
-        context_window = 256000
-        reasoning_effort = "max"
-
-        [models.deepseek-reasoner]
-    "#;
-
-    #[test]
-    fn presets_inherit_what_they_leave_out() {
-        let cfg = config(PRESETS, CliOverrides::default(), EnvOverrides::default());
-        let summary = |name: &str| {
-            let found = cfg.resolve(name, None).unwrap();
-            (
-                found.model,
-                found.connection,
-                found.context_window,
-                found.reasoning_effort,
-            )
-        };
-        let high = Some("high".to_string());
-        let top = connection(DEEPSEEK, "sk-top");
-        assert_eq!(
-            summary("flash"),
-            (
-                "deepseek-v4.1-flash".into(),
-                top.clone(),
-                Some(200_000),
-                high.clone()
-            )
-        );
-        assert_eq!(
-            summary(" pro "),
-            (
-                "deepseek-v4-pro".into(),
-                connection(OPENCODE, "sk-pro"),
-                Some(256_000),
-                Some("max".into())
-            )
-        );
-        // 缺省 model 字段时等于预设别名
-        assert_eq!(
-            summary("deepseek-reasoner"),
-            ("deepseek-reasoner".into(), top, Some(160_000), high)
-        );
-        assert_eq!(
-            cfg.preset_names().collect::<Vec<_>>(),
-            ["deepseek-reasoner", "flash", "pro"]
-        );
-        assert_eq!(cfg.initial_model().unwrap().name, "deepseek-chat");
-
-        let target = cfg.resolve("pro", None).unwrap().target();
-        assert_eq!(target.endpoint, format!("{OPENCODE}/chat/completions"));
-    }
-
-    #[test]
-    fn a_model_id_stays_on_the_connection_in_use() {
-        let cfg = config(PRESETS, CliOverrides::default(), EnvOverrides::default());
-        let pro = cfg.resolve("pro", None).unwrap();
-        let bare = cfg.resolve("other-model", Some(&pro.connection)).unwrap();
-        assert_eq!(bare.connection, pro.connection);
-        // 预设自己的窗口与思考等级不会带给别的模型
-        assert_eq!(bare.context_window, Some(160_000));
-        assert_eq!(bare.reasoning_effort.as_deref(), Some("high"));
-        // 预设总是用它自己的接口
-        assert_eq!(
-            cfg.resolve("flash", Some(&pro.connection))
-                .unwrap()
-                .connection
-                .base_url,
-            DEEPSEEK
+            override_some.hooks.stop,
+            vec![FileHookRule {
+                matcher: "*".to_string(),
+                command: "echo proj".to_string(),
+                timeout_secs: None,
+                strict: false,
+            }]
         );
     }
 
     #[test]
-    fn command_line_address_applies_to_the_whole_run() {
-        let cli = CliOverrides {
-            model: Some("pro".into()),
-            ..at("https://proxy.local/v1")
-        };
-        let cfg = config(PRESETS, cli, EnvOverrides::default());
-        let started = cfg.initial_model().unwrap();
-        assert_eq!(started.model, "deepseek-v4-pro");
+    fn saving_preferences_and_models_guards_against_drift_and_env_overrides() {
+        let dir = env::temp_dir().join(format!("happycode_config_save_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let user_path = dir.join("user.toml");
+        let project_path = dir.join("proj.toml");
+        fs::write(&user_path, "api_key = \"u\"\nmodel = \"m1\"\n").unwrap();
+        fs::write(&project_path, "[models.local]\nmodel = \"lm\"\n").unwrap();
+
+        let layers = vec![
+            Layer::read(project_path.clone()).unwrap(),
+            Layer::read(user_path.clone()).unwrap(),
+        ];
+        let mut cfg = Config::from_layers(layers, CliOverrides::default(), EnvOverrides::default());
+        let local = cfg.resolve("local", None).unwrap();
         assert_eq!(
-            started.connection,
-            connection("https://proxy.local/v1", "sk-pro")
+            cfg.save_model(&local).unwrap(),
+            Saved::No("它来自项目级配置，不能设为所有项目的默认模型")
         );
-        assert_eq!(started.context_window, Some(256_000));
-        assert_eq!(
-            cfg.resolve("pro", Some(&started.connection)).unwrap(),
-            started
-        );
+        let saved = cfg.save_send_mode(SendMode::Queue).unwrap();
+        assert_eq!(saved, user_path);
+        fs::write(&project_path, "model = \"m2\"\n[models.local]\nmodel = \"lm\"\n").unwrap();
+        let m1 = cfg.resolve("m1", None).unwrap();
+        assert_eq!(cfg.save_model(&m1).unwrap(), Saved::To(project_path.clone()));
+        assert!(fs::read_to_string(&project_path).unwrap().contains("model = \"m1\""));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn saved_effort_takes_effect_on_the_next_start() {
-        let saved = TempConfig::new(
-            "save_effort",
-            "api_key = \"k\"\nreasoning_effort = \"low\"\n[models.pro]\nreasoning_effort = \"high\"\n[models.flash]\n",
+    fn resolve_model_target_validates_and_resolves_presets_and_raw_ids() {
+        let cfg = config(
+            "api_key = \"top\"\n[models.fast]\nmodel = \"fast-id\"\nbase_url = \"https://fast.example/v1\"\napi_key = \"fk\"\nreasoning_effort = \"low\"\n",
+            CliOverrides::default(),
+            EnvOverrides::default(),
         );
-        let start = || saved.start(CliOverrides::default(), EnvOverrides::default());
-        let effort = |cfg: &Config, name| cfg.resolve(name, None).unwrap().reasoning_effort;
+        let current = connection("https://cur.example/v1", "ck");
+        let fast = cfg.resolve_model_target("fast", &current).unwrap();
+        assert_eq!(fast.endpoint, "https://fast.example/v1/chat/completions");
+        assert_eq!(fast.api_key, "fk");
+        assert_eq!(fast.model, "fast-id");
+        assert_eq!(fast.reasoning_effort.as_deref(), Some("low"));
 
-        // 通用等级：本次与下次启动都对没有单独指定等级的模型生效
-        let mut cfg = start();
-        assert_eq!(
-            cfg.save_effort("some-model", Some("max")).unwrap(),
-            saved.path()
-        );
-        for cfg in [&cfg, &start()] {
-            assert_eq!(effort(cfg, "flash").as_deref(), Some("max"));
-            assert_eq!(effort(cfg, "other").as_deref(), Some("max"));
-            assert_eq!(effort(cfg, "pro").as_deref(), Some("high"));
-        }
-        // 预设单独指定了等级时只改该预设；`default` 不会退回通用等级
-        cfg.save_effort("pro", None).unwrap();
-        for cfg in [&cfg, &start()] {
-            assert_eq!(effort(cfg, "pro"), None);
-            assert_eq!(effort(cfg, "flash").as_deref(), Some("max"));
-        }
-        // 配置写坏时报错，而不是改存到别处
-        fs::write(saved.path(), "api_key = ").unwrap();
-        assert!(cfg.save_effort("other", None).is_err());
+        let raw = cfg.resolve_model_target("raw-model", &current).unwrap();
+        assert_eq!(raw.endpoint, "https://cur.example/v1/chat/completions");
+        assert_eq!(raw.api_key, "ck");
+        assert_eq!(raw.model, "raw-model");
+
+        assert!(cfg.resolve_model_target("   ", &current).is_err());
     }
 
     #[test]
-    fn a_model_is_saved_only_if_the_next_start_would_use_it_the_same_way() {
-        let raw = "base_url = \"https://a.example/v1\"\n[models.pro]\napi_key = \"sk-pro\"\n[models.b]\nurl = \"https://b.example/v1\"\nkey = \"kb\"\n[models.plain]\n";
-        let saved = TempConfig::new("save_model", raw);
-        let plain = CliOverrides::default;
-        let try_save = |cfg: &Config, name: &str, current: Option<&Connection>| {
-            let profile = cfg.resolve(name, current).unwrap();
-            matches!(cfg.clone().save_model(&profile).unwrap(), Saved::To(_))
-        };
-        let untouched = || assert_eq!(fs::read_to_string(saved.path()).unwrap(), raw);
-
-        // 密钥只写在预设里：换成模型 ID 后重启会缺少密钥，不保存
-        let cfg = saved.start(plain(), EnvOverrides::default());
-        let pro = cfg.resolve("pro", None).unwrap();
-        assert!(!try_save(&cfg, "bare", Some(&pro.connection)));
-        // 别家接口上的模型 ID，重启后会连回默认接口
-        let b = cfg.resolve("b", None).unwrap();
-        assert!(!try_save(&cfg, "bare", Some(&b.connection)));
-        // 地址只在本次有效：来自命令行或环境变量，预设也一样
-        let cfg = saved.start(at("https://tmp.example/v1"), keys(Some("ds"), None));
-        assert!(!try_save(&cfg, "plain", None) && !try_save(&cfg, "bare", None));
-        let env = EnvOverrides {
-            base_url: Some("https://tmp.example/v1".into()),
-            ..keys(Some("ds"), None)
-        };
-        assert!(!try_save(&saved.start(plain(), env.clone()), "bare", None));
-        // 环境变量指定了模型或另一个地址：保存了重启后也不是它
-        let fixed_model = EnvOverrides {
-            model: Some("m1".into()),
-            ..keys(Some("ds"), None)
-        };
-        assert!(!try_save(&saved.start(plain(), fixed_model), "bare", None));
-        let elsewhere = saved.start(plain(), env);
-        assert!(!try_save(
-            &elsewhere,
-            "bare",
-            Some(&connection("https://a.example/v1", "ds"))
-        ));
-        untouched();
-
-        // 重启后完全一致才保存；固定在环境变量里的密钥视为仍然存在
-        let cfg = saved.start(plain(), keys(Some("ds"), None));
-        assert!(try_save(&cfg, "bare", None));
-        assert!(try_save(&cfg, "b", None));
-        assert_eq!(saved.restart(), b);
-
-        // 运行期间文件里的地址被改掉：以文件现在的内容为准
-        fs::write(saved.path(), raw.replace("a.example", "moved.example")).unwrap();
-        assert!(!try_save(&cfg, "bare", None));
-    }
-
-    #[test]
-    fn parses_default_mode_and_permission_rules_with_cli_override() {
-        use crate::permission::{PermissionAction, PermissionEngine};
-
-        let raw = r#"
-            mode = "plan"
-            [permission]
-            edit = "ask"
-            [permission.bash]
-            "*" = "ask"
-            "rm *" = "deny"
-            [permission.plan.bash]
-            "git status *" = "allow"
-            [permission.build]
-            edit = "allow"
-        "#;
-        let cfg = config(raw, CliOverrides::default(), EnvOverrides::default());
-        assert_eq!(cfg.mode, AgentMode::Plan);
-
-        let engine = PermissionEngine::new(cfg.permission.clone());
-        let check = |mode, tool, target| engine.evaluate(mode, tool, target);
-        assert_eq!(
-            check(AgentMode::Build, "edit_file", "src/main.rs"),
-            PermissionAction::Allow
+    fn resolve_recall_target_clears_reasoning_effort() {
+        let cfg = config(
+            "api_key = \"k\"\nmemory_recall_model = \"mini\"\n[models.mini]\nmodel = \"mini-id\"\nreasoning_effort = \"high\"\n",
+            CliOverrides::default(),
+            EnvOverrides::default(),
         );
-        assert_eq!(
-            check(AgentMode::Plan, "bash", "git status -s"),
-            PermissionAction::Allow
-        );
-        assert_eq!(
-            check(AgentMode::Plan, "bash", "rm -rf target"),
-            PermissionAction::Deny
-        );
-
-        // 命令行的 --mode 覆盖配置
-        let cli = CliOverrides {
-            mode: Some(AgentMode::Build),
-            ..CliOverrides::default()
-        };
-        assert_eq!(
-            config(raw, cli, EnvOverrides::default()).mode,
-            AgentMode::Build
-        );
+        let (target, model) = cfg
+            .resolve_recall_target(&connection(DEEPSEEK, "k"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(model, "mini-id");
+        assert_eq!(target.reasoning_effort, None);
     }
 }

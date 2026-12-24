@@ -17,7 +17,7 @@ pub const REASONING_EFFORTS: [(&str, &str); 8] = [
     ("ultra", "超深入"),
 ];
 
-/// 各厂商官方接口支持的思考等级（整理自 https://models.dev，2026-12）；等级为空表示不可调
+/// 各厂商官方接口支持的思考等级（整理自 <https://models.dev>，2026-12）；等级为空表示不可调
 const BUILTIN: [(&[&str], &[&str]); 15] = [
     (
         &["low", "high", "max"],

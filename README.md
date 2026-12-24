@@ -109,3 +109,22 @@ git diff | hac -p "检查有没有 bug"   # 管道输入单次执行
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+### 最近一次集成验收凭据（`gap2-u7`）
+
+- 实测代码基线提交：`3f01147be2bc5575b5c21333286e7379d266702f`（已包含 `gap2-u1`..`gap2-u6` 全部变更及 `gap2-u7` 清理的 6 处临时 `#[cfg_attr(not(test), allow(dead_code))]`；相对该提交仅更新本节文档记录，未修改任何源码或 `Cargo.toml`，未提交构建产物）
+- 工具链与平台：`rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)` / `clippy 0.1.100 (20ddd01716 2026-11-25)`（`aarch64-apple-darwin`）
+- 验收命令实跑结果：
+  - `cargo clippy --all-targets -- -D warnings` → exit `0`（0 warnings，0 errors，`Finished dev profile [unoptimized + debuginfo] target(s) in 0.26s`）
+  - `cargo doc --no-deps` → exit `0`（0 warnings，0 errors，`Finished dev profile [unoptimized + debuginfo] target(s) in 1.56s`）
+  - `cargo test --no-fail-fast` → exit `0`（`test result: ok. 450 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.93s`）
+- 静态核查：全部 38 个 `src/**/*.rs` 文件四层单向依赖 `0` 跨层反向依赖（仅存在既有能力层同层引用 `llm <-> models`）、源码 `0` `unsafe` 代码块（仅注释说明、测试文案、标识符与 `src/sandbox.rs` 的 `#![forbid(unsafe_code)]`）、`0` `#[ignore]` 回归用例
+- 第 2 轮终验 8 项 P0/P1 阻断缺陷对应自动化回归用例（均已在上述 `450 passed` 中核验 `... ok`，共 27 项）：
+  1. Shell ANSI-C 引号与未闭合引号 fail-closed：`permission::tests::{ansi_c_quotes_and_unclosed_quotes_prevent_shell_bypass,word_start_comments_do_not_swallow_newlines_or_bypass_policies}`
+  2. 无害重定向严格边界校验：`permission::tests::benign_redirect_enforces_adjacent_ampersand_and_token_boundaries`
+  3. 跨平台大小写不敏感凭据与 `.git` 防护：`tools::tests::blocks_secret_and_git_variants_case_insensitively_across_tools`
+  4. Checkpoint 元数据缓存与 `PreRewind` 强制实盘哈希：`checkpoint::tests::{pre_rewind_bypasses_stat_cache_for_same_mtime_same_len_in_place_edit,stat_cache_invalidates_on_preserve_mtime_replace_and_rewind_restores}`
+  5. Session `.jsonl` 崩溃残行截断与换行自愈：`session::tests::{heals_torn_json_tail_and_allows_subsequent_appends,heals_torn_utf8_multibyte_tail_and_preserves_visibility_before_repair,appends_missing_trailing_newline_on_last_valid_entry,rejects_middle_corrupt_line_and_missing_meta_without_mutating_file,concurrent_recovery_and_append_are_serialized_without_losing_messages,concurrent_summary_and_structural_version_wait_for_exclusive_repair_lock}`
+  6. 项目级工作流 `TrustStore` 门禁：`workflow::tests::{project_workflows_require_trust_gate_and_reapprove_on_change,workflow_preview_sanitizes_control_chars_secrets_and_warns_on_gate_removal_or_skip,user_level_dev_workflow_overrides_builtin_without_trust_prompt,long_preceding_workflows_cannot_hide_dev_override_or_gate_weakening,preview_redacts_secrets_in_rel_path_and_role_and_bounds_long_role,preview_strictly_respects_byte_limit_for_many_stages_files_and_tight_remainders,massive_user_ci_gate_warning_cannot_hide_effective_builtin_dev_override}`、`tests::workflow_trust_policy_fail_closed_and_persists_approval`
+  7. 内存 `Config` 激活模型与思考等级单一真值源：`config::tests::{apply_active_model_syncs_provider_routing_and_guards_save_model,set_effort_syncs_reasoning_effort_only_for_active_model_name}`、`tests::apply_model_switch_syncs_config_across_providers_and_guards_save_model`
+  8. Worktree 跨会话孤儿回收与工作流 `MainTurn` 收件箱隔离：`worktree::tests::reclaim_orphans_under_root_reclaims_dead_history_and_enforces_boundaries`、`agent::tests::{clear_history_releases_old_worktrees_and_reclaims_cross_session_orphans,run_turn_isolated_preserves_inbox_and_run_turn_consumes_it}`、`tests::workflow_op_isolates_inbox_and_restores_draft_on_gate_pause`

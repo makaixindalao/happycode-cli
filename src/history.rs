@@ -3,7 +3,10 @@
 //! 历史以「一步」为单位增长：模型的一次回复，连同它发起的全部工具结果。
 //! - 一步提交后就是既成事实（文件可能已经改了），不再撤销；
 //! - 用户的内容得到回复之前只是「待答复」，本轮中断或失败时撤回，既不留给下一轮，也不写入文件。
+//! - 支持 Checkpoint 对齐（`settled_len` / `active_messages_slice` / `rewind_to` / `structural_version`）
+//!   与上下文超限重试的内存级回滚（`truncate_to`）。
 
+use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -18,7 +21,7 @@ const LOST_RESULT: &str =
 pub struct History {
     /// 第一条总是系统提示词，末尾是待答复的用户内容
     messages: Vec<Message>,
-    /// 已成定局的消息数；其后都是待答复的用户内容
+    /// 已成定局的消息数（含 index 0 的系统提示词）；其后都是待答复的用户内容
     settled: usize,
     /// 大段粘贴的归档位置，按消息下标索引
     pastes: HashMap<usize, PathBuf>,
@@ -48,6 +51,28 @@ impl History {
     /// 发给模型的全部消息
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// 消息总数（包含 index 0 的系统提示词）
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// 不含 System Prompt 的已定局消息条数，供 Checkpoint 绑定与 `/rewind` 对齐使用
+    pub fn settled_len(&self) -> usize {
+        self.settled.saturating_sub(1)
+    }
+
+    /// 截取前 `keep_settled` 条已定局活跃消息（不含 System Prompt），供 `/fork` 克隆会话历史
+    pub fn active_messages_slice(&self, keep_settled: usize) -> Vec<Message> {
+        let keep = keep_settled.min(self.settled_len());
+        self.messages[1..1 + keep].to_vec()
     }
 
     pub fn set_system(&mut self, system: Message) {
@@ -94,6 +119,45 @@ impl History {
         self.pastes.retain(|&at, _| at < settled);
     }
 
+    /// 将对话历史回退至 `keep_settled` 条活跃消息：
+    /// 先补写未落盘记录并向 `SessionStore` 追加 `SessionEntry::Rewind`（失败时不改动内存），
+    /// 再截断内存消息与粘贴引用。
+    pub fn rewind_to(
+        &mut self,
+        keep_settled: usize,
+        checkpoint_id: Option<String>,
+    ) -> Result<usize> {
+        self.save();
+        if !self.unsaved.is_empty() {
+            let reason = self
+                .save_error
+                .as_ref()
+                .map_or_else(|| "存在未落盘记录".to_string(), |err| format!("{err:#}"));
+            bail!("无法回退会话：此前有记录尚未写入磁盘（{reason}）");
+        }
+        let keep = keep_settled.min(self.settled_len());
+        if let Some(store) = &mut self.store {
+            store.append_rewind(keep, checkpoint_id)?;
+        }
+        let target_len = 1 + keep;
+        self.messages.truncate(target_len);
+        self.settled = target_len;
+        self.pastes.retain(|&at, _| at < target_len);
+        self.compact_floor = 0;
+        Ok(keep)
+    }
+
+    /// 清空活跃历史并切换至新的会话存储（保留 System Prompt 槽位）
+    pub fn clear(&mut self, new_store: Option<SessionStore>) {
+        self.messages.truncate(1);
+        self.settled = 1;
+        self.pastes.clear();
+        self.unsaved.clear();
+        self.save_error = None;
+        self.compact_floor = 0;
+        self.store = new_store;
+    }
+
     /// 定局的最后一条是工具结果，说明任务还没做完
     pub fn ends_with_tool_result(&self) -> bool {
         self.messages[..self.settled]
@@ -102,7 +166,11 @@ impl History {
     }
 
     pub fn prune_tool_outputs(&mut self) -> PruneStats {
-        compact::prune_old_tool_outputs(&mut self.messages, compact::PROTECT_RECENT_TOOL_TOKENS)
+        self.prune_tool_outputs_with_budget(compact::PROTECT_RECENT_TOOL_TOKENS)
+    }
+
+    pub fn prune_tool_outputs_with_budget(&mut self, protect_recent_tokens: u64) -> PruneStats {
+        compact::prune_old_tool_outputs(&mut self.messages, protect_recent_tokens)
     }
 
     /// 可以参与压缩的消息：已成定局的，外加第一条待答复的内容作为切分边界
@@ -126,7 +194,7 @@ impl History {
             .collect();
         let kept_messages: Vec<Message> =
             kept.iter().map(|&at| self.messages[at].clone()).collect();
-        let kept_settled = plan.carried.len() + self.settled - cut;
+        let kept_settled = plan.carried.len() + self.settled.saturating_sub(cut);
         self.unsaved
             .push(SessionEntry::Compaction(Box::new(CompactionRecord {
                 summary_message: result.summary_message.clone(),
@@ -175,6 +243,14 @@ impl History {
     /// 会话没能存入文件时的原因
     pub fn save_error(&self) -> Option<&anyhow::Error> {
         self.save_error.as_ref()
+    }
+
+    /// 读取持久化会话 `.jsonl` 的当前结构变更版本（未启用持久化时返回 `Ok(None)`）
+    pub fn structural_version(&self) -> Result<Option<u64>> {
+        self.store
+            .as_ref()
+            .map(SessionStore::structural_version)
+            .transpose()
     }
 }
 
@@ -287,6 +363,26 @@ mod tests {
         assert_eq!(outline(history.messages()), ["sys", "问题二", "calls", "a"]);
         drop(history);
         assert_eq!(saved.reload(), ["问题二", "calls", "a"]);
+    }
+
+    #[test]
+    fn rewind_to_truncates_memory_and_appends_rewind_entry_for_replay() {
+        let saved = Saved::new("rewind");
+        let mut history = saved.create();
+        history.ask("u1".into(), None);
+        history.commit(vec![Message::assistant("a1")]);
+        history.ask("u2".into(), Some("/p".into()));
+        history.commit(vec![Message::assistant("a2")]);
+        assert_eq!(history.settled_len(), 4);
+        assert_eq!(history.active_messages_slice(2).len(), 2);
+
+        let kept = history.rewind_to(2, Some("cp-0001".into())).unwrap();
+        assert_eq!(kept, 2);
+        assert_eq!(history.settled_len(), 2);
+        assert!(history.pastes().is_empty());
+        assert_eq!(history.structural_version().unwrap(), Some(1));
+        drop(history);
+        assert_eq!(saved.reload(), ["u1", "a1"]);
     }
 
     #[test]
