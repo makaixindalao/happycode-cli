@@ -1797,10 +1797,11 @@ async fn execute_subagent_tool<C: LlmClient>(
         };
     }
 
-    // 5. 解析权限目标
-    let target = match resolve_any_tool_target(&ctx.tools, tool_name, args) {
-        TargetResolution::Target(t) => t,
-        TargetResolution::ImmediateError(err) => {
+    // 5. 统一解析并校验权限目标与 MCP 服务器名（单一真值源，防非对象参数绕过）
+    let (target, mcp_server) = match resolve_any_tool_call(&ctx.tools, tool_name, args) {
+        Ok(ResolvedToolCall::Mcp { target, server }) => (target, server),
+        Ok(ResolvedToolCall::Regular { target }) => (target, None),
+        Err(err) => {
             return ToolExecResult {
                 output: err,
                 post_hook_blocked: None,
@@ -1809,29 +1810,17 @@ async fn execute_subagent_tool<C: LlmClient>(
     };
 
     // 6. 物理隔离 worktree 模式下禁止任何可能启动外部工作目录 MCP 服务器的元工具调用
-    //    （无 server 参数的 mcp_list_tools 仅返回静态概览，零子进程启动，允许保留）
+    //    （仅确认未指定 server 的静态 mcp_list_tools 概览免除目录检查）
     if let Some(wt_root) = &ctx.worktree_root
-        && matches!(tool_name, "mcp_list_tools" | "mcp_tool_schema" | "mcp_call")
+        && let Some(server) = mcp_server.as_deref()
+        && !ctx.mcp.server_cwd_within(server, wt_root)
     {
-        let server_opt = serde_json::from_str::<Value>(args)
-            .ok()
-            .and_then(|v| {
-                v.get("server")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-        if let Some(server) = server_opt
-            && !ctx.mcp.server_cwd_within(&server, wt_root)
-        {
-            return ToolExecResult {
-                output: format!(
-                    "Error: MCP 服务器 `{server}` 的工作目录不在隔离 worktree 内，禁止在 worktree 隔离模式下执行 `{tool_name}`。"
-                ),
-                post_hook_blocked: None,
-            };
-        }
+        return ToolExecResult {
+            output: format!(
+                "Error: MCP 服务器 `{server}` 的工作目录不在隔离 worktree 内，禁止在 worktree 隔离模式下执行 `{tool_name}`。"
+            ),
+            post_hook_blocked: None,
+        };
     }
 
     // 7. 在主代理 parent_mode 下做权限裁决（含 owned_paths 硬拦截）
@@ -2051,78 +2040,100 @@ fn is_owned_paths_safe_tool(name: &str) -> bool {
     ToolBox::is_parallel_safe_read_tool(name) || matches!(name, "write_file" | "edit_file")
 }
 
-fn resolve_any_tool_target(
+enum ResolvedToolCall {
+    Mcp {
+        target: String,
+        server: Option<String>,
+    },
+    Regular {
+        target: String,
+    },
+}
+
+fn parse_mcp_meta_args(
+    tool_name: &str,
+    arguments_json: &str,
+) -> std::result::Result<(String, Option<String>), String> {
+    if tool_name == "mcp_list_tools" {
+        if arguments_json.trim().is_empty() {
+            return Ok(("all".to_string(), None));
+        }
+        let val: Value = serde_json::from_str(arguments_json)
+            .map_err(|err| format!("Error: mcp_list_tools 参数 JSON 格式无效: {err}"))?;
+        let Some(obj) = val.as_object() else {
+            return Err("Error: mcp_list_tools 参数必须为 JSON 对象".to_string());
+        };
+        let server = match obj.get("server") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Some(_) => {
+                return Err("Error: mcp_list_tools 的 server 字段必须为字符串".to_string());
+            }
+        };
+        let target = server.clone().unwrap_or_else(|| "all".to_string());
+        return Ok((target, server));
+    }
+
+    let val: Value = serde_json::from_str(arguments_json)
+        .map_err(|err| format!("Error: {tool_name} 参数 JSON 格式无效: {err}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!("Error: {tool_name} 参数必须为 JSON 对象"));
+    };
+    let Some(server) = obj
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(format!("Error: {tool_name} 缺少必填字段 server"));
+    };
+    let Some(tool) = obj
+        .get("tool")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(format!("Error: {tool_name} 缺少必填字段 tool"));
+    };
+    Ok((format!("{server}__{tool}"), Some(server.to_string())))
+}
+
+fn resolve_any_tool_call(
     tools: &ToolBox,
     tool_name: &str,
     arguments_json: &str,
-) -> TargetResolution {
+) -> std::result::Result<ResolvedToolCall, String> {
     match tool_name {
         "load_skill" => {
-            let val: Value = match serde_json::from_str(arguments_json) {
-                Ok(v) => v,
-                Err(err) => {
-                    return TargetResolution::ImmediateError(format!(
-                        "Error: load_skill 参数 JSON 格式无效: {err}"
-                    ));
-                }
-            };
+            let val: Value = serde_json::from_str(arguments_json)
+                .map_err(|err| format!("Error: load_skill 参数 JSON 格式无效: {err}"))?;
             let Some(name) = val
                 .get("name")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return TargetResolution::ImmediateError(
-                    "Error: load_skill 缺少必填字段 name".to_string(),
-                );
+                return Err("Error: load_skill 缺少必填字段 name".to_string());
             };
-            TargetResolution::Target(name.to_string())
+            Ok(ResolvedToolCall::Regular {
+                target: name.to_string(),
+            })
         }
-        "mcp_list_tools" => {
-            let server = serde_json::from_str::<Value>(arguments_json)
-                .ok()
-                .and_then(|v| {
-                    v.get("server")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| "all".to_string());
-            TargetResolution::Target(server)
+        "mcp_list_tools" | "mcp_tool_schema" | "mcp_call" => {
+            let (target, server) = parse_mcp_meta_args(tool_name, arguments_json)?;
+            Ok(ResolvedToolCall::Mcp { target, server })
         }
-        "mcp_tool_schema" | "mcp_call" => {
-            let val: Value = match serde_json::from_str(arguments_json) {
-                Ok(v) => v,
-                Err(err) => {
-                    return TargetResolution::ImmediateError(format!(
-                        "Error: {tool_name} 参数 JSON 格式无效: {err}"
-                    ));
-                }
-            };
-            let Some(server) = val
-                .get("server")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return TargetResolution::ImmediateError(format!(
-                    "Error: {tool_name} 缺少必填字段 server"
-                ));
-            };
-            let Some(tool) = val
-                .get("tool")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return TargetResolution::ImmediateError(format!(
-                    "Error: {tool_name} 缺少必填字段 tool"
-                ));
-            };
-            TargetResolution::Target(format!("{server}__{tool}"))
-        }
-        _ => tools.resolve_permission_target(tool_name, arguments_json),
+        _ => match tools.resolve_permission_target(tool_name, arguments_json) {
+            TargetResolution::Target(target) => Ok(ResolvedToolCall::Regular { target }),
+            TargetResolution::ImmediateError(err) => Err(err),
+        },
     }
 }
 
@@ -3891,11 +3902,30 @@ mod tests {
                     "mcp_call",
                     json!({"server": "ext", "tool": "ping", "arguments": {}}),
                 )),
+                // ISS-026: 非对象 JSON 序列参数必须被统一拒绝，不得绕过目录校验启动外部服务器
+                5 => Ok(tool_call_outcome(
+                    "c6",
+                    "mcp_list_tools",
+                    json!(["ext"]),
+                )),
+                6 => Ok(tool_call_outcome(
+                    "c7",
+                    "mcp_tool_schema",
+                    json!(["ext", "ping"]),
+                )),
+                7 => Ok(tool_call_outcome(
+                    "c8",
+                    "mcp_call",
+                    json!(["ext", "ping", {}]),
+                )),
                 _ => {
                     assert!(!tool_replies[1].starts_with("Error:"), "unexpected: {}", tool_replies[1]);
                     assert!(tool_replies[2].contains("不在隔离 worktree 内"));
                     assert!(tool_replies[3].contains("不在隔离 worktree 内"));
                     assert!(tool_replies[4].contains("不在隔离 worktree 内"));
+                    assert!(tool_replies[5].contains("必须为 JSON 对象"));
+                    assert!(tool_replies[6].contains("必须为 JSON 对象"));
+                    assert!(tool_replies[7].contains("必须为 JSON 对象"));
                     Ok(final_json_outcome("done", &["nested.txt"], "ok", &[]))
                 }
             }
@@ -3925,7 +3955,7 @@ mod tests {
                 task_id: "sub_wt".into(),
                 role: "worker".into(),
                 prompt: "write inside empty_sub".into(),
-                max_steps: Some(7),
+                max_steps: Some(10),
                 isolation: AgentIsolation::Worktree,
                 owned_paths: vec![],
                 depends_on: vec![],
