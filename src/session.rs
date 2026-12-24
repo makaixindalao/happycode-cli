@@ -169,7 +169,7 @@ impl SessionStore {
         Ok((store, meta, msgs))
     }
 
-    /// 同 [`open_existing`]，额外返回回放时累计的结构变更版本（`Compaction` + `Rewind` 条数），
+    /// 同 [`Self::open_existing`]，额外返回回放时累计的结构变更版本（`Compaction` + `Rewind` 条数），
     /// 供上层校验快照绑定表是否与本次读取的历史快照严格匹配。
     pub fn open_existing_with_version(
         base_dir: PathBuf,

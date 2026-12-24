@@ -60,7 +60,6 @@ pub struct LlmTarget {
 
 /// 当前激活连接信息（供自定义子代理角色按 `[models.*]` 解析目标或复用现有连接）
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct Connection {
     pub base_url: String,
     pub api_key: String,
@@ -68,7 +67,6 @@ pub struct Connection {
     pub reasoning_effort: Option<String>,
 }
 
-#[allow(dead_code)]
 impl Connection {
     /// 拼接当前连接对应的 OpenAI 兼容 Chat Completions 接口地址
     pub fn chat_completions_url(&self) -> String {
@@ -95,13 +93,10 @@ pub struct Config {
     /// `[permission]` 细粒度权限规则配置
     pub permission: PermissionConfig,
     /// `[sandbox]` 子进程 OS 沙箱配置（项目层写明即覆盖，未写沿用用户层）
-    #[allow(dead_code)]
     pub sandbox: FileSandboxConfig,
     /// `[mcp]` 按需 stdio MCP 服务器配置（项目层写明即覆盖，未写沿用用户层）
-    #[allow(dead_code)]
     pub mcp: FileMcpConfig,
     /// `[hooks]` 生命周期钩子配置（项目层写明即覆盖，未写沿用用户层）
-    #[allow(dead_code)]
     pub hooks: FileHooksConfig,
     pub work_dir: PathBuf,
     pub config_path: Option<PathBuf>,
@@ -318,7 +313,6 @@ impl Config {
     }
 
     /// 供自定义子代理角色解析 `[models.*]` 预设；未命中预设时沿用 `current` 连接替换模型名
-    #[allow(dead_code)]
     pub fn resolve_model_target(&self, name: &str, current: &Connection) -> Result<LlmTarget> {
         let key = name.trim();
         if key.is_empty() {

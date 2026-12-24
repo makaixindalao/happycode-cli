@@ -87,7 +87,6 @@ impl FileReadTracker {
     }
 
     /// 清空全部已记录的 `(mtime_nanos, len, sha256)` 摘要
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn clear(&self) {
         self.records
             .lock()

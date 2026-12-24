@@ -56,13 +56,11 @@ impl fmt::Display for ContextLengthExceeded {
 impl std::error::Error for ContextLengthExceeded {}
 
 /// 判断错误链中是否包含上下文超限哨兵
-#[allow(dead_code)] // 由后续编排层单元接入自动压缩续跑
 pub fn is_context_length_exceeded(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ContextLengthExceeded>().is_some()
 }
 
 /// LLM 请求重试前向调用方发出的状态通知
-#[allow(dead_code)] // 由后续编排层/交互层单元读取展示
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryNotice<'a> {
     pub attempt: u32,

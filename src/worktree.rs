@@ -578,7 +578,6 @@ impl WorktreeManager {
     /// 扫描 `base_dir` 下归属记录确认属于本仓库且所属进程已明确退出的孤儿 worktree，
     /// 回收其目录、归属记录与未持有锁文件，执行 `git worktree prune` 并尝试移除空目录。
     /// 绝不触碰当前管理器活跃句柄或存活/未知 PID 状态的 worktree。
-    #[allow(dead_code)] // 由编排层启动/恢复/clear_history 流程接入
     pub fn reclaim_orphans(&self) {
         self.reclaim_orphans_with(probe_pid_state);
     }

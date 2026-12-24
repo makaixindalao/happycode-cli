@@ -155,13 +155,11 @@ impl ToolBox {
     }
 
     /// 返回当前配置的超大输出落盘目录（若已设置）
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn outputs_dir(&self) -> Option<&Path> {
         self.outputs_dir.as_deref()
     }
 
     /// 清空全部已记录的文件读取摘要（供 `/clear` 或文件回滚后重置跟踪器，避免误报外部修改）
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_read_tracker(&self) {
         self.read_tracker.clear();
     }

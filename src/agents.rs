@@ -101,7 +101,7 @@ impl AgentRoleRegistry {
 
     /// 按默认路径加载角色：`~/.happycode/agents/*.md`；
     /// 项目级 `.happycode/agents/*.md` 默认 fail-closed 跳过，需通过 [`Self::load_with_trust`] 审批加载。
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(work_dir: &Path) -> Self {
         Self::load_with_trust(work_dir, |_| false)
     }
