@@ -286,7 +286,9 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             reasoning_effort: current_effort.clone(),
             used_tokens: agent.estimated_context_tokens(),
             context_window: agent.context_window(),
+            cache_hit_pct: None,
             mode: agent.mode(),
+            active_progress: None,
             work_dir: work_dir.clone(),
         };
         let queued = inbox.pop_front();
