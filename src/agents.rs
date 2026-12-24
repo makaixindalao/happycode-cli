@@ -473,16 +473,14 @@ static INLINE_KEY_SEP_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("INLINE_KEY_SEP_RE 必须为合法正则")
 });
 
-static SENSITIVE_VAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"^(?:\\"(?:\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|(?:[Bb]earer|[Bb]asic|[Dd]igest|[Tt]oken|[Aa]pi[Kk]ey)\s+[^\s"',;)]+|[^\s"',;)]+)"#,
-    )
-    .expect("SENSITIVE_VAL_RE 必须为合法正则")
+static KNOWN_AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)^(bearer|basic|digest|token|apikey)(\s+)"#)
+        .expect("KNOWN_AUTH_SCHEME_RE 必须为合法正则")
 });
 
-static AUTH_SCHEME_VAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^([A-Za-z0-9-]+)(\s+)([^\s"',;)]+)"#)
-        .expect("AUTH_SCHEME_VAL_RE 必须为合法正则")
+static SENSITIVE_ATOM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:\\"(?:\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^\s"',;)]+)"#)
+        .expect("SENSITIVE_ATOM_RE 必须为合法正则")
 });
 
 static BEARER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -496,6 +494,50 @@ fn looks_like_auth_header_key(key: &str) -> bool {
         "authorization" | "proxy-authorization" | "auth_header" | "auth-header"
     ) || lower.ends_with("_authorization")
         || lower.ends_with("-authorization")
+}
+
+fn mask_sensitive_atom(tail: &str) -> Option<(&'static str, usize, bool)> {
+    if let Some(m) = SENSITIVE_ATOM_RE.find(tail) {
+        let val = m.as_str();
+        let masked = if val.starts_with("\\\"") && val.ends_with("\\\"") && val.len() >= 4 {
+            "\\\"***\\\""
+        } else if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+            "\"***\""
+        } else if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
+            "'***'"
+        } else {
+            "***"
+        };
+        return Some((masked, m.end(), false));
+    }
+    if tail.starts_with("\\\"") {
+        return Some(("\\\"***", tail.len(), true));
+    }
+    if tail.starts_with('"') {
+        return Some(("\"***", tail.len(), true));
+    }
+    if tail.starts_with('\'') {
+        return Some(("'***", tail.len(), true));
+    }
+    None
+}
+
+fn starts_with_unknown_auth_cred(tail: &str) -> bool {
+    if tail.starts_with("\\\"") || tail.starts_with('"') || tail.starts_with('\'') {
+        return true;
+    }
+    let Some(first) = tail.bytes().next() else {
+        return false;
+    };
+    let is_cred_byte = first.is_ascii_alphanumeric()
+        || matches!(first, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-');
+    if !is_cred_byte {
+        return false;
+    }
+    // 遇到紧接的 key[:=] 赋值（如 `password="pw"`）时留给外层循环单独脱敏，不吞并键名
+    !INLINE_KEY_SEP_RE
+        .find(tail)
+        .is_some_and(|m| m.start() == 0)
 }
 
 fn redact_inline_sensitive_kv(line: &str) -> String {
@@ -524,48 +566,58 @@ fn redact_inline_sensitive_kv(line: &str) -> String {
         out.push_str(kq);
         out.push_str(sep);
 
-        let tail = &line[after_sep_abs..];
-        // 对 Authorization 等认证头，优先将 `<scheme> <credential>` 整段遮蔽（覆盖 Basic/CustomScheme 等）
-        if looks_like_auth_header_key(key)
-            && let Some(auth_caps) = AUTH_SCHEME_VAL_RE.captures(tail)
-        {
-            let auth_m = auth_caps.get(0).expect("正则必有组 0");
-            out.push_str(&auth_caps[1]);
-            out.push_str(&auth_caps[2]);
-            out.push_str("***");
-            cursor = after_sep_abs + auth_m.end();
+        let mut val_cursor = after_sep_abs;
+        let is_auth = looks_like_auth_header_key(key);
+        let tail = &line[val_cursor..];
+
+        // 仅保留明确识别的认证方案名（Bearer/Basic/Digest/Token/ApiKey），其余一律保守遮蔽
+        let known_scheme = if let Some(sc) = KNOWN_AUTH_SCHEME_RE.captures(tail) {
+            let sm = sc.get(0).expect("正则必有组 0");
+            out.push_str(&sc[1]);
+            out.push_str(&sc[2]);
+            val_cursor += sm.end();
+            true
+        } else {
+            false
+        };
+
+        let atom_tail = &line[val_cursor..];
+        if known_scheme && atom_tail.starts_with('#') {
+            cursor = val_cursor;
             continue;
         }
 
-        if let Some(val_m) = SENSITIVE_VAL_RE.find(tail) {
-            let val = val_m.as_str();
-            if val.starts_with("\\\"") && val.ends_with("\\\"") && val.len() >= 4 {
-                out.push_str("\\\"***\\\"");
-            } else if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
-                out.push_str("\"***\"");
-            } else if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
-                out.push_str("'***'");
-            } else if let Some((scheme, rest_val)) = val.split_once(char::is_whitespace)
-                && !rest_val.is_empty()
-            {
-                let ws_len = val.len() - scheme.len() - rest_val.len();
-                out.push_str(scheme);
-                out.push_str(&val[scheme.len()..scheme.len() + ws_len]);
-                out.push_str("***");
-            } else {
-                out.push_str("***");
+        if let Some((masked, consumed, stop_line)) = mask_sensitive_atom(atom_tail) {
+            out.push_str(masked);
+            val_cursor += consumed;
+            if stop_line {
+                break;
             }
-            cursor = after_sep_abs + val_m.end();
-        } else if tail.starts_with("\\\"") {
-            out.push_str("\\\"***");
-            break;
-        } else if let Some(q @ ('"' | '\'')) = tail.chars().next() {
-            out.push(q);
-            out.push_str("***");
-            break;
         } else {
-            cursor = after_sep_abs;
+            cursor = val_cursor;
+            continue;
         }
+
+        // 若认证头未使用已知方案名，且紧跟第二段疑似凭据（非 `#` 注释、非 `key[:=]`、非中文叙述），一并保守遮蔽
+        if is_auth && !known_scheme {
+            let after_first = &line[val_cursor..];
+            let ws_len = after_first.len() - after_first.trim_start().len();
+            if ws_len > 0 {
+                let second_tail = &after_first[ws_len..];
+                if starts_with_unknown_auth_cred(second_tail)
+                    && let Some((masked, consumed, stop_line)) = mask_sensitive_atom(second_tail)
+                {
+                    out.push_str(&after_first[..ws_len]);
+                    out.push_str(masked);
+                    val_cursor += ws_len + consumed;
+                    if stop_line {
+                        break;
+                    }
+                }
+            }
+        }
+
+        cursor = val_cursor;
     }
     out
 }
@@ -1857,7 +1909,7 @@ mod tests {
         } else {
             "inline-secret.md"
         };
-        // 正文放在第 6 个非空行以内，确保 JSON 引号敏感键与 Basic/Custom/Bearer 认证值均真实进入预览并被脱敏
+        // 正文放在第 6 个非空行以内，确保 JSON 引号敏感键与 Basic/Custom/无方案/带引号认证值均真实进入预览并被脱敏
         fs::write(
             proj_agents.join(filename),
             "---\nname: inline-secret\ndescription: \"use api_key=desc-secret-1 and token: 'desc-secret-2'\"\n---\n{\"token\":\"json-secret-3\"} Authorization: Basic basic-secret-4 Authorization: CustomScheme custom-secret-5 password=\"body-pw-888\" sk-live-secret777\n",
@@ -1882,14 +1934,15 @@ mod tests {
             "正文 Basic 认证值应真实进入预览并脱敏，实际：{preview_seen}"
         );
         assert!(
-            preview_seen.contains("Authorization: CustomScheme ***"),
-            "正文自定义认证方案值应脱敏，实际：{preview_seen}"
+            preview_seen.contains("Authorization: *** ***"),
+            "未知认证方案与凭据应一并保守遮蔽，实际：{preview_seen}"
         );
         for secret in [
             "desc-secret-1",
             "desc-secret-2",
             "json-secret-3",
             "basic-secret-4",
+            "CustomScheme",
             "custom-secret-5",
             "body-pw-888",
             "sk-live-secret777",
@@ -1899,6 +1952,31 @@ mod tests {
                 "预览不得泄漏敏感值 {secret}，实际：{preview_seen}"
             );
         }
+
+        // 回归验证 TrustPrompt.preview 对无方案认证凭据与带引号认证凭据的处理（ISS-013）
+        fs::write(
+            proj_agents.join("auth-edge.md"),
+            "---\nname: auth-edge\n---\nAuthorization: demo-token # 示例\nAuthorization: Basic \"quoted-basic-secret\"\n",
+        )
+        .unwrap();
+        let mut auth_preview = String::new();
+        let _ = AgentRoleRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+            auth_preview = p.preview.to_string();
+            false
+        });
+        assert!(
+            auth_preview.contains("Authorization: *** # 示例"),
+            "无方案认证凭据必须完整遮蔽且保留注释，实际：{auth_preview}"
+        );
+        assert!(
+            auth_preview.contains("Authorization: Basic \"***\""),
+            "带引号的认证凭据必须完整遮蔽，实际：{auth_preview}"
+        );
+        assert!(!auth_preview.contains("demo-token"), "无方案凭据泄漏: {auth_preview}");
+        assert!(
+            !auth_preview.contains("quoted-basic-secret"),
+            "带引号认证凭据泄漏: {auth_preview}"
+        );
 
         // 另行验证转义 JSON 与 Bearer 认证
         let escaped = sanitize_preview_line(
