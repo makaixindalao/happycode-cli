@@ -16,6 +16,8 @@ pub const HARMLESS_KEYS: &[&str] = &[
 ];
 
 const REDACTED: &str = "***";
+/// 仓库内共享文件（技能、角色、工作流等）的最大读取体积上限
+const MAX_SHARED_FILE_BYTES: u64 = 256 * 1024;
 
 /// 项目级配置信任检查结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +117,115 @@ impl TrustStore {
 /// 返回项目级配置文件默认路径：`<work_dir>/.happycode/config.toml`
 pub fn project_config_path(work_dir: &Path) -> PathBuf {
     work_dir.join(".happycode").join("config.toml")
+}
+
+/// 读取仓库内共享文件（如项目级 `SKILL.md`、自定义角色或工作流定义）。
+///
+/// 安全校验：
+/// - 展开符号链接后目标必须严格位于规范化的 `repo_root` 内；
+/// - 禁止读取 `.git` / `.ssh` / `.aws` / `.gnupg` / `.kube` 等敏感目录或密钥配置文件；
+/// - 仅允许常规文件，并限制单文件最大读取体积为 256 KiB。
+#[allow(dead_code)]
+pub fn read_shared_file(path: &Path, repo_root: &Path) -> Result<String> {
+    use std::io::Read;
+
+    let canonical_root = repo_root
+        .canonicalize()
+        .with_context(|| format!("无法解析仓库根目录: {}", repo_root.display()))?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canonical_root.join(path)
+    };
+    let canonical = candidate
+        .canonicalize()
+        .with_context(|| format!("共享文件不存在或软链接无法解析: {}", path.display()))?;
+
+    if !canonical.starts_with(&canonical_root) {
+        anyhow::bail!(
+            "安全限制：禁止读取仓库根目录之外的共享文件: {} -> {}",
+            path.display(),
+            canonical.display()
+        );
+    }
+
+    if is_secret_shared_file(&canonical, &canonical_root) {
+        anyhow::bail!(
+            "安全限制：禁止将密钥或敏感配置文件作为共享文件读取: {}",
+            path.display()
+        );
+    }
+
+    let meta = fs::metadata(&canonical)
+        .with_context(|| format!("无法读取共享文件元信息: {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("共享文件不是常规文件: {}", path.display());
+    }
+
+    let file = fs::File::open(&canonical)
+        .with_context(|| format!("打开共享文件失败: {}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_SHARED_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("读取共享文件失败: {}", path.display()))?;
+    if buf.len() as u64 > MAX_SHARED_FILE_BYTES {
+        anyhow::bail!(
+            "共享文件超过 {} 字节安全上限: {}",
+            MAX_SHARED_FILE_BYTES,
+            path.display()
+        );
+    }
+
+    String::from_utf8(buf).with_context(|| format!("共享文件不是有效 UTF-8: {}", path.display()))
+}
+
+fn is_secret_shared_file(canonical: &Path, canonical_root: &Path) -> bool {
+    let rel = canonical.strip_prefix(canonical_root).unwrap_or(canonical);
+    if rel.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(".git" | ".ssh" | ".aws" | ".gnupg" | ".kube")
+        )
+    }) {
+        return true;
+    }
+
+    let Some(name) = canonical.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "config.toml"
+            | ".env"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | "credentials.json"
+            | "auth.json"
+            | "secrets.json"
+            | "secrets.toml"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "trust.json"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) {
+        return true;
+    }
+    if lower.starts_with(".env.")
+        && !(lower.ends_with(".example")
+            || lower.ends_with(".sample")
+            || lower.ends_with(".template"))
+    {
+        return true;
+    }
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore")
+    )
 }
 
 /// 判断 TOML 配置是否包含任何不在 `HARMLESS_KEYS` 白名单内的顶层键
@@ -490,5 +601,53 @@ env = { SLACK_BOT_TOKEN = "xoxb-secret", PORT = "3000" }
 
         // 非法 TOML 不得回显原始密钥
         assert!(!hide_keys("api_key = \"sk-leak").contains("sk-leak"));
+    }
+
+    #[test]
+    fn read_shared_file_allows_in_repo_and_blocks_escape_and_secrets() {
+        let repo = TestDir::new("shared_repo");
+        let outside = TestDir::new("shared_outside");
+        let ok_file = repo.path().join("docs/SKILL.md");
+        fs::create_dir_all(ok_file.parent().unwrap()).unwrap();
+        fs::write(&ok_file, "# skill\nhello\n").unwrap();
+        assert_eq!(read_shared_file(&ok_file, repo.path()).unwrap(), "# skill\nhello\n");
+
+        // 仓库内软链接到普通文件允许读取
+        #[cfg(unix)]
+        {
+            let link_in = repo.path().join("link_ok.md");
+            std::os::unix::fs::symlink(&ok_file, &link_in).unwrap();
+            assert_eq!(read_shared_file(&link_in, repo.path()).unwrap(), "# skill\nhello\n");
+
+            // 越界软链接拦截
+            let ext_file = outside.path().join("secret.md");
+            fs::write(&ext_file, "outside").unwrap();
+            let link_out = repo.path().join("link_out.md");
+            std::os::unix::fs::symlink(&ext_file, &link_out).unwrap();
+            assert!(read_shared_file(&link_out, repo.path()).is_err());
+
+            // 仓库内指向密钥文件的软链接拦截
+            for secret_rel in [".env", "config.toml", ".git/config", "certs/dev.pem"] {
+                let secret_path = repo.path().join(secret_rel);
+                fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
+                fs::write(&secret_path, "SECRET=1").unwrap();
+                let link_secret = repo.path().join(format!("link_{}.md", secret_rel.replace('/', "_")));
+                std::os::unix::fs::symlink(&secret_path, &link_secret).unwrap();
+                assert!(
+                    read_shared_file(&link_secret, repo.path()).is_err(),
+                    "应拦截敏感文件: {secret_rel}"
+                );
+            }
+
+            // 悬空软链接拦截
+            let dangling = repo.path().join("dangling.md");
+            std::os::unix::fs::symlink(outside.path().join("missing.md"), &dangling).unwrap();
+            assert!(read_shared_file(&dangling, repo.path()).is_err());
+        }
+
+        // 超大文件拦截
+        let huge = repo.path().join("huge.md");
+        fs::write(&huge, vec![b'a'; (MAX_SHARED_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(read_shared_file(&huge, repo.path()).is_err());
     }
 }
