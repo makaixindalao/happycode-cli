@@ -553,6 +553,18 @@ impl<C: LlmClient> Agent<C> {
         }
     }
 
+    fn live_chat_checkpoint_index(
+        &self,
+        summary: &CheckpointSummary,
+        settled: usize,
+    ) -> Option<usize> {
+        if !is_chat_checkpoint_trigger(summary.trigger) {
+            return None;
+        }
+        let &live_idx = self.chat_checkpoint_indices.get(&summary.id)?;
+        (live_idx <= settled).then_some(live_idx)
+    }
+
     /// 列出当前会话中可安全用于对话回滚/分叉的有效快照摘要（已过滤保护快照与失效边界）
     pub fn list_checkpoints(&self) -> Vec<CheckpointSummary> {
         let settled = self.history.settled_len();
@@ -564,14 +576,7 @@ impl<C: LlmClient> Agent<C> {
                     .list()
                     .into_iter()
                     .filter_map(|mut summary| {
-                        if !is_chat_checkpoint_trigger(summary.trigger) {
-                            return None;
-                        }
-                        let &live_idx = self.chat_checkpoint_indices.get(&summary.id)?;
-                        if live_idx > settled {
-                            return None;
-                        }
-                        summary.message_index = live_idx;
+                        summary.message_index = self.live_chat_checkpoint_index(&summary, settled)?;
                         Some(summary)
                     })
                     .collect()
@@ -579,12 +584,25 @@ impl<C: LlmClient> Agent<C> {
             .unwrap_or_default()
     }
 
-    /// 列出全部可用于 `FilesOnly` 恢复的快照摘要（含 `PreWaveMerge`、`PreRewind` 及对话绑定已失效的快照）
+    /// 列出全部可用于 `FilesOnly` 恢复的快照摘要（含 `PreWaveMerge`、`PreRewind` 及对话绑定已失效的快照）；
+    /// 对仍绑定有效对话边界的快照同步覆盖为重映射后的 `message_index`，与 `list_checkpoints` 口径一致。
     pub fn list_file_checkpoints(&self) -> Vec<CheckpointSummary> {
+        let settled = self.history.settled_len();
         self.checkpoints
             .as_ref()
             .and_then(|cp| cp.try_lock().ok())
-            .map(|store| store.list())
+            .map(|store| {
+                store
+                    .list()
+                    .into_iter()
+                    .map(|mut summary| {
+                        if let Some(live_idx) = self.live_chat_checkpoint_index(&summary, settled) {
+                            summary.message_index = live_idx;
+                        }
+                        summary
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -595,13 +613,17 @@ impl<C: LlmClient> Agent<C> {
             .as_ref()
             .and_then(|cp| cp.try_lock().ok())
             .is_some_and(|store| {
-                store
-                    .get(checkpoint_id)
-                    .is_some_and(|rec| is_chat_checkpoint_trigger(rec.trigger))
-                    && self
-                        .chat_checkpoint_indices
-                        .get(checkpoint_id)
-                        .is_some_and(|&idx| idx <= settled)
+                store.get(checkpoint_id).is_some_and(|rec| {
+                    let summary = CheckpointSummary {
+                        id: rec.id.clone(),
+                        label: rec.label.clone(),
+                        trigger: rec.trigger,
+                        message_index: rec.message_index,
+                        created_at_secs: rec.created_at_secs,
+                        file_count: 0,
+                    };
+                    self.live_chat_checkpoint_index(&summary, settled).is_some()
+                })
             })
     }
 
@@ -7319,6 +7341,9 @@ for line in sys.stdin:
             .unwrap()
             .unwrap();
         assert_eq!(agent_a.list_checkpoints()[0].message_index, 2);
+        let file_cps_a = agent_a.list_file_checkpoints();
+        let cp2_file_a = file_cps_a.iter().find(|c| c.id == cp2).unwrap();
+        assert_eq!(cp2_file_a.message_index, 2);
 
         // 实例 B 仍基于旧 epoch=0 提交压缩 -> 必须被拒绝，不得重复重映射或追加过期 CompactionRecord
         let stale_err = agent_b
@@ -7343,6 +7368,9 @@ for line in sys.stdin:
         let listed = agent_c.list_checkpoints();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, cp2);
+        let file_cps_c = agent_c.list_file_checkpoints();
+        let cp2_file_c = file_cps_c.iter().find(|c| c.id == cp2).unwrap();
+        assert_eq!(cp2_file_c.message_index, listed[0].message_index);
         assert_eq!(listed[0].message_index, 2);
         let forked = agent_c.fork_messages(Some(&cp2)).unwrap();
         assert_eq!(forked.len(), 2);
@@ -7502,6 +7530,9 @@ for line in sys.stdin:
         let listed = agent_c.list_checkpoints();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, cp2);
+        let file_cps_c = agent_c.list_file_checkpoints();
+        let cp2_file_c = file_cps_c.iter().find(|c| c.id == cp2).unwrap();
+        assert_eq!(cp2_file_c.message_index, listed[0].message_index);
         assert_eq!(listed[0].message_index, 2);
 
         fs::remove_dir_all(base).unwrap();
