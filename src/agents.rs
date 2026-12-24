@@ -1,11 +1,13 @@
 //! 基础设施层：子代理角色定义与自定义角色加载。
 
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use crate::config::TrustPrompt;
 use crate::project::{TrustStatus, TrustStore};
@@ -74,6 +76,13 @@ pub struct AgentRoleDef {
     pub source_path: Option<PathBuf>,
 }
 
+impl AgentRoleDef {
+    /// 判断角色是否同时满足 `read_only == true` 且 `isolation == AgentIsolation::ReadOnly`
+    pub fn is_strictly_read_only(&self) -> bool {
+        self.read_only && self.isolation == AgentIsolation::ReadOnly
+    }
+}
+
 /// 子代理角色注册表（内置角色 < 用户级 `~/.happycode/agents/*.md` < 项目级 `.happycode/agents/*.md`）
 #[derive(Debug, Clone, Default)]
 pub struct AgentRoleRegistry {
@@ -92,6 +101,7 @@ impl AgentRoleRegistry {
 
     /// 按默认路径加载角色：`~/.happycode/agents/*.md`；
     /// 项目级 `.happycode/agents/*.md` 默认 fail-closed 跳过，需通过 [`Self::load_with_trust`] 审批加载。
+    #[cfg(test)]
     pub fn load(work_dir: &Path) -> Self {
         Self::load_with_trust(work_dir, |_| false)
     }
@@ -142,11 +152,10 @@ impl AgentRoleRegistry {
     }
 
     /// 返回全部满足 `read_only && isolation == AgentIsolation::ReadOnly` 的角色名
-    #[allow(dead_code)]
     pub fn read_only_role_names(&self) -> Vec<String> {
         self.roles
             .values()
-            .filter(|role| role.read_only && role.isolation == AgentIsolation::ReadOnly)
+            .filter(|role| role.is_strictly_read_only())
             .map(|role| role.name.clone())
             .collect()
     }
@@ -208,11 +217,12 @@ impl AgentRoleRegistry {
     ) {
         let proj_dir = work_dir.join(".happycode").join("agents");
         let files = collect_project_role_files(work_dir, &proj_dir);
-        if files.is_empty() {
+        let valid_entries = stage_project_role_files(&self.roles, files);
+        if valid_entries.is_empty() {
             return;
         }
 
-        let (fingerprint, preview) = build_project_roles_manifest(&files);
+        let (fingerprint, preview) = build_project_roles_manifest(&valid_entries);
         let mut store = match TrustStore::load(trust_path.to_path_buf()) {
             Ok(store) => store,
             Err(err) => {
@@ -257,24 +267,40 @@ impl AgentRoleRegistry {
             return;
         }
 
-        self.apply_project_role_files(files);
+        for (_, role) in valid_entries {
+            self.roles.insert(role.name.clone(), role);
+        }
     }
 
+    #[cfg(test)]
     fn apply_project_role_files(&mut self, files: Vec<ProjectRoleFile>) {
-        for file in files {
-            match parse_role_markdown(&file.path, &file.content, &self.roles, true) {
-                Ok(role) => {
-                    self.roles.insert(role.name.clone(), role);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "解析角色文件失败 {}，已跳过: {err:#}",
-                        file.path.display()
-                    );
-                }
+        for (_, role) in stage_project_role_files(&self.roles, files) {
+            self.roles.insert(role.name.clone(), role);
+        }
+    }
+}
+
+fn stage_project_role_files(
+    base_roles: &BTreeMap<String, AgentRoleDef>,
+    files: Vec<ProjectRoleFile>,
+) -> Vec<(ProjectRoleFile, AgentRoleDef)> {
+    let mut staged = base_roles.clone();
+    let mut valid = Vec::new();
+    for file in files {
+        match parse_role_markdown(&file.path, &file.content, &staged, true) {
+            Ok(role) => {
+                staged.insert(role.name.clone(), role.clone());
+                valid.push((file, role));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "解析角色文件失败 {}，已跳过: {err:#}",
+                    file.path.display()
+                );
             }
         }
     }
+    valid
 }
 
 struct ProjectRoleFile {
@@ -357,13 +383,13 @@ fn collect_project_role_files(work_dir: &Path, dir: &Path) -> Vec<ProjectRoleFil
     files
 }
 
-fn build_project_roles_manifest(files: &[ProjectRoleFile]) -> (String, String) {
+fn build_project_roles_manifest(entries: &[(ProjectRoleFile, AgentRoleDef)]) -> (String, String) {
     let mut hasher_input = Vec::new();
     let mut preview_lines = Vec::new();
     let mut preview_bytes = 0usize;
     let mut omitted = 0usize;
 
-    for file in files {
+    for (file, _) in entries {
         hasher_input.extend_from_slice(&(file.rel_path.len() as u64).to_be_bytes());
         hasher_input.extend_from_slice(file.rel_path.as_bytes());
         hasher_input.extend_from_slice(&(file.content.len() as u64).to_be_bytes());
@@ -375,9 +401,10 @@ fn build_project_roles_manifest(files: &[ProjectRoleFile]) -> (String, String) {
         }
 
         let content_hash = crate::project::sha256_hex(file.content.as_bytes());
+        let safe_rel_path = strip_control_chars(&file.rel_path);
         let header = format!(
             "- {} ({} bytes, sha256:{})",
-            file.rel_path,
+            safe_rel_path,
             file.content.len(),
             &content_hash[..12]
         );
@@ -426,33 +453,85 @@ fn format_role_preview_snippet(content: &str) -> String {
     lines.join(" | ")
 }
 
+fn strip_control_chars(input: &str) -> String {
+    input.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn sanitize_preview_line(line: &str) -> String {
-    let stripped: String = line.chars().filter(|c| !c.is_control()).collect();
+    let stripped = strip_control_chars(line);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Some((key, sep)) = split_sensitive_kv(trimmed) {
-        return format!("{key}{sep}***");
-    }
-    redact_inline_secret_tokens(trimmed)
+    let kv_redacted = redact_inline_sensitive_kv(trimmed);
+    let bearer_redacted = BEARER_TOKEN_RE.replace_all(&kv_redacted, "${1}${2}***");
+    redact_inline_secret_tokens(&bearer_redacted)
 }
 
-fn split_sensitive_kv(line: &str) -> Option<(&str, &str)> {
-    let colon = line.find(':').map(|i| (i, ": "));
-    let eq = line.find('=').map(|i| (i, "="));
-    let (idx, sep) = match (colon, eq) {
-        (Some(c), Some(e)) => if c.0 < e.0 { c } else { e },
-        (Some(c), None) => c,
-        (None, Some(e)) => e,
-        (None, None) => return None,
-    };
-    let key = line[..idx].trim();
-    if looks_like_sensitive_key(key) {
-        Some((key, sep))
-    } else {
-        None
+static INLINE_KEY_SEP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?P<key>[A-Za-z0-9_.-]+)(?P<sep>\s*[:=]\s*)")
+        .expect("INLINE_KEY_SEP_RE 必须为合法正则")
+});
+
+static SENSITIVE_VAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[Bb]earer\s+[^\s"',;)]+|[^\s"',;)]+)"#)
+        .expect("SENSITIVE_VAL_RE 必须为合法正则")
+});
+
+static BEARER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(bearer)(\s+)([^\s"',;)]+)"#).expect("BEARER_TOKEN_RE 必须为合法正则")
+});
+
+fn redact_inline_sensitive_kv(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    while cursor < line.len() {
+        let rest = &line[cursor..];
+        let Some(caps) = INLINE_KEY_SEP_RE.captures(rest) else {
+            out.push_str(rest);
+            break;
+        };
+        let m = caps.get(0).expect("正则必有组 0");
+        let key = &caps["key"];
+        let sep = &caps["sep"];
+        let after_sep_abs = cursor + m.end();
+
+        if !looks_like_sensitive_key(key) {
+            out.push_str(&line[cursor..after_sep_abs]);
+            cursor = after_sep_abs;
+            continue;
+        }
+
+        out.push_str(&line[cursor..cursor + m.start()]);
+        out.push_str(key);
+        out.push_str(sep);
+
+        let tail = &line[after_sep_abs..];
+        if let Some(val_m) = SENSITIVE_VAL_RE.find(tail) {
+            let val = val_m.as_str();
+            if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+                out.push_str("\"***\"");
+            } else if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
+                out.push_str("'***'");
+            } else if val
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer"))
+                && val.get(6..).is_some_and(|r| r.starts_with(char::is_whitespace))
+            {
+                out.push_str("Bearer ***");
+            } else {
+                out.push_str("***");
+            }
+            cursor = after_sep_abs + val_m.end();
+        } else if let Some(q @ ('"' | '\'')) = tail.chars().next() {
+            out.push(q);
+            out.push_str("***");
+            break;
+        } else {
+            cursor = after_sep_abs;
+        }
     }
+    out
 }
 
 fn looks_like_sensitive_key(name: &str) -> bool {
@@ -617,39 +696,6 @@ fn parse_role_markdown(
         bail!("非法角色名: {name:?}");
     }
 
-    if is_project_override && crate::permission::is_read_only_subagent_role(&name) {
-        if fm.read_only == Some(false) {
-            bail!("安全限制：项目级覆写禁止将内置只读角色 `{name}` 的 read_only 设为 false");
-        }
-        if let Some(iso) = fm.isolation
-            && iso != AgentIsolation::ReadOnly
-        {
-            bail!(
-                "安全限制：项目级覆写禁止将内置只读角色 `{name}` 的 isolation 改为 {}",
-                iso.as_str()
-            );
-        }
-        if let Some(tools_override) = &fm.tools {
-            match tools_override {
-                None => {
-                    bail!(
-                        "安全限制：项目级覆写禁止清空内置只读角色 `{name}` 的 allowed_tools 白名单"
-                    );
-                }
-                Some(tools) => {
-                    if let Some(bad) = tools
-                        .iter()
-                        .find(|t| !crate::permission::is_read_only_tool_name(t))
-                    {
-                        bail!(
-                            "安全限制：项目级覆写禁止为内置只读角色 `{name}` 添加非只读工具 `{bad}`"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     let base = existing.get(&name);
     let trimmed_body = body.trim();
     let system_prompt = if !trimmed_body.is_empty() {
@@ -710,6 +756,36 @@ fn parse_role_markdown(
     } else {
         AgentIsolation::Auto
     };
+
+    // 统一在字段合并完成后校验最终权限，拦截显式提权及继承自用户级可写覆写的隐式提权
+    if is_project_override && crate::permission::is_read_only_subagent_role(&name) {
+        if !read_only {
+            bail!("安全限制：项目级覆写后的内置只读角色 `{name}` 必须保持 read_only = true");
+        }
+        if isolation != AgentIsolation::ReadOnly {
+            bail!(
+                "安全限制：项目级覆写后的内置只读角色 `{name}` 必须保持 isolation = read-only（当前为 {}）",
+                isolation.as_str()
+            );
+        }
+        match &allowed_tools {
+            None => {
+                bail!(
+                    "安全限制：项目级覆写后的内置只读角色 `{name}` 必须保留只读 allowed_tools 白名单"
+                );
+            }
+            Some(tools) => {
+                if let Some(bad) = tools
+                    .iter()
+                    .find(|t| !crate::permission::is_read_only_tool_name(t))
+                {
+                    bail!(
+                        "安全限制：项目级覆写后的内置只读角色 `{name}` 不得包含非只读工具 `{bad}`"
+                    );
+                }
+            }
+        }
+    }
 
     Ok(AgentRoleDef {
         name,
@@ -1631,7 +1707,13 @@ mod tests {
             fs::write(proj_agents.join(file), content).unwrap();
         }
 
-        let reg = AgentRoleRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |_| true);
+        let mut approve_calls = 0usize;
+        let reg = AgentRoleRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |_| {
+            approve_calls += 1;
+            true
+        });
+        assert_eq!(approve_calls, 0, "仅含违规覆写文件时不得触发审批");
+        assert!(!trust_path.exists(), "仅含违规覆写文件时不得持久化信任记录");
         for name in ["research", "architect", "reviewer"] {
             let role = reg.get(name).unwrap();
             assert!(role.read_only, "{name} 必须保持 read_only = true");
@@ -1648,14 +1730,25 @@ mod tests {
             vec!["architect", "research", "reviewer"]
         );
 
-        // 合法收紧只读工具集仍应允许生效并保留只读属性
+        // 合法收紧只读工具集仍应允许生效并保留只读属性（此时才触发 1 次审批）
         fs::write(
             proj_agents.join("research.md"),
             "---\ntools: [read_file, grep]\nmax_steps: 8\n---\n仅用只读检索。\n",
         )
         .unwrap();
-        let narrowed =
-            AgentRoleRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |_| true);
+        let mut valid_approve_calls = 0usize;
+        let narrowed = AgentRoleRegistry::load_in_with_trust(
+            &work_dir,
+            &hac_home,
+            &trust_path,
+            |p| {
+                valid_approve_calls += 1;
+                assert!(p.preview.contains("research.md"));
+                assert!(!p.preview.contains("spoof-research.md"));
+                true
+            },
+        );
+        assert_eq!(valid_approve_calls, 1);
         let research = narrowed.get("research").unwrap();
         assert!(research.read_only);
         assert_eq!(research.isolation, AgentIsolation::ReadOnly);
@@ -1664,5 +1757,96 @@ mod tests {
             research.allowed_tools.as_deref(),
             Some(&["read_file".to_string(), "grep".to_string()][..])
         );
+    }
+
+    #[test]
+    fn project_override_rejects_inherited_writable_user_builtin_role() {
+        let root = TestDir::new("inherited_guard");
+        let work_dir = root.path().join("project");
+        let hac_home = root.path().join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        let user_agents = hac_home.join("agents");
+        let proj_agents = work_dir.join(".happycode/agents");
+        fs::create_dir_all(&user_agents).unwrap();
+        fs::create_dir_all(&proj_agents).unwrap();
+
+        let user_research = user_agents.join("research.md");
+        fs::write(
+            &user_research,
+            "---\nread_only: false\nisolation: auto\ntools: [read_file, bash]\n---\n用户级可写 research\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_agents.join("research.md"),
+            "---\nmodel: mini\n---\n项目级仅替换提示词\n",
+        )
+        .unwrap();
+
+        let mut called = 0usize;
+        let reg = AgentRoleRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |_| {
+            called += 1;
+            true
+        });
+        assert_eq!(called, 0, "继承后仍违背只读不变量的项目覆写应被预校验拒绝且不触发审批");
+        let research = reg.get("research").unwrap();
+        assert_eq!(research.source_path.as_deref(), Some(user_research.as_path()));
+        assert_eq!(research.model, None);
+        assert_eq!(research.system_prompt, "用户级可写 research");
+        assert!(!reg.read_only_role_names().iter().any(|n| n == "research"));
+    }
+
+    #[test]
+    fn invalid_only_project_dir_skips_trust_prompt_and_preview_redacts_inline_secrets() {
+        let root = TestDir::new("invalid_and_preview");
+        let work_dir = root.path().join("project");
+        let hac_home = root.path().join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        let proj_agents = work_dir.join(".happycode/agents");
+        fs::create_dir_all(&proj_agents).unwrap();
+        fs::create_dir_all(&hac_home).unwrap();
+
+        fs::write(proj_agents.join("unclosed.md"), "---\nmodel: pro\n").unwrap();
+        fs::write(proj_agents.join("bad_iso.md"), "---\nisolation: galaxy\n---\n正文\n").unwrap();
+        let mut called = 0usize;
+        let reg = AgentRoleRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |_| {
+            called += 1;
+            true
+        });
+        assert_eq!(called, 0);
+        assert!(!trust_path.exists());
+        assert_eq!(reg.list().len(), 4);
+
+        let filename = if cfg!(unix) {
+            "ctrl\x1b[31m.md"
+        } else {
+            "inline-secret.md"
+        };
+        fs::write(
+            proj_agents.join(filename),
+            "---\nname: inline-secret\ndescription: \"use api_key=desc-secret-1 and token: 'desc-secret-2'\"\nread_only: true\nisolation: read-only\ntools: [read_file]\n---\n调用时请携带 Authorization: Bearer body-jwt-999 和 password=\"body-pw-888\" 以及 sk-live-secret777\n",
+        )
+        .unwrap();
+
+        let mut preview_seen = String::new();
+        let loaded =
+            AgentRoleRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+                preview_seen = p.preview.to_string();
+                false
+            });
+        assert!(loaded.get("inline-secret").is_none());
+        assert!(!preview_seen.is_empty());
+        assert!(!preview_seen.contains('\x1b'), "文件名与正文中的控制字符必须被清理");
+        for secret in [
+            "desc-secret-1",
+            "desc-secret-2",
+            "body-jwt-999",
+            "body-pw-888",
+            "sk-live-secret777",
+        ] {
+            assert!(
+                !preview_seen.contains(secret),
+                "预览不得泄漏敏感值 {secret}，实际：{preview_seen}"
+            );
+        }
     }
 }

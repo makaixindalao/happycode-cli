@@ -259,6 +259,13 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         sandbox = ?sandbox_status,
         "hac 会话已就绪"
     );
+    let mut roles_declined = false;
+    let initial_roles = load_roles_with_trust(
+        tools.root(),
+        interactive_trust,
+        use_color,
+        &mut roles_declined,
+    );
     let options = build_agent_options_with(
         &config,
         tools.root(),
@@ -270,6 +277,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         allowed_tools.clone(),
         None,
         None,
+        initial_roles,
     );
     let skill_count = options.skills.list().len();
     let mcp_server_count = options.mcp.server_summaries().len();
@@ -533,6 +541,12 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         {
                             Ok((new_store, msgs, switch_notice, epoch)) => {
                                 let next_workflows_dir = new_store.workflows_dir();
+                                let refreshed_roles = load_roles_with_trust(
+                                    &work_dir,
+                                    interactive_trust,
+                                    use_color,
+                                    &mut roles_declined,
+                                );
                                 if let Err(err) = rebuild_agent_in_place(
                                     &mut agent,
                                     &config,
@@ -544,6 +558,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                     allowed_tools.clone(),
                                     &mcp_handle,
                                     &inbox,
+                                    refreshed_roles,
                                 ) {
                                     notice(Notice::Fail, &format!("切换会话失败：{err:#}"));
                                 } else {
@@ -1029,6 +1044,12 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         Ok((new_store, rewritten_msgs)) => {
                             let new_id = new_store.session_id().to_string();
                             let next_workflows_dir = new_store.workflows_dir();
+                            let refreshed_roles = load_roles_with_trust(
+                                &work_dir,
+                                interactive_trust,
+                                use_color,
+                                &mut roles_declined,
+                            );
                             if let Err(err) = rebuild_agent_in_place(
                                 &mut agent,
                                 &config,
@@ -1040,6 +1061,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                 allowed_tools.clone(),
                                 &mcp_handle,
                                 &inbox,
+                                refreshed_roles,
                             ) {
                                 notice(Notice::Fail, &format!("切入分叉会话失败：{err:#}"));
                             } else {
@@ -2542,6 +2564,7 @@ fn rebuild_agent_in_place(
     allowed_tools: Option<HashSet<String>>,
     mcp_handle: &McpManager,
     inbox: &Inbox,
+    roles: AgentRoleRegistry,
 ) -> Result<()> {
     let active_mode = agent.mode();
     let active_target = agent.client().active_target();
@@ -2567,6 +2590,7 @@ fn rebuild_agent_in_place(
         allowed_tools,
         Some(mcp_handle.clone()),
         Some(active_connection),
+        roles,
     );
     let mut new_agent = Agent::new(new_client, new_tools, new_opts, Some(new_store), msgs);
     new_agent.set_inbox(inbox.clone());
@@ -2984,6 +3008,56 @@ fn ensure_forked_archive_refs_exist(
     Ok(())
 }
 
+fn load_roles_with_trust(
+    work_dir: &Path,
+    interactive_trust: bool,
+    use_color: bool,
+    roles_declined: &mut bool,
+) -> AgentRoleRegistry {
+    let mut prompt_fn = |prompt: TrustPrompt<'_>| prompt_project_roles_trust(use_color, prompt);
+    AgentRoleRegistry::load_with_trust(work_dir, |prompt| {
+        approve_project_roles_prompt(
+            prompt,
+            interactive_trust,
+            use_color,
+            roles_declined,
+            &mut prompt_fn,
+        )
+    })
+}
+
+fn approve_project_roles_prompt(
+    prompt: TrustPrompt<'_>,
+    interactive_trust: bool,
+    use_color: bool,
+    roles_declined: &mut bool,
+    prompt_fn: &mut impl FnMut(TrustPrompt<'_>) -> bool,
+) -> bool {
+    if *roles_declined {
+        return false;
+    }
+    if !interactive_trust {
+        eprintln!(
+            "{}",
+            ui::format_notice(
+                use_color,
+                Notice::Warn,
+                &format!(
+                    "项目级角色 {} 未获信任且当前为非交互模式，未予加载",
+                    prompt.path.display()
+                ),
+            )
+        );
+        *roles_declined = true;
+        return false;
+    }
+    let approved = prompt_fn(prompt);
+    if !approved {
+        *roles_declined = true;
+    }
+    approved
+}
+
 #[cfg(test)]
 fn build_agent_options(
     config: &Config,
@@ -3004,6 +3078,7 @@ fn build_agent_options(
         None,
         None,
         None,
+        AgentRoleRegistry::load(work_dir),
     )
 }
 
@@ -3019,6 +3094,7 @@ fn build_agent_options_with(
     allowed_tools: Option<HashSet<String>>,
     existing_mcp: Option<McpManager>,
     active_connection_override: Option<Connection>,
+    roles: AgentRoleRegistry,
 ) -> AgentOptions {
     let skills = SkillRegistry::discover(work_dir);
     for notice in &skills.notices {
@@ -3027,7 +3103,6 @@ fn build_agent_options_with(
     let mcp = existing_mcp
         .unwrap_or_else(|| McpManager::new(config.mcp.clone(), work_dir.to_path_buf()));
     let hooks = HookRunner::new(&config.hooks, work_dir);
-    let roles = AgentRoleRegistry::load(work_dir);
     let checkpoints = match CheckpointStore::open(work_dir.to_path_buf(), store.checkpoints_dir()) {
         Ok(cp) => Some(cp),
         Err(err) => {
@@ -3213,20 +3288,34 @@ fn print_help(use_color: bool, cols: usize, commands: &CommandRegistry) {
 
 /// 在交互启动前展示脱敏后的项目级配置内容，由用户决定是否信任并写入 `TrustStore`
 fn prompt_project_trust(use_color: bool, prompt: TrustPrompt<'_>) -> bool {
+    prompt_trust_resource(use_color, "项目级配置", "配置", prompt)
+}
+
+/// 在交互启动前展示脱敏后的项目级角色 manifest 预览，由用户决定是否信任并写入 `TrustStore`
+fn prompt_project_roles_trust(use_color: bool, prompt: TrustPrompt<'_>) -> bool {
+    prompt_trust_resource(use_color, "项目级角色", "角色定义", prompt)
+}
+
+fn prompt_trust_resource(
+    use_color: bool,
+    label: &str,
+    noun: &str,
+    prompt: TrustPrompt<'_>,
+) -> bool {
     let reason = if prompt.changed {
         "内容自上次信任后已变更，需重新确认"
     } else {
-        "包含需信任的配置节，首次加载需确认"
+        "包含需信任的定义，首次加载需确认"
     };
     println!(
         "\n{}\n  路径：{}\n",
-        ui::format_notice(use_color, Notice::Warn, &format!("项目级配置{reason}")),
+        ui::format_notice(use_color, Notice::Warn, &format!("{label}{reason}")),
         prompt.path.display()
     );
     for line in prompt.preview.lines() {
         println!("    {line}");
     }
-    print!("\n  是否信任并应用该配置？[y/N]: ");
+    print!("\n  是否信任并应用该{noun}？[y/N]: ");
     if io::stdout().flush().is_err() {
         return false;
     }
@@ -3234,7 +3323,7 @@ fn prompt_project_trust(use_color: bool, prompt: TrustPrompt<'_>) -> bool {
     let approved = io::stdin().read_line(&mut answer).is_ok()
         && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
     if !approved {
-        ui::print_notice(use_color, Notice::Warn, "未信任该项目级配置，将不应用它");
+        ui::print_notice(use_color, Notice::Warn, &format!("未信任该{label}，将不应用它"));
     }
     approved
 }
@@ -3937,6 +4026,7 @@ mod tests {
             None,
             &mcp_handle,
             &inbox,
+            AgentRoleRegistry::load(&work),
         )
         .unwrap();
 
@@ -3946,6 +4036,67 @@ mod tests {
         assert_eq!(agent.active_connection().model, "switched-model");
         assert_eq!(agent.active_connection().api_key, "sk-switched");
         assert_eq!(agent.active_connection().reasoning_effort.as_deref(), Some("low"));
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn role_trust_policy_reuses_approval_and_caches_decline_without_reprompt() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_role_trust_policy_{nanos}"));
+        let work = base.join("work");
+        let hac_home = base.join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        std::fs::create_dir_all(work.join(".happycode/agents")).unwrap();
+        std::fs::create_dir_all(&hac_home).unwrap();
+        std::fs::write(
+            work.join(".happycode/agents/custom-ro.md"),
+            "---\nread_only: true\nisolation: read-only\ntools: [read_file]\n---\n仅只读检查。\n",
+        )
+        .unwrap();
+
+        // 拒绝一次后，后续重建不再重复弹窗
+        let mut declined = false;
+        let mut decline_prompts = 0usize;
+        for _ in 0..2 {
+            let mut prompt_fn = |_: TrustPrompt<'_>| {
+                decline_prompts += 1;
+                false
+            };
+            let reg = AgentRoleRegistry::load_in_with_trust(&work, &hac_home, &trust_path, |p| {
+                approve_project_roles_prompt(p, true, false, &mut declined, &mut prompt_fn)
+            });
+            assert!(reg.get("custom-ro").is_none());
+        }
+        assert!(declined);
+        assert_eq!(decline_prompts, 1);
+
+        // 批准一次后持久化到 TrustStore，二次加载直接复用不再弹窗
+        let mut approved_declined = false;
+        let mut approve_prompts = 0usize;
+        let first = AgentRoleRegistry::load_in_with_trust(&work, &hac_home, &trust_path, |p| {
+            let mut prompt_fn = |_: TrustPrompt<'_>| {
+                approve_prompts += 1;
+                true
+            };
+            approve_project_roles_prompt(p, true, false, &mut approved_declined, &mut prompt_fn)
+        });
+        assert!(first.get("custom-ro").is_some());
+        assert_eq!(approve_prompts, 1);
+        assert!(!approved_declined);
+
+        let second = AgentRoleRegistry::load_in_with_trust(&work, &hac_home, &trust_path, |p| {
+            let mut prompt_fn = |_: TrustPrompt<'_>| {
+                approve_prompts += 1;
+                false
+            };
+            approve_project_roles_prompt(p, true, false, &mut approved_declined, &mut prompt_fn)
+        });
+        assert!(second.get("custom-ro").is_some());
+        assert_eq!(approve_prompts, 1);
 
         std::fs::remove_dir_all(base).unwrap();
     }

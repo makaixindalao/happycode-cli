@@ -407,7 +407,8 @@ impl<C: LlmClient> Agent<C> {
             mode: options.mode,
             last_sent_mode: None,
             active_plan_file: None,
-            permissions: PermissionEngine::new(options.permission),
+            permissions: PermissionEngine::new(options.permission)
+                .with_read_only_roles(roles.read_only_role_names()),
             sandbox_config: effective_sandbox,
             project_guide: options.project_guide,
             config,
@@ -2139,15 +2140,16 @@ impl<C: LlmClient> Agent<C> {
                 continue;
             };
 
+            let is_ro = role_def.is_strictly_read_only();
             match self
                 .permissions
-                .evaluate(self.mode, "spawn_subagent", &role_def.name)
+                .evaluate_subagent_role(self.mode, &role_def.name, is_ro)
             {
                 PermissionAction::Allow => {}
                 PermissionAction::Deny => {
-                    let msg = if self.mode == AgentMode::Plan && !role_def.read_only {
+                    let msg = if self.mode == AgentMode::Plan && !is_ro {
                         format!(
-                            "Error: 权限拒绝（plan 模式）— 禁止启动可写 {} 子代理（请使用 role=\"research\" 进行只读调研，或待用户切换至 build 模式后再执行）。",
+                            "Error: 权限拒绝（plan 模式）— 禁止启动可写 {} 子代理（请使用只读角色进行调研，或待用户切换至 build 模式后再执行）。",
                             role_def.name
                         )
                     } else {
@@ -2576,10 +2578,11 @@ impl<C: LlmClient> Agent<C> {
             let Some(role_def) = self.roles.get(&role_key).cloned() else {
                 continue;
             };
-            if self
-                .permissions
-                .evaluate(self.mode, "spawn_subagent", &role_def.name)
-                == PermissionAction::Ask
+            if self.permissions.evaluate_subagent_role(
+                self.mode,
+                &role_def.name,
+                role_def.is_strictly_read_only(),
+            ) == PermissionAction::Ask
             {
                 let preview = format!(
                     "dispatch_tasks 批量调度子代理角色 `{}`（{}）",
@@ -8186,6 +8189,225 @@ for line in sys.stdin:
             .list()
             .len();
         assert_eq!(cp_count_after, cp_count_before, "版本冲突时不得生成多余 PreRewind 快照");
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_mode_enforces_real_role_read_only_attributes_end_to_end() {
+        let base = make_temp_dir("plan_real_ro");
+        let work = base.join("work");
+        let hac_home = base.join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        fs::create_dir_all(work.join(".happycode/agents")).unwrap();
+        fs::create_dir_all(hac_home.join("agents")).unwrap();
+        fs::write(work.join("note.txt"), "READ_OK").unwrap();
+
+        // 用户级将内置 research 覆写为可写（不受项目级护栏阻挡）
+        fs::write(
+            hac_home.join("agents/research.md"),
+            "---\nread_only: false\nisolation: auto\ntools: [read_file, bash]\n---\n用户级可写 research。\n",
+        )
+        .unwrap();
+        // 项目级新增合法只读自定义角色 sec-audit（经 TrustStore 审批生效）
+        fs::write(
+            work.join(".happycode/agents/sec-audit.md"),
+            "---\ndescription: 自定义只读审计\nread_only: true\nisolation: read-only\ntools: [read_file]\n---\n仅读取指定文件。\n",
+        )
+        .unwrap();
+
+        let roles =
+            AgentRoleRegistry::load_in_with_trust(&work, &hac_home, &trust_path, |_| true);
+        assert!(roles.get("sec-audit").is_some());
+        assert!(!roles.read_only_role_names().iter().any(|n| n == "research"));
+        assert!(roles.read_only_role_names().iter().any(|n| n == "sec-audit"));
+
+        struct PlanRoleMock {
+            saw_schema: std::sync::Mutex<Vec<String>>,
+            denied_research_msg: std::sync::Mutex<String>,
+            sec_audit_ran: std::sync::atomic::AtomicBool,
+        }
+        impl LlmClient for PlanRoleMock {
+            async fn chat_stream(
+                &self,
+                session_id: &str,
+                messages: &[Message],
+                tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                if session_id.contains("-sub-") {
+                    self.sec_audit_ran
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    if messages.len() == 2 {
+                        return tool_calls_reply(vec![(
+                            "sr1",
+                            "read_file",
+                            r#"{"path":"note.txt"}"#,
+                        )]);
+                    }
+                    return text_reply("sec-audit 读到 READ_OK");
+                }
+
+                if messages.len() == 2 {
+                    let spawn_def = tools
+                        .iter()
+                        .find(|t| t.function.name == "spawn_subagent")
+                        .expect("Plan 模式应暴露 spawn_subagent");
+                    let enum_vals: Vec<String> = spawn_def.function.parameters["properties"]["role"]
+                        ["enum"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_string())
+                        .collect();
+                    *self.saw_schema.lock().unwrap() = enum_vals;
+                    return tool_calls_reply(vec![
+                        (
+                            "bad_research",
+                            "spawn_subagent",
+                            r#"{"role":"research","prompt":"尝试启动可写 research"}"#,
+                        ),
+                        (
+                            "ok_custom",
+                            "spawn_subagent",
+                            r#"{"role":"sec-audit","prompt":"读取 note.txt"}"#,
+                        ),
+                    ]);
+                }
+
+                for msg in messages {
+                    if msg.role == "tool"
+                        && msg.tool_call_id.as_deref() == Some("bad_research")
+                    {
+                        *self.denied_research_msg.lock().unwrap() =
+                            msg.content.clone().unwrap_or_default();
+                    }
+                }
+                text_reply("done")
+            }
+
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+        }
+
+        let mock = PlanRoleMock {
+            saw_schema: std::sync::Mutex::new(Vec::new()),
+            denied_research_msg: std::sync::Mutex::new(String::new()),
+            sec_audit_ran: std::sync::atomic::AtomicBool::new(false),
+        };
+        let opts = AgentOptions {
+            mode: AgentMode::Plan,
+            roles: roles.clone(),
+            ..AgentOptions::default()
+        };
+        let mut agent = Agent::new(mock, ToolBox::new(work.clone()).unwrap(), opts, None, Vec::new());
+
+        let cancel = CancellationToken::new();
+        agent
+            .run_turn("check roles", &cancel, |_| {}, |_| {
+                panic!("Plan 模式合法自定义只读角色应直接放行，被提权 research 应直接拒绝")
+            })
+            .await
+            .unwrap();
+
+        let schema = agent.client().saw_schema.lock().unwrap().clone();
+        assert!(!schema.iter().any(|r| r == "research"), "可写 research 不得暴露: {schema:?}");
+        assert!(schema.iter().any(|r| r == "sec-audit"), "自定义只读角色应暴露: {schema:?}");
+        assert!(schema.iter().any(|r| r == "architect"));
+        assert!(schema.iter().any(|r| r == "reviewer"));
+        assert!(
+            agent
+                .client()
+                .denied_research_msg
+                .lock()
+                .unwrap()
+                .contains("权限拒绝"),
+            "可写 research 必须被拒绝"
+        );
+        assert!(
+            agent
+                .client()
+                .sec_audit_ran
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "自定义只读角色 sec-audit 必须可执行"
+        );
+
+        // 仅保留自定义只读角色 sec-audit 时 is_tool_totally_denied 与 Schema 一致
+        let deny_builtins: crate::permission::PermissionConfig = toml::from_str(
+            r#"
+            [plan.task]
+            "architect" = "deny"
+            "reviewer" = "deny"
+            "#,
+        )
+        .unwrap();
+        let only_custom = Agent::new(
+            PlanRoleMock {
+                saw_schema: std::sync::Mutex::new(Vec::new()),
+                denied_research_msg: std::sync::Mutex::new(String::new()),
+                sec_audit_ran: std::sync::atomic::AtomicBool::new(false),
+            },
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                mode: AgentMode::Plan,
+                permission: deny_builtins,
+                roles: roles.clone(),
+                ..AgentOptions::default()
+            },
+            None,
+            Vec::new(),
+        );
+        assert!(!only_custom.permissions.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
+        let only_custom_def = only_custom
+            .build_tool_definitions()
+            .into_iter()
+            .find(|t| t.function.name == "spawn_subagent")
+            .expect("仍有 sec-audit 可用，不得隐藏 spawn_subagent");
+        assert_eq!(
+            only_custom_def.function.parameters["properties"]["role"]["enum"],
+            serde_json::json!(["sec-audit"])
+        );
+
+        // 全部合法只读角色（含 sec-audit）都被禁止时，is_tool_totally_denied 与 Schema 同时隐藏工具
+        let deny_all: crate::permission::PermissionConfig = toml::from_str(
+            r#"
+            [plan.task]
+            "architect" = "deny"
+            "reviewer" = "deny"
+            "sec-audit" = "deny"
+            "#,
+        )
+        .unwrap();
+        let none_allowed = Agent::new(
+            PlanRoleMock {
+                saw_schema: std::sync::Mutex::new(Vec::new()),
+                denied_research_msg: std::sync::Mutex::new(String::new()),
+                sec_audit_ran: std::sync::atomic::AtomicBool::new(false),
+            },
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                mode: AgentMode::Plan,
+                permission: deny_all,
+                roles,
+                ..AgentOptions::default()
+            },
+            None,
+            Vec::new(),
+        );
+        assert!(none_allowed.permissions.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
+        assert!(
+            none_allowed
+                .build_tool_definitions()
+                .iter()
+                .all(|t| t.function.name != "spawn_subagent")
+        );
 
         fs::remove_dir_all(base).unwrap();
     }
