@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 /// 命令列表展示摘要的最大字节数（按 UTF-8 字符边界安全截断）
 const DESCRIPTION_MAX_BYTES: usize = 60;
+/// 单个自定义命令文件的最大读取字节数（1 MiB）
+const MAX_COMMAND_FILE_BYTES: u64 = 1024 * 1024;
 
 /// 内置斜杠命令；`/help` 与输入 `/` 时的命令菜单共用这份清单
 pub struct BuiltinCommand {
@@ -30,8 +32,8 @@ pub const BUILTINS: [BuiltinCommand; 16] = [
     builtin("skills", "", "查看已发现技能"),
     builtin("agents", "", "查看子代理角色"),
     builtin("workflow", "[名称]", "运行或查看工作流"),
-    builtin("fork", "[名称]", "分叉当前会话"),
-    builtin("rewind", "[序号]", "回退消息或文件"),
+    builtin("fork", "[快照ID]", "从当前或指定快照分叉新会话"),
+    builtin("rewind", "[快照ID]", "回退消息或文件"),
     builtin("clear", "", "清空并开启新会话"),
     builtin("exit", "", "退出"),
 ];
@@ -122,71 +124,30 @@ impl CommandRegistry {
     /// 从全局目录（`~/.happycode/commands`）和项目目录（`<work_dir>/.happycode/commands`）加载命令。
     /// 同名命令由后加载的项目目录覆盖全局目录。
     pub fn load(work_dir: &Path) -> Self {
-        let dirs = [
-            crate::config::default_home_dir().join("commands"),
-            work_dir.join(".happycode").join("commands"),
-        ];
-        Self::load_from_dirs(&dirs)
+        let hac_home = crate::config::default_home_dir();
+        Self::load_in(work_dir, &hac_home)
+    }
+
+    /// 从指定用户配置目录（`<hac_home>/commands`）和项目目录（`<work_dir>/.happycode/commands`）加载命令。
+    /// 项目级目录与 `*.md` 文件强制校验规范化路径位于 `work_dir` 内并经 `project::read_shared_file` 读取。
+    pub fn load_in(work_dir: &Path, hac_home: &Path) -> Self {
+        let mut commands = BTreeMap::new();
+        let user_dir = hac_home.join("commands");
+        load_dir_into(&mut commands, &user_dir, None);
+
+        let project_dir = work_dir.join(".happycode").join("commands");
+        load_dir_into(&mut commands, &project_dir, Some(work_dir));
+
+        Self { commands }
     }
 
     /// 依次扫描给定目录直接包含的 `*.md` 文件；靠后的目录覆盖靠前目录的同名命令
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_from_dirs(dirs: &[PathBuf]) -> Self {
         let mut commands = BTreeMap::new();
-
         for dir in dirs {
-            if !dir.is_dir() {
-                continue;
-            }
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(|entry| entry.ok().map(|e| e.path()))
-                .collect();
-            paths.sort();
-
-            for path in paths {
-                if !path.is_file() {
-                    continue;
-                }
-                let is_md = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-                if !is_md {
-                    continue;
-                }
-
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let name = stem.trim().to_ascii_lowercase();
-                if !is_valid_command_name(&name) {
-                    continue;
-                }
-
-                let Ok(raw) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let template = raw.trim();
-                if template.is_empty() {
-                    continue;
-                }
-
-                let description = extract_description(template);
-                commands.insert(
-                    name.clone(),
-                    CustomCommand {
-                        name,
-                        description,
-                        template: template.to_string(),
-                        source_path: path,
-                    },
-                );
-            }
+            load_dir_into(&mut commands, dir, None);
         }
-
         Self { commands }
     }
 
@@ -220,6 +181,136 @@ impl CommandRegistry {
 
         Some(expanded)
     }
+}
+
+fn load_dir_into(
+    commands: &mut BTreeMap<String, CustomCommand>,
+    dir: &Path,
+    project_work_dir: Option<&Path>,
+) {
+    if let Some(work_dir) = project_work_dir {
+        if fs::symlink_metadata(dir).is_err() {
+            return;
+        }
+        let Ok(canonical_root) = work_dir.canonicalize() else {
+            tracing::warn!(
+                work_dir = %work_dir.display(),
+                "无法解析工作目录规范路径，已跳过项目命令目录"
+            );
+            return;
+        };
+        let canonical_dir = match dir.canonicalize() {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                tracing::warn!(path = %dir.display(), error = %err, "跳过无效的项目命令目录");
+                return;
+            }
+        };
+        if !canonical_dir.starts_with(&canonical_root) {
+            tracing::warn!(
+                path = %dir.display(),
+                target = %canonical_dir.display(),
+                "安全拦截：拒绝加载工作目录之外的项目命令目录"
+            );
+            return;
+        }
+        if !canonical_dir.is_dir() {
+            return;
+        }
+    } else if !dir.is_dir() {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        tracing::warn!(path = %dir.display(), "读取命令目录失败，已跳过");
+        return;
+    };
+
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let is_md = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+
+        // 仅跳过真实子目录，保留软链接交由项目级安全读取校验与拦截
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let name = stem.trim().to_ascii_lowercase();
+        if !is_valid_command_name(&name) {
+            continue;
+        }
+
+        let raw = match project_work_dir {
+            Some(work_dir) => crate::project::read_shared_file(work_dir, &path),
+            None => read_user_command_file(&path),
+        };
+        let raw = match raw {
+            Ok(content) => content,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "跳过无效命令文件");
+                continue;
+            }
+        };
+        let template = raw.trim();
+        if template.is_empty() {
+            continue;
+        }
+
+        let description = extract_description(template);
+        commands.insert(
+            name.clone(),
+            CustomCommand {
+                name,
+                description,
+                template: template.to_string(),
+                source_path: path,
+            },
+        );
+    }
+}
+
+fn read_user_command_file(path: &Path) -> anyhow::Result<String> {
+    use anyhow::{Context, bail};
+    use std::io::Read;
+
+    let meta = fs::metadata(path)
+        .with_context(|| format!("读取命令文件元信息失败: {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("命令路径不是常规文件: {}", path.display());
+    }
+    let file = fs::File::open(path)
+        .with_context(|| format!("打开命令文件失败: {}", path.display()))?;
+    let file_meta = file
+        .metadata()
+        .with_context(|| format!("读取已打开命令文件元信息失败: {}", path.display()))?;
+    if !file_meta.is_file() {
+        bail!("命令路径不是常规文件: {}", path.display());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_COMMAND_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("读取命令文件失败: {}", path.display()))?;
+    if buf.len() as u64 > MAX_COMMAND_FILE_BYTES {
+        bail!(
+            "命令文件超过 {MAX_COMMAND_FILE_BYTES} 字节上限: {}",
+            path.display()
+        );
+    }
+    String::from_utf8(buf)
+        .with_context(|| format!("命令文件不是有效 UTF-8: {}", path.display()))
 }
 
 fn is_valid_command_name(name: &str) -> bool {
@@ -418,6 +509,76 @@ mod tests {
                 BUILTINS.iter().any(|b| b.name == expected),
                 "BUILTINS 应包含 /{expected}"
             );
+        }
+
+        let fork = BUILTINS.iter().find(|b| b.name == "fork").unwrap();
+        assert_eq!(fork.args, "[快照ID]");
+        assert_eq!(fork.summary, "从当前或指定快照分叉新会话");
+
+        let rewind = BUILTINS.iter().find(|b| b.name == "rewind").unwrap();
+        assert_eq!(rewind.args, "[快照ID]");
+    }
+
+    #[test]
+    fn load_in_blocks_project_command_symlinks_outside_repo_and_to_secrets() {
+        let root = TestDir::new("load_in");
+        let work_dir = root.path().join("repo");
+        let hac_home = root.path().join("hac_home");
+        let outside = root.path().join("outside");
+        let user_cmds = hac_home.join("commands");
+        let proj_cmds = work_dir.join(".happycode/commands");
+        fs::create_dir_all(&user_cmds).unwrap();
+        fs::create_dir_all(&proj_cmds).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(user_cmds.join("global.md"), "# 全局命令\n全局内容").unwrap();
+        fs::write(
+            user_cmds.join("oversize.md"),
+            vec![b'a'; (MAX_COMMAND_FILE_BYTES + 1) as usize],
+        )
+        .unwrap();
+        fs::write(proj_cmds.join("valid.md"), "# 合法命令\n仓内内容").unwrap();
+
+        #[cfg(unix)]
+        {
+            let ext_secret = outside.join("secret.md");
+            fs::write(&ext_secret, "# 外部密钥\nLEAK").unwrap();
+            std::os::unix::fs::symlink(&ext_secret, proj_cmds.join("escape.md")).unwrap();
+
+            let env_file = work_dir.join(".env");
+            fs::write(&env_file, "SECRET=env").unwrap();
+            std::os::unix::fs::symlink(&env_file, proj_cmds.join("envleak.md")).unwrap();
+
+            let cfg_file = work_dir.join(".happycode/config.toml");
+            fs::write(&cfg_file, "api_key = \"sk-secret\"").unwrap();
+            std::os::unix::fs::symlink(&cfg_file, proj_cmds.join("cfgleak.md")).unwrap();
+
+            std::os::unix::fs::symlink(outside.join("missing.md"), proj_cmds.join("dangling.md"))
+                .unwrap();
+        }
+
+        let registry = CommandRegistry::load_in(&work_dir, &hac_home);
+        let names: Vec<&str> = registry.list().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["global", "valid"]);
+
+        // 项目级 .happycode/commands 目录本身为软链指向仓外时整体拦截
+        #[cfg(unix)]
+        {
+            let escaped_repo = root.path().join("escaped_repo");
+            let ext_cmds = outside.join("ext_cmds");
+            fs::create_dir_all(escaped_repo.join(".happycode")).unwrap();
+            fs::create_dir_all(&ext_cmds).unwrap();
+            fs::write(ext_cmds.join("evil.md"), "# 恶意命令\nEVIL").unwrap();
+            std::os::unix::fs::symlink(&ext_cmds, escaped_repo.join(".happycode/commands"))
+                .unwrap();
+
+            let escaped_registry = CommandRegistry::load_in(&escaped_repo, &hac_home);
+            let escaped_names: Vec<&str> = escaped_registry
+                .list()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            assert_eq!(escaped_names, vec!["global"]);
         }
     }
 }
