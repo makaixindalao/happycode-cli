@@ -126,6 +126,11 @@ impl ToolBox {
         self.outputs_dir = dir.map(|d| d.canonicalize().unwrap_or(d));
     }
 
+    /// 将超长工具/报告文本落盘至当前 `outputs_dir`（若已配置），返回归档绝对路径
+    pub fn spill_output(&self, tool_name: &str, content: &str) -> Option<PathBuf> {
+        output::spill_archive(tool_name, content, self.outputs_dir.as_deref())
+    }
+
     /// 配置子进程 OS 沙箱后端与策略
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_sandbox(&mut self, sandbox: Arc<dyn ProcessSandbox>, policy: SandboxPolicy) {

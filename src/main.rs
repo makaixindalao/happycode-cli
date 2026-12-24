@@ -34,26 +34,36 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use rustyline::error::ReadlineError;
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::Arc;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentEvent, AgentOptions};
+use crate::agents::AgentRoleRegistry;
+use crate::checkpoint::CheckpointStore;
 use crate::commands::{BUILTINS, Command, CommandRegistry};
 use crate::composer::Draft;
-use crate::config::{CliOverrides, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_EFFORT, TrustPrompt};
+use crate::config::{
+    CliOverrides, Config, Connection, DEFAULT_CONTEXT_WINDOW, DEFAULT_EFFORT, TrustPrompt,
+    default_home_dir,
+};
+use crate::hooks::HookRunner;
 use crate::inbox::{Inbox, SendMode};
 use crate::input::{InputBox, MenuItem};
 use crate::llm::{LlmClient, LlmTarget, ModelLimits, OpenAiClient, is_cancelled_error};
+use crate::mcp::McpManager;
 use crate::models::{EffortSource, EffortSupport, ModelCatalog, REASONING_EFFORTS};
 use crate::permission::{AgentMode, ApprovalDecision, PLAN_GLOB_PATTERN};
 use crate::screen::{KEY_POLL, Screen, TICK};
 use crate::session::{SessionStore, default_sessions_dir, generate_session_id};
+use crate::skills::SkillRegistry;
 use crate::status::StatusInfo;
 use crate::style::{format_tokens, shorten_home};
 use crate::tools::ToolBox;
 use crate::ui::{Notice, StreamRenderer, WelcomeInfo};
+use crate::worktree::WorktreeManager;
 
 /// 接口没有声明容量时的兜底值
 const DEFAULT_LIMITS: ModelLimits = ModelLimits {
@@ -221,15 +231,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         mode = initial_mode.as_str(),
         "hac 会话已就绪"
     );
-    let options = AgentOptions {
-        model_limits,
-        mode: initial_mode,
-        permission: config.permission.clone(),
-        sandbox: config.sandbox.clone(),
-        project_guide: config.project_guide.clone(),
-        session_id: Some(store.session_id().to_string()),
-        ..AgentOptions::default()
-    };
+    let options = build_agent_options(&config, tools.root(), &store, model_limits, initial_mode);
 
     let active_model_label = config.model.clone();
 
@@ -958,6 +960,62 @@ fn expand_if_custom_command(input: &str, commands: &CommandRegistry) -> Option<S
     let name = parts.next()?.trim();
     let args = parts.next().unwrap_or("").trim();
     commands.expand(name, args)
+}
+
+fn build_agent_options(
+    config: &Config,
+    work_dir: &Path,
+    store: &SessionStore,
+    model_limits: ModelLimits,
+    mode: AgentMode,
+) -> AgentOptions {
+    let skills = SkillRegistry::discover(work_dir);
+    for notice in &skills.notices {
+        tracing::warn!(%notice, "技能发现提示");
+    }
+    let mcp = McpManager::new(config.mcp.clone(), work_dir.to_path_buf());
+    let hooks = HookRunner::new(&config.hooks, work_dir);
+    let roles = AgentRoleRegistry::load(work_dir);
+    let checkpoints = match CheckpointStore::open(work_dir.to_path_buf(), store.checkpoints_dir()) {
+        Ok(cp) => Some(cp),
+        Err(err) => {
+            tracing::warn!(
+                session_id = %store.session_id(),
+                error = %err,
+                "初始化会话 Checkpoint 存储失败，将禁用自动快照"
+            );
+            None
+        }
+    };
+    let worktrees_dir = default_home_dir()
+        .join("worktrees")
+        .join(store.session_id());
+    let worktrees = WorktreeManager::detect(work_dir, worktrees_dir);
+
+    AgentOptions {
+        model_limits,
+        mode,
+        permission: config.permission.clone(),
+        sandbox: config.sandbox.clone(),
+        project_guide: config.project_guide.clone(),
+        session_id: Some(store.session_id().to_string()),
+        config: Arc::new(config.clone()),
+        active_connection: Connection {
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+            model: config.model.clone(),
+            reasoning_effort: config.reasoning_effort.clone(),
+        },
+        skills,
+        mcp,
+        hooks,
+        roles,
+        checkpoints,
+        worktrees,
+        subagents_dir: Some(store.subagents_dir()),
+        max_turns: None,
+        allowed_tools: None,
+    }
 }
 
 fn dispatch_event(renderer: &mut StreamRenderer, event: AgentEvent<'_>) {
