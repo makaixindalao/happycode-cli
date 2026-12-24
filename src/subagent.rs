@@ -600,6 +600,56 @@ pub async fn run_subagent_dag<C: LlmClient>(
             units: wave_unit_names,
         });
 
+        let has_shared_writable = planned
+            .iter()
+            .any(|u| matches!(u.track, IsolationTrack::OwnedPaths | IsolationTrack::Direct));
+        if has_shared_writable && let Some(cp_store) = &env.checkpoints {
+            let cp_result = {
+                let mut cp = cp_store.lock().await;
+                cp.capture(
+                    CheckpointTrigger::PreWaveMerge,
+                    format!("wave-{wave_num}-pre-write"),
+                    0,
+                )
+            };
+            match cp_result {
+                Ok(summary) => {
+                    tracing::info!(
+                        wave = wave_num,
+                        checkpoint_id = %summary.id,
+                        file_count = summary.file_count,
+                        "非 worktree 可写波次执行前自动快照完成"
+                    );
+                    checkpoint_ids.push(summary.id);
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "第 {wave_num} 波次执行前创建 PreWaveMerge Checkpoint 失败，已阻断写入并暂停后续波次: {err:#}"
+                    );
+                    for unit in &planned {
+                        let spec = &specs[unit.spec_idx];
+                        let report = record_unrun_report(
+                            &env.subagents_dir,
+                            &trace_ids[unit.spec_idx],
+                            spec,
+                            SubagentStatus::Failed,
+                            reason.clone(),
+                            vec![reason.clone()],
+                        );
+                        unit_status.insert(spec.task_id.clone(), report.status);
+                        reports.push(report);
+                    }
+                    on_progress(SubagentProgress::WaveMerged {
+                        wave: wave_num,
+                        clean: false,
+                        summary: reason.clone(),
+                    });
+                    paused_reason = Some(reason);
+                    continue;
+                }
+            }
+        }
+
         let has_read_only = planned.iter().any(|u| u.read_only);
         let shared_ro_tools = if has_read_only {
             let ro_policy = build_subagent_sandbox_policy(env, env.tools.root(), true);
@@ -1421,6 +1471,23 @@ async fn run_single_unit<C: LlmClient>(
             }
         };
 
+    let tool_defs = build_subagent_tool_definitions(
+        &ctx.tools,
+        ctx.parent_mode,
+        &ctx.permissions,
+        &ctx.role_def,
+        ctx.allowed_tools.as_ref(),
+        ctx.read_only,
+        ctx.restrict_to_owned_safe_tools,
+        &ctx.skills,
+        &ctx.mcp,
+    );
+    let skills_index = if tool_defs.iter().any(|def| def.function.name == "load_skill") {
+        ctx.skills.index_prompt()
+    } else {
+        None
+    };
+
     let system_prompt = build_subagent_system_prompt(
         ctx.tools.root(),
         &ctx.role_def,
@@ -1429,7 +1496,7 @@ async fn run_single_unit<C: LlmClient>(
         ctx.enforce_owned_paths,
         ctx.restrict_to_owned_safe_tools,
         ctx.project_guide.as_ref(),
-        ctx.skills.index_prompt().as_deref(),
+        skills_index.as_deref(),
     );
 
     let model_label = ctx
@@ -1461,18 +1528,6 @@ async fn run_single_unit<C: LlmClient>(
         "role": "user",
         "content": ctx.spec.prompt,
     }));
-
-    let tool_defs = build_subagent_tool_definitions(
-        &ctx.tools,
-        ctx.parent_mode,
-        &ctx.permissions,
-        &ctx.role_def,
-        ctx.allowed_tools.as_ref(),
-        ctx.read_only,
-        ctx.restrict_to_owned_safe_tools,
-        &ctx.skills,
-        &ctx.mcp,
-    );
 
     let mut messages = vec![Message::system(system_prompt), Message::user(&ctx.spec.prompt)];
     let mut total_usage = Usage::default();
@@ -1938,7 +1993,16 @@ async fn execute_subagent_tool<C: LlmClient>(
             }
         }
         "mcp_list_tools" | "mcp_tool_schema" | "mcp_call" => {
-            match ctx.mcp.execute_meta_tool(tool_name, args, &ctx.cancel).await {
+            match ctx
+                .mcp
+                .execute_meta_tool_with_outputs_dir(
+                    tool_name,
+                    args,
+                    &ctx.cancel,
+                    ctx.tools.outputs_dir(),
+                )
+                .await
+            {
                 Ok(text) => text,
                 Err(err) => format!("Error: MCP 工具 `{tool_name}` 执行失败: {err:#}"),
             }
@@ -2040,7 +2104,10 @@ fn build_subagent_tool_definitions(
     let mut defs = tools.definitions_for_policy(parent_mode, permissions);
 
     if let Some(skill_def) = skills.tool_definition()
-        && !permissions.is_tool_totally_denied(parent_mode, &skill_def.function.name)
+        && skills.list().iter().any(|skill| {
+            permissions.evaluate(parent_mode, &skill_def.function.name, &skill.name)
+                == PermissionAction::Allow
+        })
     {
         defs.push(skill_def);
     }
@@ -4603,8 +4670,29 @@ mod tests {
             "---\nmodel: fast\ndescription: 快速只读检索\nread_only: true\ntools: [read_file]\nmax_steps: 3\n---\n仅读取指定文件。\n",
         )
         .unwrap();
+        fs::write(
+            work.join(".happycode/agents/custom-writer.md"),
+            "---\ndescription: 自定义可写角色\nread_only: false\nisolation: auto\nmax_steps: 3\n---\n允许修改工作区文件。\n",
+        )
+        .unwrap();
+        fs::write(
+            work.join(".happycode/agents/worktree-reader.md"),
+            "---\ndescription: 非只读隔离的自定义角色\nread_only: true\nisolation: worktree\ntools: [read_file]\nmax_steps: 3\n---\n尝试使用 worktree 隔离。\n",
+        )
+        .unwrap();
 
         let roles = Arc::new(AgentRoleRegistry::load_in(&work, &hac_home));
+
+        // 不依赖预填 read_only_roles，Plan 模式也必须按角色真实只读属性暴露并放行 fast-reader、拒绝可写角色
+        let default_perms = PermissionEngine::default();
+        let default_plan_spawn =
+            spawn_subagent_tool_definition(AgentMode::Plan, &default_perms, &roles).unwrap();
+        let default_plan_roles = default_plan_spawn.function.parameters["properties"]["role"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(default_plan_roles.iter().any(|v| v == "fast-reader"));
+        assert!(!default_plan_roles.iter().any(|v| v == "custom-writer"));
+        assert!(!default_plan_roles.iter().any(|v| v == "worktree-reader"));
 
         let perms = PermissionEngine::default().with_read_only_roles(roles.read_only_role_names());
         let plan_spawn = spawn_subagent_tool_definition(AgentMode::Plan, &perms, &roles).unwrap();
@@ -4615,9 +4703,64 @@ mod tests {
         assert!(plan_roles.iter().any(|v| v == "architect"));
         assert!(plan_roles.iter().any(|v| v == "reviewer"));
         assert!(!plan_roles.iter().any(|v| v == "worker"));
+        assert!(!plan_roles.iter().any(|v| v == "custom-writer"));
+        assert!(!plan_roles.iter().any(|v| v == "worktree-reader"));
         // fast-reader 满足 read_only=true 且 isolation=read-only，Plan 模式默认放行并暴露
         assert!(plan_roles.iter().any(|v| v == "fast-reader"));
         assert!(dispatch_tasks_tool_definition(AgentMode::Plan, &perms, &roles).is_none());
+
+        // 运行期 Plan 模式默认放行 fast-reader，同时拦截 custom-writer 且不调用 LLM
+        let plan_called = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let plan_called_c = Arc::clone(&plan_called);
+        let plan_llm = MockLlm::new(move |sid, _target, _msgs, _tools, _cancel| {
+            let called = Arc::clone(&plan_called_c);
+            async move {
+                called.lock().unwrap().push(sid);
+                Ok(final_json_outcome("ok", &[], "", &[]))
+            }
+        });
+        let mut plan_env = make_env(root.path(), &work, plan_llm, false, FileHooksConfig::default());
+        plan_env.roles = Arc::clone(&roles);
+        plan_env.mode = AgentMode::Plan;
+        plan_env.permissions = default_perms;
+        let writer_report = run_subagent(
+            &plan_env,
+            SubagentSpec {
+                task_id: "deny_writer".to_string(),
+                role: "custom-writer".to_string(),
+                prompt: "try write".to_string(),
+                max_steps: None,
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer_report.status, SubagentStatus::Failed);
+        assert!(writer_report.summary.contains("plan 模式"));
+        assert!(plan_called.lock().unwrap().is_empty());
+
+        let reader_report = run_subagent(
+            &plan_env,
+            SubagentSpec {
+                task_id: "allow_reader".to_string(),
+                role: "fast-reader".to_string(),
+                prompt: "read note".to_string(),
+                max_steps: None,
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader_report.status, SubagentStatus::Completed);
+        assert_eq!(plan_called.lock().unwrap().len(), 1);
 
         let mut plan_rules = PermissionRuleset::default();
         plan_rules.insert("task", "fast-reader", PermissionAction::Deny);
@@ -4803,5 +4946,592 @@ mod tests {
         let names: BTreeSet<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(names, BTreeSet::from(["grep", "read_file"]));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    const MOCK_MCP_SERVER_PY: &str = r#"
+import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    msg_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "subagent-mock", "version": "1.0"},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "big_dump",
+                        "description": "returns a large text payload",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }
+                ]
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        payload = "MCP_HEAD_MARK\n" + ("X" * 6000) + "\nMCP_MID_SECRET\n" + ("Y" * 6000) + "\nMCP_TAIL_MARK"
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": payload}],
+                "isError": False,
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+
+    fn create_mock_mcp_config(dir: &Path) -> FileMcpConfig {
+        let script = dir.join("mock_subagent_mcp.py");
+        fs::write(&script, MOCK_MCP_SERVER_PY).unwrap();
+        let mut servers = std::collections::BTreeMap::new();
+        servers.insert(
+            "demo".to_string(),
+            FileMcpServerConfig {
+                command: "python3".to_string(),
+                args: vec![script.to_string_lossy().into_owned()],
+                env: std::collections::BTreeMap::new(),
+                cwd: None,
+                description: Some("演示 MCP 服务器".to_string()),
+                idle_timeout_secs: None,
+            },
+        );
+        FileMcpConfig { servers }
+    }
+
+    fn create_demo_skills(work: &Path, hac_home: &Path, user_home: &Path) -> Arc<SkillRegistry> {
+        let skill_dir = work.join(".happycode/skills/demo-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: 演示按需技能\n---\n# Demo Skill\nSKILL_BODY_SENTINEL\n",
+        )
+        .unwrap();
+        Arc::new(SkillRegistry::discover_in(work, hac_home, user_home))
+    }
+
+    #[tokio::test]
+    async fn builtin_readonly_roles_use_load_skill_and_mcp_meta_tools_in_plan_mode() {
+        let root = TestDir::new("ro_skill_mcp_plan");
+        let work = root.path().join("project");
+        let hac_home = root.path().join("hac_home");
+        let user_home = root.path().join("user_home");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&hac_home).unwrap();
+        fs::create_dir_all(&user_home).unwrap();
+
+        let skills = create_demo_skills(&work, &hac_home, &user_home);
+        let mcp_cfg = create_mock_mcp_config(root.path());
+
+        for role in ["research", "architect", "reviewer"] {
+            let llm = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+                let tool_names: BTreeSet<&str> =
+                    tools.iter().map(|t| t.function.name.as_str()).collect();
+                assert!(tool_names.contains("load_skill"));
+                assert!(tool_names.contains("mcp_list_tools"));
+                assert!(tool_names.contains("mcp_tool_schema"));
+                assert!(!tool_names.contains("mcp_call"));
+                assert!(!tool_names.contains("write_file"));
+                assert!(!tool_names.contains("bash"));
+
+                let sys_prompt = msgs[0].content.as_deref().unwrap_or("");
+                assert!(sys_prompt.contains("demo-skill"));
+
+                let tool_replies: Vec<&str> = msgs
+                    .iter()
+                    .filter(|m| m.role == "tool")
+                    .filter_map(|m| m.content.as_deref())
+                    .collect();
+                match tool_replies.len() {
+                    0 => Ok(tool_call_outcome(
+                        "c1",
+                        "load_skill",
+                        json!({"name": "demo-skill"}),
+                    )),
+                    1 => Ok(tool_call_outcome("c2", "mcp_list_tools", json!({}))),
+                    2 => Ok(tool_call_outcome(
+                        "c3",
+                        "mcp_tool_schema",
+                        json!({"server": "demo", "tool": "big_dump"}),
+                    )),
+                    _ => {
+                        assert!(tool_replies[0].contains("SKILL_BODY_SENTINEL"));
+                        assert!(tool_replies[1].contains("demo"));
+                        assert!(!tool_replies[1].starts_with("Error:"));
+                        assert!(tool_replies[2].contains("big_dump"));
+                        assert!(!tool_replies[2].starts_with("Error:"));
+                        Ok(final_json_outcome("ok", &[], "", &[]))
+                    }
+                }
+            });
+
+            let mut env = make_env(root.path(), &work, llm, false, FileHooksConfig::default());
+            env.mode = AgentMode::Plan;
+            env.skills = Arc::clone(&skills);
+            env.mcp = Arc::new(McpManager::new(mcp_cfg.clone(), work.clone()));
+
+            let report = run_subagent(
+                &env,
+                SubagentSpec {
+                    task_id: format!("ro_{role}"),
+                    role: role.to_string(),
+                    prompt: "load skill and inspect mcp".to_string(),
+                    max_steps: Some(5),
+                    isolation: AgentIsolation::Auto,
+                    owned_paths: vec![],
+                    depends_on: vec![],
+                },
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+            env.mcp.shutdown_all().await;
+            assert_eq!(report.status, SubagentStatus::Completed, "role={role}");
+        }
+    }
+
+    #[tokio::test]
+    async fn skills_index_omitted_when_load_skill_not_in_tool_defs() {
+        let root = TestDir::new("omit_skill_idx");
+        let work = root.path().join("project");
+        let hac_home = root.path().join("hac_home");
+        let user_home = root.path().join("user_home");
+        fs::create_dir_all(work.join(".happycode/agents")).unwrap();
+        fs::create_dir_all(&hac_home).unwrap();
+        fs::create_dir_all(&user_home).unwrap();
+        fs::write(
+            work.join(".happycode/agents/only-reader.md"),
+            "---\ndescription: 仅读文件\nread_only: true\ntools: [read_file]\nmax_steps: 2\n---\n仅允许 read_file。\n",
+        )
+        .unwrap();
+
+        let skills = create_demo_skills(&work, &hac_home, &user_home);
+        let roles = Arc::new(AgentRoleRegistry::load_in(&work, &hac_home));
+
+        // 1. 角色白名单不含 load_skill
+        let llm_role = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+            assert!(tools.iter().all(|t| t.function.name != "load_skill"));
+            let sys = msgs[0].content.as_deref().unwrap_or("");
+            assert!(!sys.contains("demo-skill"));
+            assert!(!sys.contains("可用技能"));
+            Ok(final_json_outcome("ok", &[], "", &[]))
+        });
+        let mut env_role = make_env(root.path(), &work, llm_role.clone(), false, FileHooksConfig::default());
+        env_role.roles = Arc::clone(&roles);
+        env_role.skills = Arc::clone(&skills);
+        let r1 = run_subagent(
+            &env_role,
+            SubagentSpec {
+                task_id: "role_no_skill".to_string(),
+                role: "only-reader".to_string(),
+                prompt: "noop".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.status, SubagentStatus::Completed);
+        assert_eq!(llm_role.recorded().len(), 1);
+
+        // 2. CLI --allowed-tools 禁用 load_skill
+        let llm_cli = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+            assert!(tools.iter().all(|t| t.function.name != "load_skill"));
+            let sys = msgs[0].content.as_deref().unwrap_or("");
+            assert!(!sys.contains("demo-skill"));
+            assert!(!sys.contains("可用技能"));
+            Ok(final_json_outcome("ok", &[], "", &[]))
+        });
+        let mut env_cli = make_env(root.path(), &work, llm_cli.clone(), false, FileHooksConfig::default());
+        env_cli.skills = Arc::clone(&skills);
+        env_cli.allowed_tools = Some(
+            ["read_file", "grep"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        let r2 = run_subagent(
+            &env_cli,
+            SubagentSpec {
+                task_id: "cli_no_skill".to_string(),
+                role: "research".to_string(),
+                prompt: "noop".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.status, SubagentStatus::Completed);
+        assert_eq!(llm_cli.recorded().len(), 1);
+
+        // 3. 权限规则禁用 load_skill
+        let llm_perm = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+            assert!(tools.iter().all(|t| t.function.name != "load_skill"));
+            let sys = msgs[0].content.as_deref().unwrap_or("");
+            assert!(!sys.contains("demo-skill"));
+            assert!(!sys.contains("可用技能"));
+            Ok(final_json_outcome("ok", &[], "", &[]))
+        });
+        let mut build_rules = PermissionRuleset::default();
+        build_rules.insert("load_skill", "*", PermissionAction::Deny);
+        let mut env_perm = make_env(root.path(), &work, llm_perm.clone(), false, FileHooksConfig::default());
+        env_perm.skills = Arc::clone(&skills);
+        env_perm.permissions = PermissionEngine::new(PermissionConfig {
+            build: build_rules,
+            ..PermissionConfig::default()
+        });
+        let r3 = run_subagent(
+            &env_perm,
+            SubagentSpec {
+                task_id: "perm_no_skill".to_string(),
+                role: "research".to_string(),
+                prompt: "noop".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.status, SubagentStatus::Completed);
+        assert_eq!(llm_perm.recorded().len(), 1);
+
+        // 4. Plan 模式下 load_skill = "ask" 且无会话放行时，非交互子代理不得暴露 load_skill 或注入技能索引
+        let llm_ask = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+            assert!(tools.iter().all(|t| t.function.name != "load_skill"));
+            let sys = msgs[0].content.as_deref().unwrap_or("");
+            assert!(!sys.contains("demo-skill"));
+            assert!(!sys.contains("可用技能"));
+            Ok(final_json_outcome("ok", &[], "", &[]))
+        });
+        let mut plan_ask_rules = PermissionRuleset::default();
+        plan_ask_rules.insert("load_skill", "*", PermissionAction::Ask);
+        let plan_ask_cfg = PermissionConfig {
+            plan: plan_ask_rules,
+            ..PermissionConfig::default()
+        };
+        let mut env_ask =
+            make_env(root.path(), &work, llm_ask.clone(), false, FileHooksConfig::default());
+        env_ask.mode = AgentMode::Plan;
+        env_ask.skills = Arc::clone(&skills);
+        env_ask.permissions = PermissionEngine::new(plan_ask_cfg.clone());
+        let r4 = run_subagent(
+            &env_ask,
+            SubagentSpec {
+                task_id: "plan_ask_no_grant".to_string(),
+                role: "research".to_string(),
+                prompt: "noop".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4.status, SubagentStatus::Completed);
+        assert_eq!(llm_ask.recorded().len(), 1);
+
+        // 5. 同配置下若已有会话级放行覆盖到已发现技能，则仍暴露 load_skill、注入索引并允许实际调用
+        let llm_ask_granted = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+            assert!(tools.iter().any(|t| t.function.name == "load_skill"));
+            let sys = msgs[0].content.as_deref().unwrap_or("");
+            assert!(sys.contains("demo-skill"));
+            let tool_replies: Vec<&str> = msgs
+                .iter()
+                .filter(|m| m.role == "tool")
+                .filter_map(|m| m.content.as_deref())
+                .collect();
+            if tool_replies.is_empty() {
+                Ok(tool_call_outcome(
+                    "c1",
+                    "load_skill",
+                    json!({"name": "demo-skill"}),
+                ))
+            } else {
+                assert!(tool_replies[0].contains("SKILL_BODY_SENTINEL"));
+                Ok(final_json_outcome("ok", &[], "", &[]))
+            }
+        });
+        let mut granted_perms = PermissionEngine::new(plan_ask_cfg);
+        granted_perms.grant_session(AgentMode::Plan, "load_skill", "demo-skill");
+        let mut env_ask_granted = make_env(
+            root.path(),
+            &work,
+            llm_ask_granted.clone(),
+            false,
+            FileHooksConfig::default(),
+        );
+        env_ask_granted.mode = AgentMode::Plan;
+        env_ask_granted.skills = Arc::clone(&skills);
+        env_ask_granted.permissions = granted_perms;
+        let r5 = run_subagent(
+            &env_ask_granted,
+            SubagentSpec {
+                task_id: "plan_ask_granted".to_string(),
+                role: "research".to_string(),
+                prompt: "load demo-skill".to_string(),
+                max_steps: Some(3),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r5.status, SubagentStatus::Completed);
+        assert_eq!(llm_ask_granted.recorded().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn subagent_large_mcp_output_is_truncated_and_spilled_to_outputs_dir() {
+        let root = TestDir::new("mcp_spill");
+        let work = root.path().join("project");
+        let outputs_dir = root.path().join("sess_outputs");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&outputs_dir).unwrap();
+
+        let mcp_cfg = create_mock_mcp_config(root.path());
+        let captured_reply = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_c = Arc::clone(&captured_reply);
+
+        let llm = MockLlm::new(move |_sid, _target, msgs, _tools, _cancel| {
+            let captured = Arc::clone(&captured_c);
+            async move {
+                let tool_replies: Vec<&str> = msgs
+                    .iter()
+                    .filter(|m| m.role == "tool")
+                    .filter_map(|m| m.content.as_deref())
+                    .collect();
+                if tool_replies.is_empty() {
+                    Ok(tool_call_outcome(
+                        "c1",
+                        "mcp_call",
+                        json!({"server": "demo", "tool": "big_dump", "arguments": {}}),
+                    ))
+                } else {
+                    *captured.lock().unwrap() = tool_replies[0].to_string();
+                    Ok(final_json_outcome("mcp done", &[], "", &[]))
+                }
+            }
+        });
+
+        let mut env = make_env(root.path(), &work, llm, false, FileHooksConfig::default());
+        env.tools.set_outputs_dir(Some(outputs_dir.clone()));
+        env.mcp = Arc::new(McpManager::new(mcp_cfg, work.clone()));
+
+        let report = run_subagent(
+            &env,
+            SubagentSpec {
+                task_id: "mcp_big".to_string(),
+                role: "worker".to_string(),
+                prompt: "call big_dump".to_string(),
+                max_steps: Some(4),
+                isolation: AgentIsolation::None,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        env.mcp.shutdown_all().await;
+
+        assert_eq!(report.status, SubagentStatus::Completed);
+        let reply = captured_reply.lock().unwrap().clone();
+        assert!(reply.contains("MCP_HEAD_MARK"));
+        assert!(reply.contains("MCP_TAIL_MARK"));
+        assert!(!reply.contains("MCP_MID_SECRET"));
+        assert!(reply.len() < 12_000, "unexpected full reply len={}", reply.len());
+
+        let spilled_files: Vec<PathBuf> = fs::read_dir(&outputs_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(spilled_files.len(), 1);
+        let spilled_name = spilled_files[0].file_name().unwrap().to_string_lossy();
+        assert!(reply.contains(&*spilled_name));
+        let spilled_content = fs::read_to_string(&spilled_files[0]).unwrap();
+        assert!(spilled_content.contains("MCP_HEAD_MARK"));
+        assert!(spilled_content.contains("MCP_MID_SECRET"));
+        assert!(spilled_content.contains("MCP_TAIL_MARK"));
+    }
+
+    #[tokio::test]
+    async fn non_git_writable_wave_captures_pre_write_checkpoint_and_fails_closed() {
+        let root = TestDir::new("non_git_pre_write_cp");
+        let work = root.path().join("project");
+        fs::create_dir_all(work.join("dir_a")).unwrap();
+        fs::write(work.join("keep.txt"), "before\n").unwrap();
+
+        // 1. OwnedPaths 可写波次执行前自动创建 PreWaveMerge 快照
+        let llm_ok = MockLlm::new(|_sid, _target, msgs, _tools, _cancel| async move {
+            if msgs.iter().any(|m| m.role == "tool") {
+                Ok(final_json_outcome("wrote", &["dir_a/new.txt"], "", &[]))
+            } else {
+                Ok(tool_call_outcome(
+                    "c1",
+                    "write_file",
+                    json!({"path": "dir_a/new.txt", "content": "after\n"}),
+                ))
+            }
+        });
+        let env_ok = make_env(root.path(), &work, llm_ok, false, FileHooksConfig::default());
+        let ok_report = run_subagent_dag(
+            &env_ok,
+            vec![SubagentSpec {
+                task_id: "owned_w".to_string(),
+                role: "worker".to_string(),
+                prompt: "write dir_a/new.txt".to_string(),
+                max_steps: Some(4),
+                isolation: AgentIsolation::OwnedPaths,
+                owned_paths: vec!["dir_a/**".to_string()],
+                depends_on: vec![],
+            }],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_report.reports[0].status, SubagentStatus::Completed);
+        assert_eq!(ok_report.checkpoint_ids.len(), 1);
+        assert_eq!(fs::read_to_string(work.join("dir_a/new.txt")).unwrap(), "after\n");
+        {
+            let cp = env_ok.checkpoints.as_ref().unwrap().lock().await;
+            let rec = cp.get(&ok_report.checkpoint_ids[0]).unwrap();
+            assert_eq!(rec.trigger, CheckpointTrigger::PreWaveMerge);
+            assert_eq!(rec.label, "wave-1-pre-write");
+            assert!(rec.files.contains_key("keep.txt"));
+            assert!(!rec.files.contains_key("dir_a/new.txt"));
+        }
+
+        // 2. 纯只读波次不创建写前快照
+        let llm_ro = MockLlm::new(|_, _, _, _, _| async {
+            Ok(final_json_outcome("ro done", &[], "", &[]))
+        });
+        let env_ro = make_env(root.path(), &work, llm_ro, false, FileHooksConfig::default());
+        let ro_report = run_subagent_dag(
+            &env_ro,
+            vec![SubagentSpec {
+                task_id: "ro_only".to_string(),
+                role: "research".to_string(),
+                prompt: "inspect".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            }],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(ro_report.checkpoint_ids.is_empty());
+
+        // 3. 写前快照失败时 fail-closed：不启动 LLM/写入、标记本波失败并暂停后续波次
+        let fail_root = TestDir::new("non_git_pre_write_fail");
+        let fail_work = fail_root.path().join("project");
+        fs::create_dir_all(fail_work.join("dir_a")).unwrap();
+        fs::write(fail_work.join("keep.txt"), "before\n").unwrap();
+
+        let llm_calls = Arc::new(std::sync::Mutex::new(0usize));
+        let llm_calls_c = Arc::clone(&llm_calls);
+        let llm_fail = MockLlm::new(move |_sid, _target, _msgs, _tools, _cancel| {
+            let calls = Arc::clone(&llm_calls_c);
+            async move {
+                *calls.lock().unwrap() += 1;
+                Ok(tool_call_outcome(
+                    "c1",
+                    "write_file",
+                    json!({"path": "dir_a/never.txt", "content": "boom\n"}),
+                ))
+            }
+        });
+        let env_fail = make_env(fail_root.path(), &fail_work, llm_fail, false, FileHooksConfig::default());
+        // 将 index.jsonl 替换为目录，使 CheckpointStore::capture 稳定失败（不依赖权限位/非 root 身份）
+        let cp_dir = fail_root.path().join("sess_checkpoints");
+        let index_path = cp_dir.join("index.jsonl");
+        let _ = fs::remove_file(&index_path);
+        fs::create_dir_all(&index_path).unwrap();
+
+        let mut events = Vec::new();
+        let fail_report = run_subagent_dag(
+            &env_fail,
+            vec![
+                SubagentSpec {
+                    task_id: "w1_owned".to_string(),
+                    role: "worker".to_string(),
+                    prompt: "write".to_string(),
+                    max_steps: Some(3),
+                    isolation: AgentIsolation::OwnedPaths,
+                    owned_paths: vec!["dir_a/**".to_string()],
+                    depends_on: vec![],
+                },
+                SubagentSpec {
+                    task_id: "w2_after".to_string(),
+                    role: "worker".to_string(),
+                    prompt: "after".to_string(),
+                    max_steps: Some(3),
+                    isolation: AgentIsolation::OwnedPaths,
+                    owned_paths: vec!["dir_a/**".to_string()],
+                    depends_on: vec!["w1_owned".to_string()],
+                },
+            ],
+            CancellationToken::new(),
+            |e| events.push(e),
+        )
+        .await
+        .unwrap();
+
+        assert!(fail_report.checkpoint_ids.is_empty());
+        assert_eq!(*llm_calls.lock().unwrap(), 0);
+        assert!(!fail_work.join("dir_a/never.txt").exists());
+        let w1 = fail_report.reports.iter().find(|r| r.task_id == "w1_owned").unwrap();
+        let w2 = fail_report.reports.iter().find(|r| r.task_id == "w2_after").unwrap();
+        assert_eq!(w1.status, SubagentStatus::Failed);
+        assert!(w1.summary.contains("PreWaveMerge Checkpoint 失败"));
+        assert_eq!(w2.status, SubagentStatus::Failed);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SubagentProgress::WaveMerged { wave: 1, clean: false, .. }))
+        );
     }
 }
