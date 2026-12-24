@@ -1,23 +1,31 @@
-//! 交互层：带上下边线与状态栏的输入框、`/` 命令菜单、`Tab`/`Shift+Tab` 权限模式切换、Ctrl+C 双击退出。
+//! 交互层：带上下边线与状态栏的输入框、`/` 命令菜单、`@path` 文件引用补全、
+//! `Tab`/`Shift+Tab` 权限模式切换、多行输入与 `$EDITOR`、通用终端选择器、Ctrl+C 双击退出。
 //!
-//! 上边线属于提示符；下边线、命令菜单与状态栏借 rustyline 的 Hint 画在光标下方，提交时自动擦除。
+//! 上边线属于提示符；下边线、菜单与状态栏借 rustyline 的 Hint 画在光标下方，提交时自动擦除。
 
+use ignore::WalkBuilder;
 use rustyline::completion::Completer;
 use rustyline::config::BellStyle;
 use rustyline::error::ReadlineError;
 use rustyline::highlight::{CmdKind, Highlighter};
 use rustyline::hint::{Hint, Hinter};
 use rustyline::history::{DefaultHistory, SearchDirection};
-use rustyline::validate::Validator;
+use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{
     Cmd, ColorMode, CompletionType, ConditionalEventHandler, Config, Context, Editor, Event,
     EventContext, EventHandler, Helper, KeyCode, KeyEvent, Modifiers, Movement, RepeatCount,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::cmp::Reverse;
+use std::env;
+use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
 use crate::composer::Draft;
@@ -26,15 +34,24 @@ use crate::status::{StatusInfo, render_status, rule};
 use crate::style::{ACCENT_STRONG, MUTED, PROMPT, STRONG, WARNING, fit, pad, paint};
 
 const EXIT_NOTICE: &str = "  再按一次 Ctrl+C 退出";
-/// 菜单最多同时显示的命令条数
+/// 菜单最多同时显示的条数
 const MENU_MAX_ROWS: usize = 10;
+/// `@path` 索引最多缓存的相对路径数量，避免误入超大目录时卡顿
+const MAX_INDEX_FILES: usize = 20_000;
+/// `@path` 模糊检索保留的候选上限，支持 ↑↓ 滚动浏览
+const MAX_FILE_MATCHES: usize = 100;
 /// 输入框与状态栏占用的行数，外加给上文留出的最小空间
 const RESERVED_ROWS: usize = 8;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct InputBox {
     editor: Editor<InputHelper, DefaultHistory>,
     exit_guard: ExitGuard,
+    open_editor: EditorTrigger,
     menu: SharedMenu,
+    file_menu: SharedFileMenu,
+    file_index: SharedFileIndex,
     mode: SharedMode,
     use_color: bool,
 }
@@ -46,7 +63,10 @@ impl InputBox {
         use_color: bool,
     ) -> rustyline::Result<Self> {
         let exit_guard = ExitGuard::default();
+        let open_editor = EditorTrigger::default();
         let menu = SharedMenu::new(commands);
+        let file_menu = SharedFileMenu::default();
+        let file_index = SharedFileIndex::lazy_cwd();
         let mode = SharedMode::new(initial_mode);
         let config = Config::builder()
             // 底部内容常驻后，行尾按 → 会被视作「补全 Hint」并响铃，因此关闭铃声
@@ -60,7 +80,10 @@ impl InputBox {
         editor.set_helper(Some(InputHelper {
             footer: None,
             exit_guard: exit_guard.clone(),
+            open_editor: open_editor.clone(),
             menu: menu.clone(),
+            file_menu: file_menu.clone(),
+            file_index: file_index.clone(),
             mode: mode.clone(),
             submitted: Cell::new(false),
             use_color,
@@ -69,20 +92,46 @@ impl InputBox {
             KeyEvent::ctrl('C'),
             EventHandler::Conditional(Box::new(exit_guard.clone())),
         );
+        // Ctrl+J 与 Alt+Enter（含发送 ESC LF 的终端）插入换行而不提交
+        for key in [
+            KeyEvent::ctrl('J'),
+            KeyEvent(KeyCode::Enter, Modifiers::ALT),
+            KeyEvent(KeyCode::Char('J'), Modifiers::CTRL | Modifiers::ALT),
+        ] {
+            editor.bind_sequence(key, EventHandler::Simple(Cmd::Newline));
+        }
+        // Ctrl+G 唤起外部编辑器编辑多行文本并回填（非 TTY 时安全忽略）
+        editor.bind_sequence(
+            KeyEvent::ctrl('G'),
+            EventHandler::Conditional(Box::new(ExternalEditorKey {
+                exit_guard: exit_guard.clone(),
+                open_editor: open_editor.clone(),
+            })),
+        );
+        // Enter：优先交回 / 命令菜单提交；@path 菜单打开时插入补全；行尾反斜杠时续行
+        editor.bind_sequence(
+            KeyEvent(KeyCode::Enter, Modifiers::NONE),
+            EventHandler::Conditional(Box::new(EnterKey {
+                menu: menu.clone(),
+                file_menu: file_menu.clone(),
+            })),
+        );
         for (code, down) in [(KeyCode::Up, false), (KeyCode::Down, true)] {
             editor.bind_sequence(
                 KeyEvent(code, Modifiers::NONE),
                 EventHandler::Conditional(Box::new(MenuKey {
                     menu: menu.clone(),
+                    file_menu: file_menu.clone(),
                     down,
                 })),
             );
         }
-        // Tab：命令菜单关闭时切换 build / plan，命令菜单打开时回退给默认补全
+        // Tab：菜单关闭时切换 build / plan，`/` 或 `@path` 菜单打开时回退给补全
         editor.bind_sequence(
             KeyEvent(KeyCode::Tab, Modifiers::NONE),
             EventHandler::Conditional(Box::new(ModeToggle {
                 menu: menu.clone(),
+                file_menu: file_menu.clone(),
                 mode: mode.clone(),
                 exit_guard: exit_guard.clone(),
                 allow_menu_complete: true,
@@ -97,6 +146,7 @@ impl InputBox {
                 key,
                 EventHandler::Conditional(Box::new(ModeToggle {
                     menu: menu.clone(),
+                    file_menu: file_menu.clone(),
                     mode: mode.clone(),
                     exit_guard: exit_guard.clone(),
                     allow_menu_complete: false,
@@ -106,7 +156,10 @@ impl InputBox {
         Ok(Self {
             editor,
             exit_guard,
+            open_editor,
             menu,
+            file_menu,
+            file_index,
             mode,
             use_color,
         })
@@ -117,53 +170,93 @@ impl InputBox {
         self.mode.get()
     }
 
-    /// 绘制输入框并读取一行；连按两次 Ctrl+C 与 Ctrl+D 一样返回 `ReadlineError::Eof`
+    /// 设置 `@path` 补全使用的文件索引（供调用方显式绑定工作目录）
+    #[allow(dead_code)] // 由后续交互层单元接入
+    pub fn set_file_index(&mut self, index: FileIndex) {
+        self.file_index.set(index);
+    }
+
+    /// 刷新 `@path` 文件索引缓存
+    #[allow(dead_code)] // 由后续交互层单元接入
+    pub fn refresh_file_index(&mut self) {
+        self.file_index.refresh();
+    }
+
+    /// 绘制输入框并读取一行（支持多行输入）；连按两次 Ctrl+C 与 Ctrl+D 一样返回 `ReadlineError::Eof`
     /// `draft` 是预先填入的内容，如上一轮运行期间没来得及发出的输入
     pub fn read_line(&mut self, status: &StatusInfo, draft: &Draft) -> rustyline::Result<String> {
-        self.exit_guard.disarm();
         self.mode.set(status.mode);
+        let mut current_draft = draft.clone();
 
-        // 输出不是终端时没有宽度可言，退化为普通提示符
-        let Some((cols, rows)) = self.editor.dimensions() else {
-            return self.editor.readline_with_initial(PROMPT, draft.split());
-        };
-        let (cols, rows) = (usize::from(cols), usize::from(rows));
-        self.menu.lock().max_rows = rows.saturating_sub(RESERVED_ROWS).min(MENU_MAX_ROWS);
-        if let Some(helper) = self.editor.helper_mut() {
-            helper.submitted.set(false);
-            helper.footer = Some(Footer {
-                rule: rule(cols, self.use_color),
-                status: status.clone(),
-                cols,
-            });
-        }
+        loop {
+            self.exit_guard.disarm();
+            self.open_editor.clear();
 
-        let raw = format!("{}\n{PROMPT}", rule(cols, false));
-        let styled = format!(
-            "{}\n{}",
-            rule(cols, self.use_color),
-            paint(self.use_color, ACCENT_STRONG, PROMPT)
-        );
-        let result = self
-            .editor
-            .readline_with_initial(&(raw, styled), draft.split());
-
-        // 标准输入不是终端时 rustyline 不绘制提示符，也就没有需要修整的内容
-        if !io::stdin().is_terminal() {
-            return result;
-        }
-        match result {
-            // 没有内容的输入框不留在历史画面里（空行 + 提示符共 2 行）
-            Ok(line) if line.is_empty() => {
-                emit("\x1b[2A\x1b[J");
-                Ok(line)
+            // 输出不是终端时没有宽度可言，退化为普通提示符
+            let Some((cols, rows)) = self.editor.dimensions() else {
+                let result = self
+                    .editor
+                    .readline_with_initial(PROMPT, current_draft.split());
+                if self.open_editor.take() {
+                    if let Ok(line) = result {
+                        let edited = edit_in_external_editor(&line).unwrap_or(line);
+                        current_draft = Draft::from(edited);
+                        continue;
+                    }
+                    return result;
+                }
+                return result;
+            };
+            let (cols, rows) = (usize::from(cols), usize::from(rows));
+            let max_rows = rows.saturating_sub(RESERVED_ROWS).min(MENU_MAX_ROWS);
+            self.menu.lock().max_rows = max_rows;
+            self.file_menu.lock().max_rows = max_rows;
+            if let Some(helper) = self.editor.helper_mut() {
+                helper.submitted.set(false);
+                helper.footer = Some(Footer {
+                    rule: rule(cols, self.use_color),
+                    status: status.clone(),
+                    cols,
+                });
             }
-            Err(ReadlineError::Eof) => {
-                emit("\x1b[2A\x1b[J");
-                Err(ReadlineError::Eof)
+
+            let raw = format!("{}\n{PROMPT}", rule(cols, false));
+            let styled = format!(
+                "{}\n{}",
+                rule(cols, self.use_color),
+                paint(self.use_color, ACCENT_STRONG, PROMPT)
+            );
+            let result = self
+                .editor
+                .readline_with_initial(&(raw, styled), current_draft.split());
+
+            // Ctrl+G 已在 rustyline 内部恢复终端规范模式，这里安全唤起外部编辑器并回填草稿
+            if self.open_editor.take() {
+                if let Ok(line) = result {
+                    let edited = edit_in_external_editor(&line).unwrap_or(line);
+                    current_draft = Draft::from(edited);
+                    continue;
+                }
+                return result;
             }
-            Ok(line) => Ok(self.resolve_menu_choice(line)),
-            Err(err) => Err(err),
+
+            // 标准输入不是终端时 rustyline 不绘制提示符，也就没有需要修整的内容
+            if !io::stdin().is_terminal() {
+                return result;
+            }
+            return match result {
+                // 没有内容的输入框不留在历史画面里（空行 + 提示符共 2 行）
+                Ok(line) if line.is_empty() => {
+                    emit("\x1b[2A\x1b[J");
+                    Ok(line)
+                }
+                Err(ReadlineError::Eof) => {
+                    emit("\x1b[2A\x1b[J");
+                    Err(ReadlineError::Eof)
+                }
+                Ok(line) => Ok(self.resolve_menu_choice(line)),
+                Err(err) => Err(err),
+            };
         }
     }
 
@@ -234,6 +327,639 @@ impl ConditionalEventHandler for ExitGuard {
     }
 }
 
+/// 标记 Ctrl+G 请求退出 rustyline 以唤起外部编辑器
+#[derive(Clone, Default)]
+struct EditorTrigger(Arc<AtomicBool>);
+
+impl EditorTrigger {
+    fn arm(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn clear(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> bool {
+        self.0.swap(false, Ordering::Relaxed)
+    }
+}
+
+struct ExternalEditorKey {
+    exit_guard: ExitGuard,
+    open_editor: EditorTrigger,
+}
+
+impl ConditionalEventHandler for ExternalEditorKey {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Some(Cmd::Noop);
+        }
+        self.exit_guard.disarm();
+        self.open_editor.arm();
+        // 使用 AcceptLine 立即返回当前缓冲全文并绕过续行校验，且自动恢复规范终端模式
+        Some(Cmd::AcceptLine)
+    }
+}
+
+/// 判断输入末尾是否以奇数个连续反斜杠结尾（行尾反斜杠续行）
+pub(crate) fn ends_with_continuation(input: &str) -> bool {
+    let backslashes = input.chars().rev().take_while(|&ch| ch == '\\').count();
+    backslashes % 2 == 1
+}
+
+/// 在光标位于行尾且存在反斜杠续行时，立即把续行反斜杠替换为换行符
+fn apply_continuation(line: &str, pos: usize) -> Option<Cmd> {
+    if pos == line.len() && ends_with_continuation(line) {
+        Some(Cmd::Replace(
+            Movement::BackwardChar(1),
+            Some("\n".to_string()),
+        ))
+    } else {
+        None
+    }
+}
+
+/// 解析 `$VISUAL` / `$EDITOR` / `vi`
+fn resolve_editor_command() -> String {
+    env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "vi".to_string())
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn create_editor_temp_file(initial: &str) -> io::Result<TempFileGuard> {
+    let dir = env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("hac-input-{pid}-{nanos}-{seq}.md"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                file.write_all(initial.as_bytes())?;
+                file.flush()?;
+                return Ok(TempFileGuard(path));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "无法创建外部编辑器临时文件",
+    ))
+}
+
+fn normalize_edited_text(initial: &str, edited: String) -> String {
+    let normalized = edited.replace("\r\n", "\n");
+    if !initial.ends_with('\n') && normalized.ends_with('\n') {
+        normalized[..normalized.len() - 1].to_string()
+    } else {
+        normalized
+    }
+}
+
+fn edit_in_external_editor(initial: &str) -> io::Result<String> {
+    let guard = create_editor_temp_file(initial)?;
+    let editor = resolve_editor_command();
+    let status = run_editor_command(&editor, &guard.0)?;
+    if !status.success() {
+        return Err(io::Error::other(format!("外部编辑器异常退出: {status}")));
+    }
+    let content = fs::read_to_string(&guard.0)?;
+    Ok(normalize_edited_text(initial, content))
+}
+
+#[cfg(unix)]
+fn run_editor_command(editor: &str, path: &Path) -> io::Result<std::process::ExitStatus> {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("hac-editor")
+        .arg(path)
+        .status()
+}
+
+#[cfg(not(unix))]
+fn run_editor_command(editor: &str, path: &Path) -> io::Result<std::process::ExitStatus> {
+    let mut parts = editor.split_whitespace();
+    let program = parts
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "编辑器命令为空"))?;
+    Command::new(program).args(parts).arg(path).status()
+}
+
+/// 遵守 `.gitignore`、跳过 `.git` 与密钥文件的工作区相对路径索引
+#[derive(Debug, Clone)]
+pub struct FileIndex {
+    root: PathBuf,
+    files: Vec<String>,
+    version: u64,
+}
+
+impl FileIndex {
+    /// 构建指定根目录的初始文件索引
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        let mut index = Self {
+            root: root.into(),
+            files: Vec::new(),
+            version: 0,
+        };
+        index.refresh();
+        index
+    }
+
+    #[allow(dead_code)] // 由后续交互层单元接入
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[allow(dead_code)] // 供外部与测试读取缓存列表
+    pub fn files(&self) -> &[String] {
+        &self.files
+    }
+
+    /// 重新扫描根目录并更新缓存
+    pub fn refresh(&mut self) {
+        let mut files = Vec::new();
+        let mut walker = WalkBuilder::new(&self.root);
+        walker
+            .hidden(true)
+            .git_ignore(true)
+            .require_git(false)
+            .follow_links(false)
+            .sort_by_file_path(Path::cmp);
+
+        for entry in walker.build() {
+            let Ok(entry) = entry else { continue };
+            let Some(ft) = entry.file_type() else { continue };
+            if !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if is_inside_git_dir(path, &self.root) || is_secret_file(path) {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&self.root) else {
+                continue;
+            };
+            files.push(rel.to_string_lossy().replace('\\', "/"));
+            if files.len() >= MAX_INDEX_FILES {
+                break;
+            }
+        }
+        files.sort();
+        files.dedup();
+        self.files = files;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// 按模糊子序列/路径段相关性打分检索，最多返回 `limit` 条相对路径
+    pub fn search(&self, query: &str, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if query.is_empty() {
+            return self.files.iter().take(limit).cloned().collect();
+        }
+        let mut scored: Vec<(i64, &str)> = self
+            .files
+            .iter()
+            .filter_map(|path| fuzzy_score(path, query).map(|score| (score, path.as_str())))
+            .collect();
+        scored.sort_by(|a, b| {
+            Reverse(a.0)
+                .cmp(&Reverse(b.0))
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.cmp(b.1))
+        });
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, path)| path.to_string())
+            .collect()
+    }
+}
+
+fn is_inside_git_dir(path: &Path, base: &Path) -> bool {
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .components()
+        .any(|c| c.as_os_str() == ".git")
+}
+
+/// 跳过包含密钥或凭据的文件，防止误把敏感文件引用进对话上下文
+fn is_secret_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "config.toml"
+            | ".env"
+            | ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | "credentials.json"
+            | "secrets.toml"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) || (lower.starts_with(".env.") && !lower.ends_with(".example"))
+    {
+        return true;
+    }
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore")
+    )
+}
+
+/// 计算相对路径对查询词的模糊子序列/路径段匹配分，不匹配返回 `None`
+pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let p_chars: Vec<char> = path.chars().collect();
+    let q_chars: Vec<char> = query.chars().collect();
+    if q_chars.len() > p_chars.len() {
+        return None;
+    }
+    // 单字符一对一转小写，确保字符下标与原字符数组严格对齐
+    let p_lower: Vec<char> = p_chars
+        .iter()
+        .map(|&c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    let q_lower: Vec<char> = q_chars
+        .iter()
+        .map(|&c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+
+    if !is_subsequence(&p_lower, &q_lower) {
+        return None;
+    }
+
+    let file_start = p_chars.iter().rposition(|&c| c == '/').map_or(0, |i| i + 1);
+    let base_score = if q_chars.len() <= 64 && p_chars.len() <= 512 {
+        fuzzy_dp_score(&p_chars, &p_lower, &q_chars, &q_lower, file_start)?
+    } else {
+        fuzzy_greedy_score(&p_chars, &p_lower, &q_chars, &q_lower, file_start)?
+    };
+
+    let filename = &p_lower[file_start..];
+    let bonus = if filename == q_lower.as_slice() {
+        200
+    } else if filename.starts_with(&q_lower) {
+        120
+    } else if p_lower.starts_with(&q_lower) {
+        60
+    } else {
+        0
+    };
+    Some(base_score + bonus - (p_chars.len() as i64 / 4))
+}
+
+fn is_subsequence(haystack: &[char], needle: &[char]) -> bool {
+    let mut it = haystack.iter();
+    needle.iter().all(|target| it.any(|c| c == target))
+}
+
+fn char_match_bonus(
+    p_chars: &[char],
+    q_char: char,
+    idx: usize,
+    file_start: usize,
+) -> i64 {
+    let mut score = 10;
+    if idx == 0 || matches!(p_chars[idx - 1], '/' | '_' | '-' | '.') {
+        score += 14;
+    } else if p_chars[idx].is_uppercase() && p_chars[idx - 1].is_lowercase() {
+        score += 8;
+    }
+    if idx >= file_start {
+        score += 12;
+    }
+    if p_chars[idx] == q_char {
+        score += 2;
+    }
+    score
+}
+
+fn fuzzy_dp_score(
+    p_chars: &[char],
+    p_lower: &[char],
+    q_chars: &[char],
+    q_lower: &[char],
+    file_start: usize,
+) -> Option<i64> {
+    let p_len = p_lower.len();
+    let mut prev: Vec<Option<i64>> = p_lower
+        .iter()
+        .enumerate()
+        .map(|(j, &pc)| {
+            (pc == q_lower[0]).then(|| char_match_bonus(p_chars, q_chars[0], j, file_start))
+        })
+        .collect();
+
+    for i in 1..q_lower.len() {
+        let mut curr: Vec<Option<i64>> = vec![None; p_len];
+        let mut best_gap: Option<i64> = None;
+        for j in 0..p_len {
+            if j >= 2
+                && let Some(score) = prev[j - 2]
+            {
+                let candidate = score + (j - 2) as i64;
+                best_gap = Some(best_gap.map_or(candidate, |cur| cur.max(candidate)));
+            }
+            if p_lower[j] != q_lower[i] {
+                continue;
+            }
+            let bonus = char_match_bonus(p_chars, q_chars[i], j, file_start);
+            let consecutive = j
+                .checked_sub(1)
+                .and_then(|p| prev[p])
+                .map(|s| s + bonus + 16);
+            let gapped = best_gap.map(|g| g - (j - 1) as i64 + bonus);
+            curr[j] = match (consecutive, gapped) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        prev = curr;
+    }
+    prev.into_iter().flatten().max()
+}
+
+fn fuzzy_greedy_score(
+    p_chars: &[char],
+    p_lower: &[char],
+    q_chars: &[char],
+    q_lower: &[char],
+    file_start: usize,
+) -> Option<i64> {
+    let mut total = 0i64;
+    let mut last_idx: Option<usize> = None;
+    let mut start = 0usize;
+    for (qi, &qc) in q_lower.iter().enumerate() {
+        let rel = p_lower[start..].iter().position(|&pc| pc == qc)?;
+        let idx = start + rel;
+        total += char_match_bonus(p_chars, q_chars[qi], idx, file_start);
+        if let Some(prev) = last_idx {
+            if idx == prev + 1 {
+                total += 16;
+            } else {
+                total -= (idx - prev - 1) as i64;
+            }
+        }
+        last_idx = Some(idx);
+        start = idx + 1;
+    }
+    Some(total)
+}
+
+/// 共享的文件索引，默认懒加载当前工作目录，避免构建 `InputBox` 时产生启动 I/O
+#[derive(Clone)]
+struct SharedFileIndex(Arc<Mutex<LazyFileIndex>>);
+
+#[derive(Default)]
+struct LazyFileIndex {
+    index: Option<FileIndex>,
+    lazy_cwd: bool,
+    tried_cwd: bool,
+}
+
+impl SharedFileIndex {
+    fn lazy_cwd() -> Self {
+        Self(Arc::new(Mutex::new(LazyFileIndex {
+            index: None,
+            lazy_cwd: true,
+            tried_cwd: false,
+        })))
+    }
+
+    #[cfg(test)]
+    fn from_index(index: FileIndex) -> Self {
+        Self(Arc::new(Mutex::new(LazyFileIndex {
+            index: Some(index),
+            lazy_cwd: false,
+            tried_cwd: true,
+        })))
+    }
+
+    fn set(&self, index: FileIndex) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.index = Some(index);
+        guard.lazy_cwd = false;
+        guard.tried_cwd = true;
+    }
+
+    fn refresh(&self) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = &mut guard.index {
+            index.refresh();
+        } else if guard.lazy_cwd
+            && let Ok(cwd) = env::current_dir()
+            && cwd.parent().is_some()
+        {
+            guard.index = Some(FileIndex::new(cwd));
+            guard.tried_cwd = true;
+        }
+    }
+
+    fn search(&self, query: &str, limit: usize) -> (u64, Vec<String>) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.index.is_none() && guard.lazy_cwd && !guard.tried_cwd {
+            guard.tried_cwd = true;
+            if let Ok(cwd) = env::current_dir()
+                && cwd.parent().is_some()
+            {
+                guard.index = Some(FileIndex::new(cwd));
+            }
+        }
+        match &guard.index {
+            Some(index) => (index.version, index.search(query, limit)),
+            None => (0, Vec::new()),
+        }
+    }
+}
+
+/// 提取光标处的 `@path` 词元，返回 `@` 的字节偏移及去掉 `@` 后的查询字符串
+fn at_token(line: &str, pos: usize) -> Option<(usize, &str)> {
+    if !line.is_char_boundary(pos) {
+        return None;
+    }
+    if line[pos..].chars().next().is_some_and(|ch| !ch.is_whitespace()) {
+        return None;
+    }
+    let before = &line[..pos];
+    let word_start = before
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(0, |(at, ch)| at + ch.len_utf8());
+    let word = &before[word_start..];
+    let rel_at = word.rfind('@')?;
+    let at_pos = word_start + rel_at;
+    let prev = line[..at_pos].chars().next_back();
+    let valid_boundary = prev.is_none_or(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '(' | '[' | '{' | '"' | '\'' | ',' | ';' | ':' | '，' | '；' | '：'
+            )
+    });
+    if !valid_boundary {
+        return None;
+    }
+    let query = &line[at_pos + 1..pos];
+    (!query.chars().any(char::is_control)).then_some((at_pos, query))
+}
+
+/// 计算滚动窗口起点、可见行数及是否溢出
+fn window_range(total: usize, selected: usize, max_rows: usize) -> (usize, usize, bool) {
+    let overflow = total > max_rows;
+    let visible = if overflow {
+        max_rows.saturating_sub(1).max(1)
+    } else {
+        total
+    };
+    let start = (selected + 1).saturating_sub(visible);
+    (start, visible, overflow)
+}
+
+/// 光标处 `@path` 模糊补全菜单
+#[derive(Default)]
+struct FileMenu {
+    max_rows: usize,
+    line: String,
+    pos: usize,
+    index_version: u64,
+    at_start: usize,
+    matches: Vec<String>,
+    selected: usize,
+}
+
+impl FileMenu {
+    fn close(&mut self) {
+        self.line.clear();
+        self.pos = 0;
+        self.at_start = 0;
+        self.matches.clear();
+        self.selected = 0;
+    }
+
+    fn update(&mut self, line: &str, pos: usize, recalled: bool, index: &SharedFileIndex) {
+        if recalled || self.max_rows == 0 {
+            self.close();
+            return;
+        }
+        let Some((at_start, query)) = at_token(line, pos) else {
+            self.close();
+            return;
+        };
+        let (version, results) = index.search(query, MAX_FILE_MATCHES);
+        let same_cursor = line == self.line && pos == self.pos;
+        if !same_cursor || version != self.index_version {
+            self.line = line.to_string();
+            self.pos = pos;
+            self.index_version = version;
+            self.at_start = at_start;
+            self.matches = results;
+            if same_cursor {
+                self.selected = self.selected.min(self.matches.len().saturating_sub(1));
+            } else {
+                self.selected = 0;
+            }
+        }
+    }
+
+    fn current(&self, line: &str, pos: usize) -> Option<(usize, &str)> {
+        if line != self.line || pos != self.pos {
+            return None;
+        }
+        self.matches
+            .get(self.selected)
+            .map(|path| (self.at_start, path.as_str()))
+    }
+
+    fn step(&mut self, down: bool) {
+        let count = self.matches.len();
+        if count > 0 {
+            self.selected = (self.selected + if down { 1 } else { count - 1 }) % count;
+        }
+    }
+
+    fn render(&self, cols: usize, use_color: bool) -> Vec<String> {
+        if self.matches.is_empty() || self.max_rows == 0 {
+            return Vec::new();
+        }
+        let (start, visible, overflow) =
+            window_range(self.matches.len(), self.selected, self.max_rows);
+        let mut rows: Vec<String> = self
+            .matches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible)
+            .map(|(at, path)| {
+                let shown = fit(&format!("@{path}"), cols.saturating_sub(3));
+                if at == self.selected {
+                    paint(use_color, ACCENT_STRONG, &format!("❯ {shown}"))
+                } else {
+                    format!("  {shown}")
+                }
+            })
+            .collect();
+        if overflow && self.max_rows > 1 {
+            let position = format!(
+                "  {}/{} · ↑↓ 查看更多",
+                self.selected + 1,
+                self.matches.len()
+            );
+            rows.push(paint(use_color, MUTED, &fit(&position, cols.saturating_sub(1))));
+        }
+        rows
+    }
+}
+
+#[derive(Clone, Default)]
+struct SharedFileMenu(Arc<Mutex<FileMenu>>);
+
+impl SharedFileMenu {
+    fn lock(&self) -> MutexGuard<'_, FileMenu> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// 命令菜单的一项
 #[derive(Debug, Clone)]
 pub struct MenuItem {
@@ -257,9 +983,7 @@ struct Menu {
 impl Menu {
     /// 输入变化时重新过滤；`recalled` 表示该行是用 ↑↓ 翻出的历史，此时不弹菜单以免抢占方向键
     fn update(&mut self, line: &str, recalled: bool) {
-        let open = !recalled
-            && self.max_rows > 0
-            && line.starts_with('/');
+        let open = !recalled && self.max_rows > 0 && line.starts_with('/');
         self.matches = if open {
             (0..self.items.len())
                 .filter(|&i| {
@@ -298,13 +1022,8 @@ impl Menu {
 
     fn render(&self, cols: usize, use_color: bool) -> Vec<String> {
         // 放不下时滚动显示，保证选中项可见，并注明总数
-        let overflow = self.matches.len() > self.max_rows;
-        let visible = if overflow {
-            self.max_rows.saturating_sub(1).max(1)
-        } else {
-            self.matches.len()
-        };
-        let start = (self.selected + 1).saturating_sub(visible);
+        let (start, visible, overflow) =
+            window_range(self.matches.len(), self.selected, self.max_rows);
         let name_cols = self
             .matches
             .iter()
@@ -334,7 +1053,11 @@ impl Menu {
             })
             .collect();
         if overflow && self.max_rows > 1 {
-            let position = format!("  {}/{} · ↑↓ 查看更多", self.selected + 1, self.matches.len());
+            let position = format!(
+                "  {}/{} · ↑↓ 查看更多",
+                self.selected + 1,
+                self.matches.len()
+            );
             rows.push(paint(use_color, MUTED, &fit(&position, cols.saturating_sub(1))));
         }
         rows
@@ -357,18 +1080,50 @@ impl SharedMenu {
     }
 }
 
-/// 菜单打开时由 ↑↓ 移动选中项，否则保持默认的历史翻阅
+/// 菜单打开时由 ↑↓ 移动选中项，否则保持默认的历史翻阅/多行移动
 struct MenuKey {
     menu: SharedMenu,
+    file_menu: SharedFileMenu,
     down: bool,
 }
 
 impl ConditionalEventHandler for MenuKey {
     fn handle(&self, _: &Event, _: RepeatCount, _: bool, ctx: &EventContext) -> Option<Cmd> {
-        let mut menu = self.menu.lock();
-        menu.current(ctx.line())?;
-        menu.step(self.down);
+        {
+            let mut menu = self.menu.lock();
+            if menu.current(ctx.line()).is_some() {
+                menu.step(self.down);
+                return Some(Cmd::Repaint);
+            }
+        }
+        let mut file_menu = self.file_menu.lock();
+        file_menu.current(ctx.line(), ctx.pos())?;
+        file_menu.step(self.down);
         Some(Cmd::Repaint)
+    }
+}
+
+/// 回车处理：`/` 命令菜单优先提交；`@path` 菜单打开时插入补全；行尾反斜杠则续行
+struct EnterKey {
+    menu: SharedMenu,
+    file_menu: SharedFileMenu,
+}
+
+impl EnterKey {
+    fn on_enter(&self, line: &str, pos: usize) -> Option<Cmd> {
+        if self.menu.lock().current(line).is_some() {
+            return None;
+        }
+        if self.file_menu.lock().current(line, pos).is_some() {
+            return Some(Cmd::Complete);
+        }
+        apply_continuation(line, pos)
+    }
+}
+
+impl ConditionalEventHandler for EnterKey {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, ctx: &EventContext) -> Option<Cmd> {
+        self.on_enter(ctx.line(), ctx.pos())
     }
 }
 
@@ -396,9 +1151,10 @@ impl SharedMode {
     }
 }
 
-/// Tab / Shift+Tab 切换 `build` / `plan` 权限模式（`/` 命令菜单打开且按普通 Tab 时交给菜单补全）
+/// Tab / Shift+Tab 切换 `build` / `plan` 权限模式（菜单打开且按普通 Tab 时交给菜单补全）
 struct ModeToggle {
     menu: SharedMenu,
+    file_menu: SharedFileMenu,
     mode: SharedMode,
     exit_guard: ExitGuard,
     allow_menu_complete: bool,
@@ -406,11 +1162,13 @@ struct ModeToggle {
 
 impl ModeToggle {
     fn on_toggle(&self, line: &str, pos: usize) -> Option<Cmd> {
-        if self.allow_menu_complete
-            && pos == line.len()
-            && self.menu.lock().current(line).is_some()
-        {
-            return None;
+        if self.allow_menu_complete {
+            if pos == line.len() && self.menu.lock().current(line).is_some() {
+                return None;
+            }
+            if self.file_menu.lock().current(line, pos).is_some() {
+                return None;
+            }
         }
         self.exit_guard.disarm();
         self.mode.toggle();
@@ -447,7 +1205,10 @@ impl Hint for FooterHint {
 struct InputHelper {
     footer: Option<Footer>,
     exit_guard: ExitGuard,
+    open_editor: EditorTrigger,
     menu: SharedMenu,
+    file_menu: SharedFileMenu,
+    file_index: SharedFileIndex,
     mode: SharedMode,
     /// 本行已提交：上边线让位为空行、输入加粗，使历史画面里只留下干净的提问
     submitted: Cell<bool>,
@@ -457,7 +1218,7 @@ struct InputHelper {
 impl Hinter for InputHelper {
     type Hint = FooterHint;
 
-    fn hint(&self, line: &str, _pos: usize, ctx: &Context<'_>) -> Option<FooterHint> {
+    fn hint(&self, line: &str, pos: usize, ctx: &Context<'_>) -> Option<FooterHint> {
         // 重新开始输入即撤销退出意图，使「提示可见」与「再按即退出」始终一致
         if !line.is_empty() {
             self.exit_guard.disarm();
@@ -468,13 +1229,25 @@ impl Hinter for InputHelper {
             .is_ok_and(|found| found.is_some_and(|entry| entry.entry == line));
         let mut menu = self.menu.lock();
         menu.update(line, recalled);
+        let cmd_open = menu.current(line).is_some();
+
+        let mut file_menu = self.file_menu.lock();
+        if cmd_open {
+            file_menu.close();
+        } else {
+            file_menu.update(line, pos, recalled, &self.file_index);
+        }
 
         let footer = self.footer.as_ref()?;
         // 行首空格不可省：输入恰好占满整行时终端处于「待换行」状态，
         // 需要一个可见字符触发真实换行，光标行号才能与 rustyline 的布局计算一致。
         // 随后的 `ESC[J` 清掉下方内容，避免窗口缩窄、旧内容重排后残留
         let mut text = format!(" \x1b[J\n{}\n", footer.rule);
-        let rows = menu.render(footer.cols, self.use_color);
+        let rows = if cmd_open {
+            menu.render(footer.cols, self.use_color)
+        } else {
+            file_menu.render(footer.cols, self.use_color)
+        };
         for row in &rows {
             text.push_str(row);
             text.push('\n');
@@ -497,22 +1270,26 @@ impl Hinter for InputHelper {
 impl Completer for InputHelper {
     type Candidate = String;
 
-    /// Tab 补全为菜单选中的命令，并补一个空格以便继续输入参数
+    /// Tab / Enter 补全为菜单选中的 `/` 命令或 `@path` 相对路径，并补一个空格以便继续输入
     fn complete(
         &self,
         line: &str,
         pos: usize,
         _ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<String>)> {
-        let menu = self.menu.lock();
-        let chosen = menu.current(line).filter(|_| pos == line.len());
-        Ok((
-            0,
-            chosen
-                .map(|item| format!("{} ", item.command))
-                .into_iter()
-                .collect(),
-        ))
+        {
+            let menu = self.menu.lock();
+            if pos == line.len()
+                && let Some(item) = menu.current(line)
+            {
+                return Ok((0, vec![format!("{} ", item.command)]));
+            }
+        }
+        let file_menu = self.file_menu.lock();
+        if let Some((at_start, path)) = file_menu.current(line, pos) {
+            return Ok((at_start, vec![format!("@{path} ")]));
+        }
+        Ok((0, Vec::new()))
     }
 }
 
@@ -537,15 +1314,298 @@ impl Highlighter for InputHelper {
     }
 
     fn highlight_char(&self, _line: &str, _pos: usize, kind: CmdKind) -> bool {
-        if kind == CmdKind::ForcedRefresh {
+        if kind == CmdKind::ForcedRefresh && !self.open_editor.is_armed() {
             self.submitted.set(true);
         }
         false
     }
 }
 
-impl Validator for InputHelper {}
+impl Validator for InputHelper {
+    fn validate(&self, ctx: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
+        if ends_with_continuation(ctx.input()) {
+            Ok(ValidationResult::Incomplete)
+        } else {
+            Ok(ValidationResult::Valid(None))
+        }
+    }
+}
+
 impl Helper for InputHelper {}
+
+/// 通用终端交互选择器（供 `/sessions`、`/rewind` 等复用）。
+/// TTY 下支持 `↑↓` / `j` / `k` 移动、`Enter` 确认、`Esc` / `q` / `Ctrl+C` 取消；
+/// 非 TTY、哑终端或空列表时返回 `Ok(None)`，由调用方回退静态展示。
+#[allow(dead_code)] // 由后续交互层单元接入
+pub fn select_interactive(
+    title: &str,
+    items: &[(String, String)],
+    use_color: bool,
+) -> io::Result<Option<usize>> {
+    if items.is_empty() || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(None);
+    }
+    if env::var_os("TERM").is_some_and(|term| term == "dumb") {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        select_interactive_unix(title, items, use_color)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (title, use_color);
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectorKey {
+    Up,
+    Down,
+    Confirm,
+    Cancel,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectorAction {
+    Move(usize),
+    Confirm(usize),
+    Cancel,
+    Ignore,
+}
+
+fn apply_selector_key(key: SelectorKey, selected: usize, count: usize) -> SelectorAction {
+    if count == 0 {
+        return SelectorAction::Cancel;
+    }
+    match key {
+        SelectorKey::Up => SelectorAction::Move((selected + count - 1) % count),
+        SelectorKey::Down => SelectorAction::Move((selected + 1) % count),
+        SelectorKey::Confirm => SelectorAction::Confirm(selected),
+        SelectorKey::Cancel => SelectorAction::Cancel,
+        SelectorKey::Other => SelectorAction::Ignore,
+    }
+}
+
+fn render_selector_rows(
+    title: &str,
+    items: &[(String, String)],
+    selected: usize,
+    cols: usize,
+    rows: usize,
+    use_color: bool,
+) -> Vec<String> {
+    let max_visible = rows.saturating_sub(4).clamp(1, MENU_MAX_ROWS);
+    let (start, visible, overflow) = window_range(items.len(), selected, max_visible);
+    let label_cols = items
+        .iter()
+        .map(|(label, _)| label.width())
+        .max()
+        .unwrap_or(0)
+        .min(cols / 2)
+        .min(cols.saturating_sub(5));
+
+    let mut out = Vec::with_capacity(visible + 3);
+    let title_text = fit(title, cols.saturating_sub(3));
+    out.push(format!("  {}", paint(use_color, STRONG, &title_text)));
+
+    for (at, (label, summary)) in items.iter().enumerate().skip(start).take(visible) {
+        let name = pad(&fit(label, label_cols), label_cols);
+        let desc = fit(summary, cols.saturating_sub(label_cols + 5));
+        let row = if at == selected {
+            let head = paint(use_color, ACCENT_STRONG, &format!("❯ {name}"));
+            if desc.is_empty() {
+                head
+            } else {
+                format!("{head}  {desc}")
+            }
+        } else if desc.is_empty() {
+            format!("  {name}")
+        } else {
+            format!("  {name}  {}", paint(use_color, MUTED, &desc))
+        };
+        out.push(row);
+    }
+
+    let hint = if overflow {
+        format!(
+            "  {}/{} · ↑↓/j/k 选择 · Enter 确认 · Esc/q 取消",
+            selected + 1,
+            items.len()
+        )
+    } else {
+        "  ↑↓/j/k 选择 · Enter 确认 · Esc/q 取消".to_string()
+    };
+    out.push(paint(use_color, MUTED, &fit(&hint, cols.saturating_sub(1))));
+    out
+}
+
+#[cfg(unix)]
+struct SelectorGuard {
+    original: rustix::termios::Termios,
+    drawn_rows: usize,
+}
+
+#[cfg(unix)]
+impl SelectorGuard {
+    fn enter() -> io::Result<Self> {
+        use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex};
+        let stdin = io::stdin();
+        let original = rustix::termios::tcgetattr(&stdin).map_err(io::Error::from)?;
+        let mut raw = original.clone();
+        raw.local_modes
+            .remove(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG | LocalModes::IEXTEN);
+        raw.special_codes[SpecialCodeIndex::VMIN] = 1;
+        raw.special_codes[SpecialCodeIndex::VTIME] = 0;
+        rustix::termios::tcsetattr(&stdin, OptionalActions::Now, &raw).map_err(io::Error::from)?;
+        emit("\x1b[?25l");
+        Ok(Self {
+            original,
+            drawn_rows: 0,
+        })
+    }
+
+    fn draw(&mut self, rows: &[String]) {
+        let mut buf = String::from("\x1b[?2026h");
+        if self.drawn_rows > 1 {
+            buf.push_str(&format!("\r\x1b[{}A", self.drawn_rows - 1));
+        } else if self.drawn_rows == 1 {
+            buf.push('\r');
+        }
+        buf.push_str("\x1b[J");
+        buf.push_str(&rows.join("\r\n"));
+        buf.push_str("\x1b[?2026l");
+        emit(&buf);
+        self.drawn_rows = rows.len();
+    }
+
+    fn clear(&mut self) {
+        if self.drawn_rows > 0 {
+            let mut buf = String::new();
+            if self.drawn_rows > 1 {
+                buf.push_str(&format!("\r\x1b[{}A", self.drawn_rows - 1));
+            } else {
+                buf.push('\r');
+            }
+            buf.push_str("\x1b[J");
+            emit(&buf);
+            self.drawn_rows = 0;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SelectorGuard {
+    fn drop(&mut self) {
+        self.clear();
+        emit("\x1b[?25h");
+        let _ = rustix::termios::tcsetattr(
+            io::stdin(),
+            rustix::termios::OptionalActions::Now,
+            &self.original,
+        );
+    }
+}
+
+#[cfg(unix)]
+fn select_interactive_unix(
+    title: &str,
+    items: &[(String, String)],
+    use_color: bool,
+) -> io::Result<Option<usize>> {
+    let mut guard = SelectorGuard::enter()?;
+    let mut selected = 0usize;
+    let mut pending = Vec::new();
+    loop {
+        let (cols, rows) = crate::screen::terminal_size().unwrap_or((80, 24));
+        let frame = render_selector_rows(title, items, selected, cols, rows, use_color);
+        guard.draw(&frame);
+        let key = read_selector_key(&mut pending)?;
+        match apply_selector_key(key, selected, items.len()) {
+            SelectorAction::Move(next) => selected = next,
+            SelectorAction::Confirm(idx) => return Ok(Some(idx)),
+            SelectorAction::Cancel => return Ok(None),
+            SelectorAction::Ignore => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_selector_key(pending: &mut Vec<u8>) -> io::Result<SelectorKey> {
+    if pending.is_empty() && !read_stdin_chunk(pending, None)? {
+        return Ok(SelectorKey::Cancel);
+    }
+    let first = pending[0];
+    if first != 0x1b {
+        pending.remove(0);
+        return Ok(match first {
+            0x03 | b'q' | b'Q' => SelectorKey::Cancel,
+            b'\r' | b'\n' => SelectorKey::Confirm,
+            b'j' | b'J' | 0x0e => SelectorKey::Down,
+            b'k' | b'K' | 0x10 => SelectorKey::Up,
+            _ => SelectorKey::Other,
+        });
+    }
+
+    // 等待短超时以区分单独按下 Esc 与方向键转义序列
+    if pending.len() == 1 {
+        let _ = read_stdin_chunk(pending, Some(50))?;
+    }
+    if pending.len() == 1 {
+        pending.remove(0);
+        return Ok(SelectorKey::Cancel);
+    }
+    if matches!(pending[1], b'[' | b'O') {
+        if pending.len() == 2 {
+            let _ = read_stdin_chunk(pending, Some(50))?;
+        }
+        if pending.len() >= 3 {
+            let kind = pending[2];
+            pending.drain(..3);
+            return Ok(match kind {
+                b'A' => SelectorKey::Up,
+                b'B' => SelectorKey::Down,
+                _ => SelectorKey::Other,
+            });
+        }
+        pending.clear();
+        return Ok(SelectorKey::Cancel);
+    }
+    pending.remove(0);
+    Ok(SelectorKey::Other)
+}
+
+#[cfg(unix)]
+fn read_stdin_chunk(buf: &mut Vec<u8>, timeout_ms: Option<u32>) -> io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let stdin = io::stdin();
+    let mut chunk = [0u8; 32];
+    loop {
+        if let Some(ms) = timeout_ms {
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: i64::from(ms) * 1_000_000,
+            };
+            match poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&timeout)) {
+                Ok(0) => return Ok(false),
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+        match rustix::io::read(&stdin, &mut chunk) {
+            Ok(0) => return Ok(false),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                return Ok(true);
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -577,11 +1637,34 @@ mod tests {
                 cols: 80,
             }),
             exit_guard,
+            open_editor: EditorTrigger::default(),
             menu: SharedMenu(Arc::new(Mutex::new(menu))),
+            file_menu: SharedFileMenu(Arc::new(Mutex::new(FileMenu {
+                max_rows: 10,
+                ..FileMenu::default()
+            }))),
+            file_index: SharedFileIndex::default_empty(),
             mode: SharedMode::new(AgentMode::Build),
             submitted: Cell::new(false),
             use_color: false,
         }
+    }
+
+    impl SharedFileIndex {
+        fn default_empty() -> Self {
+            Self(Arc::new(Mutex::new(LazyFileIndex::default())))
+        }
+    }
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("happycode_input_{label}_{nanos}_{seq}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
@@ -615,12 +1698,14 @@ mod tests {
         let helper = helper(exit_guard.clone(), menu_with(10));
         let tab = ModeToggle {
             menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
             mode: helper.mode.clone(),
             exit_guard: exit_guard.clone(),
             allow_menu_complete: true,
         };
         let shift_tab = ModeToggle {
             menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
             mode: helper.mode.clone(),
             exit_guard: exit_guard.clone(),
             allow_menu_complete: false,
@@ -734,5 +1819,165 @@ mod tests {
         assert_eq!(helper.highlight_prompt("──\n❯ ", true), "──\n❯ ");
         helper.highlight_char("hi", 2, CmdKind::ForcedRefresh);
         assert_eq!(helper.highlight_prompt("──\n❯ ", true), "\n❯ ");
+    }
+
+    #[test]
+    fn file_index_respects_gitignore_git_and_secret_files_and_refreshes() {
+        let dir = make_temp_dir("file_index");
+        fs::write(dir.join(".gitignore"), "target/\n*.log\n").unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("keys")).unwrap();
+
+        fs::write(dir.join("src/agent.rs"), "").unwrap();
+        fs::write(dir.join("src/agents.rs"), "").unwrap();
+        fs::write(dir.join("src/input.rs"), "").unwrap();
+        fs::write(dir.join("target/debug.rs"), "").unwrap();
+        fs::write(dir.join("run.log"), "").unwrap();
+        fs::write(dir.join(".git/config"), "").unwrap();
+        fs::write(dir.join("config.toml"), "api_key = 'x'").unwrap();
+        fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        fs::write(dir.join(".env.local"), "SECRET=2").unwrap();
+        fs::write(dir.join("keys/server.pem"), "PEM").unwrap();
+        fs::write(dir.join("keys/app.key"), "KEY").unwrap();
+        fs::write(dir.join("credentials.json"), "{}").unwrap();
+
+        let mut index = FileIndex::new(&dir);
+        assert_eq!(
+            index.files(),
+            &["src/agent.rs", "src/agents.rs", "src/input.rs"]
+        );
+
+        // 新增文件在 refresh 后进入索引
+        fs::write(dir.join("src/status.rs"), "").unwrap();
+        index.refresh();
+        assert!(index.files().contains(&"src/status.rs".to_string()));
+
+        // 模糊打分：文件名连续前缀优于跨目录分散子序列
+        let ranked = index.search("ag", 10);
+        assert_eq!(ranked[0], "src/agent.rs");
+        assert_eq!(ranked[1], "src/agents.rs");
+        assert!(!ranked.contains(&"src/input.rs".to_string()));
+        assert!(fuzzy_score("a_dir/g.rs", "ag").unwrap() < fuzzy_score("src/agent.rs", "ag").unwrap());
+        assert_eq!(fuzzy_score("src/input.rs", "zzz"), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn at_path_completion_menu_does_not_disturb_slash_menu() {
+        let dir = make_temp_dir("at_menu");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/agent.rs"), "").unwrap();
+        fs::write(dir.join("src/agents.rs"), "").unwrap();
+        fs::write(dir.join("src/input.rs"), "").unwrap();
+        fs::write(dir.join("a_dir_g.rs"), "").unwrap();
+
+        let mut helper = helper(ExitGuard::default(), menu_with(10));
+        helper.file_index = SharedFileIndex::from_index(FileIndex::new(&dir));
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let enter = EnterKey {
+            menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
+        };
+        let tab = ModeToggle {
+            menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
+            mode: helper.mode.clone(),
+            exit_guard: helper.exit_guard.clone(),
+            allow_menu_complete: true,
+        };
+
+        // 邮箱地址不触发 @path 补全
+        assert_eq!(at_token("user@example.com", 16), None);
+        // 光标后紧跟非空白不触发
+        assert_eq!(at_token("检查 @ag的逻辑", 10), None);
+        // 多行与行中均能识别 @ 词元
+        assert_eq!(at_token("第一行\n@ag", 13), Some((10, "ag")));
+        assert_eq!(at_token("检查 @ag 的逻辑", 10), Some((7, "ag")));
+
+        // 行首 `/` 仍由命令菜单接管
+        let slash_hint = helper.hint("/he", 3, &ctx).unwrap().0;
+        assert!(slash_hint.contains("❯ /help"));
+        assert!(helper.file_menu.lock().current("/he", 3).is_none());
+        assert_eq!(enter.on_enter("/he", 3), None);
+
+        // `检查 @ag` 弹出 @path 菜单，Tab/Enter 补全且带尾随空格
+        let line = "检查 @ag";
+        let hint = helper.hint(line, line.len(), &ctx).unwrap().0;
+        assert!(hint.contains("❯ @src/agent.rs"), "{hint}");
+        assert_eq!(tab.on_toggle(line, line.len()), None);
+        assert_eq!(enter.on_enter(line, line.len()), Some(Cmd::Complete));
+        let (start, items) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(start, 7);
+        assert_eq!(items, ["@src/agent.rs "]);
+
+        // 下移选中第二项后补全目标跟着切换
+        helper.file_menu.lock().step(true);
+        let (_, items) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(items, ["@src/agents.rs "]);
+
+        // 窄屏渲染不折行
+        for cols in 8..60 {
+            for row in helper.file_menu.lock().render(cols, false) {
+                assert!(row.width() < cols, "{cols}: {row}");
+            }
+        }
+
+        // Ctrl+G 唤起外部编辑器时不会误把 top rule 标为 submitted
+        helper.open_editor.arm();
+        helper.highlight_char("hi", 2, CmdKind::ForcedRefresh);
+        assert!(!helper.submitted.get());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trailing_backslash_continuation_and_editor_normalization() {
+        assert!(ends_with_continuation("line1 \\"));
+        assert!(ends_with_continuation("line1 \\\\\\"));
+        assert!(!ends_with_continuation("line1 \\\\"));
+        assert!(!ends_with_continuation("line1"));
+
+        let enter = EnterKey {
+            menu: SharedMenu::new(Vec::new()),
+            file_menu: SharedFileMenu::default(),
+        };
+        assert_eq!(
+            enter.on_enter("first\\", 6),
+            Some(Cmd::Replace(
+                Movement::BackwardChar(1),
+                Some("\n".to_string())
+            ))
+        );
+        assert_eq!(enter.on_enter("first\\\\", 7), None);
+        assert_eq!(enter.on_enter("first\\", 3), None);
+
+        assert_eq!(normalize_edited_text("a", "a\nb\n".to_string()), "a\nb");
+        assert_eq!(normalize_edited_text("a", "a\r\nb\r\n\r\n".to_string()), "a\nb\n");
+        assert_eq!(normalize_edited_text("", "\n".to_string()), "");
+    }
+
+    #[test]
+    fn selector_navigation_and_rendering_bounds() {
+        assert_eq!(apply_selector_key(SelectorKey::Up, 0, 3), SelectorAction::Move(2));
+        assert_eq!(apply_selector_key(SelectorKey::Down, 2, 3), SelectorAction::Move(0));
+        assert_eq!(apply_selector_key(SelectorKey::Confirm, 1, 3), SelectorAction::Confirm(1));
+        assert_eq!(apply_selector_key(SelectorKey::Cancel, 1, 3), SelectorAction::Cancel);
+        assert_eq!(apply_selector_key(SelectorKey::Other, 1, 3), SelectorAction::Ignore);
+
+        let items: Vec<(String, String)> = (0..15)
+            .map(|i| (format!("session-{i}"), format!("说明内容第 {i} 条")))
+            .collect();
+        for cols in 10..80 {
+            for row in render_selector_rows("选择会话", &items, 12, cols, 10, false) {
+                assert!(row.width() < cols, "{cols}: {row}");
+            }
+        }
+        // 非 TTY 或空列表安全回退为 Ok(None)
+        assert_eq!(select_interactive("空列表", &[], false).unwrap(), None);
     }
 }
