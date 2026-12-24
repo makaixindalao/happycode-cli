@@ -287,13 +287,11 @@ impl WorkflowOrchestrator {
             WorkflowRunState::new(run_id, def.name.clone(), effective_tier, goal, stage_states);
         store.save(&state)?;
 
-        let empty_untrusted = BTreeSet::new();
         drive_run(
             def,
             &mut state,
             env,
             store,
-            &empty_untrusted,
             cancel,
             &mut on_event,
             &mut on_gate,
@@ -350,13 +348,11 @@ impl WorkflowOrchestrator {
             );
         }
 
-        let empty_untrusted = BTreeSet::new();
         drive_run(
             def,
             &mut state,
             env,
             store,
-            &empty_untrusted,
             cancel,
             &mut on_event,
             &mut on_gate,
@@ -461,8 +457,9 @@ impl WorkflowOrchestrator {
         let mut state = store.load(run_id)?;
         validate_state_against_def(&state, def)?;
 
-        // 在清除 stage.error 之前记录上次因写产物失败而不可信的阶段，防止恢复时静默复用旧正式文件
-        let untrusted_artifact_stages: BTreeSet<String> = state
+        // 在清除 stage.error 之前将写产物失败标记持久化到 `.internal/artifact-pending/`，
+        // 兼容历史状态文件并确保跨连续 retry、取消与 resume 均持续拒绝残留旧正式产物
+        let legacy_pending_stages: Vec<(String, String)> = state
             .stages
             .iter()
             .filter(|s| {
@@ -472,7 +469,11 @@ impl WorkflowOrchestrator {
                         .is_some_and(|e| e.starts_with(ARTIFACT_SAVE_ERR_PREFIX))
                     && s.units.first().is_some_and(|u| u.status == UnitStatus::Completed)
             })
-            .map(|s| s.stage_id.clone())
+            .filter_map(|s| {
+                s.output_artifact
+                    .as_ref()
+                    .map(|out| (s.stage_id.clone(), out.clone()))
+            })
             .collect();
 
         let invalidated_from = match target_unit.map(str::trim) {
@@ -506,6 +507,24 @@ impl WorkflowOrchestrator {
             Some(target) => reset_targeted_for_rerun(&mut state, target, allow_completed, def)?,
         };
 
+        // 仅对未被强制重跑失效的阶段落盘持久化 pending 标记，防止清错后丢失不可信状态
+        for (stage_id, output_name) in &legacy_pending_stages {
+            let was_invalidated = invalidated_from.is_some_and(|from_idx| {
+                state.stages[from_idx..]
+                    .iter()
+                    .any(|s| s.stage_id == *stage_id)
+            });
+            if !was_invalidated {
+                write_internal_file(
+                    store,
+                    &state.run_id,
+                    INTERNAL_KIND_ARTIFACT_PENDING,
+                    stage_id,
+                    output_name,
+                )?;
+            }
+        }
+
         // 严格先持久化新状态，再清理被失效阶段的旧产物与内部元数据，避免保存失败时误删有效成果
         store.save(&state)?;
         if let Some(from_idx) = invalidated_from {
@@ -517,7 +536,6 @@ impl WorkflowOrchestrator {
             &mut state,
             env,
             store,
-            &untrusted_artifact_stages,
             cancel,
             &mut on_event,
             &mut on_gate,
@@ -533,7 +551,6 @@ async fn drive_run<C, FEvent, FGate, FMain>(
     state: &mut WorkflowRunState,
     env: &SubagentEnv<C>,
     store: &WorkflowStore,
-    untrusted_artifact_stages: &BTreeSet<String>,
     cancel: CancellationToken,
     on_event: &mut FEvent,
     on_gate: &mut FGate,
@@ -680,7 +697,6 @@ where
 
         let dag_consumer =
             find_downstream_dag_consumer(stage_idx, stage_def, &state.stages, &stage_def_map);
-        let untrusted_artifact = untrusted_artifact_stages.contains(&stage_def.id);
 
         let stage_res = match stage_def.kind {
             WorkflowStageKind::Subagent => {
@@ -690,7 +706,6 @@ where
                     stage_def,
                     prev_gate_note.as_deref(),
                     dag_consumer.as_ref(),
-                    untrusted_artifact,
                     &run_env,
                     store,
                     cancel.clone(),
@@ -705,7 +720,6 @@ where
                     stage_def,
                     prev_gate_note.as_deref(),
                     dag_consumer.as_ref(),
-                    untrusted_artifact,
                     store,
                     cancel.clone(),
                     on_main_turn,
@@ -1032,7 +1046,6 @@ async fn execute_subagent_stage<C, FEvent>(
     stage_def: &WorkflowStageDef,
     prev_gate_note: Option<&str>,
     dag_consumer: Option<&DagConsumerHint>,
-    untrusted_artifact: bool,
     env: &SubagentEnv<C>,
     store: &WorkflowStore,
     cancel: CancellationToken,
@@ -1046,14 +1059,7 @@ where
     if let Some(unit) = state.stages[stage_idx].units.first().cloned()
         && unit.status == UnitStatus::Completed
     {
-        return recover_completed_single_stage(
-            state,
-            stage_def,
-            &unit,
-            dag_consumer,
-            untrusted_artifact,
-            store,
-        );
+        return recover_completed_single_stage(state, stage_def, &unit, dag_consumer, store);
     }
 
     let role = stage_def
@@ -1188,8 +1194,23 @@ where
 
             let artifact_path = if let Some(output_name) = &stage_def.output_artifact {
                 match store.write_artifact(&state.run_id, output_name, &artifact_content) {
-                    Ok(path) => Some(path),
+                    Ok(path) => {
+                        remove_internal_file(
+                            store,
+                            &state.run_id,
+                            INTERNAL_KIND_ARTIFACT_PENDING,
+                            &stage_def.id,
+                        );
+                        Some(path)
+                    }
                     Err(err) => {
+                        let _ = write_internal_file(
+                            store,
+                            &state.run_id,
+                            INTERNAL_KIND_ARTIFACT_PENDING,
+                            &stage_def.id,
+                            output_name,
+                        );
                         let _ = write_internal_recover(
                             store,
                             &state.run_id,
@@ -1227,7 +1248,6 @@ async fn execute_main_turn_stage<FMain>(
     stage_def: &WorkflowStageDef,
     prev_gate_note: Option<&str>,
     dag_consumer: Option<&DagConsumerHint>,
-    untrusted_artifact: bool,
     store: &WorkflowStore,
     cancel: CancellationToken,
     on_main_turn: &mut FMain,
@@ -1238,14 +1258,7 @@ where
     if let Some(unit) = state.stages[stage_idx].units.first().cloned()
         && unit.status == UnitStatus::Completed
     {
-        return recover_completed_single_stage(
-            state,
-            stage_def,
-            &unit,
-            dag_consumer,
-            untrusted_artifact,
-            store,
-        );
+        return recover_completed_single_stage(state, stage_def, &unit, dag_consumer, store);
     }
 
     let prompt = render_stage_prompt(
@@ -1322,8 +1335,23 @@ where
 
             let artifact_path = if let Some(output_name) = &stage_def.output_artifact {
                 match store.write_artifact(&state.run_id, output_name, &artifact_content) {
-                    Ok(path) => Some(path),
+                    Ok(path) => {
+                        remove_internal_file(
+                            store,
+                            &state.run_id,
+                            INTERNAL_KIND_ARTIFACT_PENDING,
+                            &stage_def.id,
+                        );
+                        Some(path)
+                    }
                     Err(err) => {
+                        let _ = write_internal_file(
+                            store,
+                            &state.run_id,
+                            INTERNAL_KIND_ARTIFACT_PENDING,
+                            &stage_def.id,
+                            output_name,
+                        );
                         let _ = write_internal_recover(
                             store,
                             &state.run_id,
@@ -1370,7 +1398,6 @@ fn recover_completed_single_stage(
     stage_def: &WorkflowStageDef,
     unit: &UnitRunState,
     dag_consumer: Option<&DagConsumerHint>,
-    untrusted_artifact: bool,
     store: &WorkflowStore,
 ) -> std::result::Result<StageOutcome, StageExecError> {
     if let Some(output_name) = &stage_def.output_artifact {
@@ -1382,6 +1409,12 @@ fn recover_completed_single_stage(
             return match store.write_artifact(&state.run_id, output_name, &recovered) {
                 Ok(path) => {
                     remove_internal_file(store, &state.run_id, INTERNAL_KIND_RECOVER, &stage_def.id);
+                    remove_internal_file(
+                        store,
+                        &state.run_id,
+                        INTERNAL_KIND_ARTIFACT_PENDING,
+                        &stage_def.id,
+                    );
                     Ok(StageOutcome::Completed {
                         artifact_path: Some(path),
                         artifact_content: recovered,
@@ -1416,10 +1449,18 @@ fn recover_completed_single_stage(
                 recovered
             };
             return match store.write_artifact(&state.run_id, output_name, &content) {
-                Ok(path) => Ok(StageOutcome::Completed {
-                    artifact_path: Some(path),
-                    artifact_content: content,
-                }),
+                Ok(path) => {
+                    remove_internal_file(
+                        store,
+                        &state.run_id,
+                        INTERNAL_KIND_ARTIFACT_PENDING,
+                        &stage_def.id,
+                    );
+                    Ok(StageOutcome::Completed {
+                        artifact_path: Some(path),
+                        artifact_content: content,
+                    })
+                }
                 Err(err) => Ok(StageOutcome::ArtifactSaveFailed {
                     artifact_name: output_name.clone(),
                     error: err,
@@ -1427,12 +1468,19 @@ fn recover_completed_single_stage(
             };
         }
 
-        // 3) 若上次尝试已知因写产物失败中止且既无恢复副本也无轨迹，严禁信任磁盘残留的旧正式文件
-        if untrusted_artifact {
+        // 3) 持久化 pending 标记存在时严禁信任磁盘残留的旧正式文件（跨连续 retry、取消与 resume 持续生效）
+        let pending_marker = read_internal_file(
+            store,
+            &state.run_id,
+            INTERNAL_KIND_ARTIFACT_PENDING,
+            &stage_def.id,
+        )
+        .map_err(StageExecError::StageFailed)?
+        .is_some();
+        if pending_marker {
             return Ok(StageOutcome::Failed {
                 error: format!(
-                    "单元 `{}` 上次写输出产物 `{output_name}` 失败且恢复副本缺失，无法证明磁盘现有文件属于当前尝试；为避免复用旧产物未自动完成，请确认后调用 retry_run_force",
-                    unit.unit_id
+                    "{ARTIFACT_SAVE_ERR_PREFIX} `{output_name}` 后仍缺少恢复副本，无法证明磁盘现有文件属于当前尝试；为避免复用旧产物未自动完成，请确认后调用 retry_run_force"
                 ),
                 artifact_path: None,
             });
@@ -2362,6 +2410,12 @@ fn cleanup_invalidated_stage_files(
         remove_internal_file(
             store,
             &state.run_id,
+            INTERNAL_KIND_ARTIFACT_PENDING,
+            &stage.stage_id,
+        );
+        remove_internal_file(
+            store,
+            &state.run_id,
             INTERNAL_KIND_GATE_NOTE,
             &stage.stage_id,
         );
@@ -2462,6 +2516,7 @@ fn unskip_unblocked_units(
 }
 
 const INTERNAL_KIND_RECOVER: &str = "recover";
+const INTERNAL_KIND_ARTIFACT_PENDING: &str = "artifact-pending";
 const INTERNAL_KIND_GATE_NOTE: &str = "gate-note";
 const INTERNAL_KIND_GATE_PREVIEW: &str = "gate-preview";
 
@@ -6226,7 +6281,7 @@ output_artifact = "review.md"
         );
 
         // 模拟 MainTurn 写产物失败且内部恢复副本也缺失，但磁盘仍残留旧正式产物：
-        // retry 必须保持失败，绝不能把旧文件当成当前尝试的新结果完成（ISS-032）
+        // 连续两次普通 retry 以及重置后取消再 resume 都必须持续拒绝旧文件；仅显式 retry_run_force 可解除（ISS-032 / ISS-035）
         store
             .write_artifact(&completed.run_id, "implementation.md", "STALE-IMPL-V1")
             .unwrap();
@@ -6238,7 +6293,7 @@ output_artifact = "review.md"
             Some(format!("{ARTIFACT_SAVE_ERR_PREFIX} `implementation.md` 失败"));
         store.save(&untrusted_case).unwrap();
 
-        let refused = WorkflowOrchestrator::retry_run(
+        let refused1 = WorkflowOrchestrator::retry_run(
             &completed.run_id,
             Some("implement"),
             &dev,
@@ -6251,8 +6306,79 @@ output_artifact = "review.md"
         )
         .await
         .unwrap();
-        assert_eq!(refused.status, UnitStatus::Failed);
-        assert_eq!(refused.stages[1].status, UnitStatus::Failed);
+        assert_eq!(refused1.status, UnitStatus::Failed);
+        assert_eq!(refused1.stages[1].status, UnitStatus::Failed);
+
+        // 第二次连续普通 retry 仍必须拒绝旧文件
+        let refused2 = WorkflowOrchestrator::retry_run(
+            &completed.run_id,
+            Some("implement"),
+            &dev,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| panic!("第二次 retry 也不应自动重跑"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused2.status, UnitStatus::Failed);
+        assert_eq!(refused2.stages[1].status, UnitStatus::Failed);
+
+        // 模拟 retry 重置为 Pending 后取消，再调用 resume_run：持久化 pending 标记仍必须拦截旧文件
+        let mut cancelled_after_reset = refused2.clone();
+        cancelled_after_reset.status = UnitStatus::Pending;
+        cancelled_after_reset.stages[1].status = UnitStatus::Pending;
+        cancelled_after_reset.stages[1].error = None;
+        store.save(&cancelled_after_reset).unwrap();
+
+        let refused_resume = WorkflowOrchestrator::resume_run(
+            &completed.run_id,
+            &dev,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| panic!("resume 不应自动重跑"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused_resume.status, UnitStatus::Failed);
+        assert_eq!(refused_resume.stages[1].status, UnitStatus::Failed);
+
+        // 显式强制重跑清除 pending 标记并正常完成
+        let forced = WorkflowOrchestrator::retry_run_force(
+            &completed.run_id,
+            "implement",
+            &dev,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok("FRESH-IMPL-V2".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forced.status, UnitStatus::Completed);
+        assert_eq!(
+            store
+                .read_artifact(&completed.run_id, "implementation.md")
+                .unwrap(),
+            "FRESH-IMPL-V2"
+        );
+        assert!(
+            read_internal_file(
+                &store,
+                &completed.run_id,
+                INTERNAL_KIND_ARTIFACT_PENDING,
+                "implement"
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[tokio::test]
