@@ -631,19 +631,39 @@ fn parse_skill_markdown(raw: &str) -> ParsedSkill {
     }
 }
 
-/// 确认候选 frontmatter 是包含至少一个顶层键值项的有效 YAML 映射，避免两条 Markdown `---` 吞掉正文
+/// 确认候选 frontmatter 是包含至少一个顶层键值项的有效 YAML 映射，避免两条 Markdown `---` 吞掉正文。
+/// 同时支持映射键下的零缩进块序列（如 `allowed-tools:\n- Read\n- Grep`）与块标量。
 fn is_valid_yaml_frontmatter(fm: &str) -> bool {
     let mut seen_key = false;
+    let mut allow_unindented_seq = false;
+    let mut in_block_scalar = false;
+
     for line in fm.lines() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if line.starts_with([' ', '\t']) {
             if !seen_key {
                 return false;
             }
+            if !in_block_scalar && trimmed.starts_with(['`', '@']) {
+                return false;
+            }
             continue;
         }
+        if allow_unindented_seq && is_yaml_unindented_seq_item(line) {
+            in_block_scalar = false;
+            let item_rest = line.strip_prefix('-').unwrap_or("").trim_start();
+            if !item_rest.is_empty()
+                && !item_rest.starts_with('#')
+                && !is_valid_yaml_seq_item_value(item_rest)
+            {
+                return false;
+            }
+            continue;
+        }
+
         let Some((raw_key, rest)) = line.split_once(':') else {
             return false;
         };
@@ -653,9 +673,160 @@ fn is_valid_yaml_frontmatter(fm: &str) -> bool {
         if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
             return false;
         }
+
+        match classify_yaml_mapping_value(rest.trim_start()) {
+            Some(YamlValueKind::Empty) => {
+                allow_unindented_seq = true;
+                in_block_scalar = false;
+            }
+            Some(YamlValueKind::BlockScalar) => {
+                allow_unindented_seq = false;
+                in_block_scalar = true;
+            }
+            Some(YamlValueKind::Inline) => {
+                allow_unindented_seq = false;
+                in_block_scalar = false;
+            }
+            None => return false,
+        }
         seen_key = true;
     }
     seen_key
+}
+
+enum YamlValueKind {
+    Empty,
+    BlockScalar,
+    Inline,
+}
+
+fn is_yaml_unindented_seq_item(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t")
+}
+
+fn is_yaml_seq_item_mapping(item: &str) -> bool {
+    let Some((raw_key, rest)) = item.split_once(':') else {
+        return false;
+    };
+    is_yaml_mapping_key(raw_key)
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+        && classify_yaml_mapping_value(rest.trim_start()).is_some()
+}
+
+fn is_valid_yaml_seq_item_value(item: &str) -> bool {
+    classify_yaml_mapping_value(item).is_some() || is_yaml_seq_item_mapping(item)
+}
+
+fn classify_yaml_mapping_value(raw_val: &str) -> Option<YamlValueKind> {
+    if raw_val.is_empty() || raw_val.starts_with('#') {
+        return Some(YamlValueKind::Empty);
+    }
+    let first = raw_val.chars().next()?;
+    match first {
+        '|' | '>' => is_valid_yaml_block_header(raw_val).then_some(YamlValueKind::BlockScalar),
+        '"' | '\'' => is_valid_quoted_yaml_value(raw_val, first).then_some(YamlValueKind::Inline),
+        '[' => is_valid_flow_yaml_value(raw_val, '[', ']').then_some(YamlValueKind::Inline),
+        '{' => is_valid_flow_yaml_value(raw_val, '{', '}').then_some(YamlValueKind::Inline),
+        '`' | '@' | '%' | ',' | ']' | '}' | '*' | '&' | '!' => None,
+        _ => {
+            let trimmed = strip_yaml_comment(raw_val);
+            if trimmed.is_empty() {
+                Some(YamlValueKind::Empty)
+            } else if trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
+                None
+            } else {
+                Some(YamlValueKind::Inline)
+            }
+        }
+    }
+}
+
+fn is_valid_yaml_block_header(s: &str) -> bool {
+    let mut rest = &s[1..];
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    while let Some(ch) = rest.chars().next() {
+        match ch {
+            '-' | '+' if !saw_chomp => {
+                saw_chomp = true;
+                rest = &rest[1..];
+            }
+            '1'..='9' if !saw_indent => {
+                saw_indent = true;
+                rest = &rest[1..];
+            }
+            ' ' | '\t' => return is_empty_or_yaml_comment(rest),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_valid_quoted_yaml_value(s: &str, quote: char) -> bool {
+    let mut chars = s[quote.len_utf8()..].char_indices();
+    let offset = quote.len_utf8();
+    while let Some((idx, ch)) = chars.next() {
+        if quote == '"' && ch == '\\' {
+            if chars.next().is_none() {
+                return false;
+            }
+            continue;
+        }
+        if ch == quote {
+            if quote == '\''
+                && let Some((_, '\'')) = chars.clone().next()
+            {
+                chars.next();
+                continue;
+            }
+            let tail = &s[offset + idx + quote.len_utf8()..];
+            return is_empty_or_yaml_comment(tail);
+        }
+    }
+    false
+}
+
+fn is_valid_flow_yaml_value(s: &str, open: char, close: char) -> bool {
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut chars = s.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if let Some(q) = in_quote {
+            if q == '"' && ch == '\\' {
+                chars.next();
+                continue;
+            }
+            if ch == q {
+                if q == '\''
+                    && let Some((_, '\'')) = chars.clone().next()
+                {
+                    chars.next();
+                    continue;
+                }
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    let tail = &s[idx + close.len_utf8()..];
+                    return is_empty_or_yaml_comment(tail);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_empty_or_yaml_comment(tail: &str) -> bool {
+    let trimmed = tail.trim_start();
+    trimmed.is_empty() || (tail.starts_with([' ', '\t']) && trimmed.starts_with('#'))
 }
 
 fn is_yaml_mapping_key(key: &str) -> bool {
@@ -1290,6 +1461,31 @@ mod tests {
             "prose-colon",
             "---\n# 标题\n注意: 先执行 C\n---\n再执行 D\n",
         );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "english-inline-code",
+            "---\n# Setup\nRun: `make init`\n---\nRun tests\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "md-list",
+            "---\n# 准备\n- 第一步\n- 第二步\n---\n收尾\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "md-link",
+            "---\nNote: [see docs](https://example.com)\n---\nFollow guide\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "md-quote",
+            "---\nQuote: > remember this\n---\nAfter quote\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "review-dir",
+            "---\nname: review\ndescription: Review code\nallowed-tools:\n- Read\n- Grep\n---\nReview body\n",
+        );
 
         let reg = SkillRegistry::discover_in(repo.path(), hac.path(), home.path());
         let two_hr = reg.load_body("two-hr").unwrap();
@@ -1299,6 +1495,52 @@ mod tests {
         let prose = reg.load_body("prose-colon").unwrap();
         assert!(prose.contains("先执行 C"), "含冒号正文丢失: {prose}");
         assert!(prose.contains("再执行 D"), "末段内容丢失: {prose}");
+
+        let inline_code = reg.load_body("english-inline-code").unwrap();
+        assert!(
+            inline_code.contains("`make init`"),
+            "英文标签加行内代码首段丢失: {inline_code}"
+        );
+        assert!(inline_code.contains("Run tests"));
+
+        let md_list = reg.load_body("md-list").unwrap();
+        assert!(md_list.contains("第一步"), "Markdown 列表首段丢失: {md_list}");
+        assert!(md_list.contains("收尾"));
+
+        let md_link = reg.load_body("md-link").unwrap();
+        assert!(md_link.contains("[see docs]"), "Markdown 链接首段丢失: {md_link}");
+
+        let md_quote = reg.load_body("md-quote").unwrap();
+        assert!(md_quote.contains("remember this"), "引用正文丢失: {md_quote}");
+
+        // 零缩进 YAML 块序列应被正常解析为 frontmatter，不回退目录名也不泄露元数据进正文
+        assert!(!reg.skills.contains_key("review-dir"));
+        let review = reg.skills.get("review").expect("应按 frontmatter 声明名称注册");
+        assert_eq!(review.description, "Review code");
+        let review_body = reg.load_body("review").unwrap();
+        assert!(review_body.contains("Review body"));
+        assert!(!review_body.contains("allowed-tools"));
+        assert!(!review_body.contains("- Read"));
+    }
+
+    #[test]
+    fn yaml_frontmatter_accepts_block_scalar_backticks_and_flow_collections() {
+        let repo = TestDir::new("flow_repo");
+        let hac = TestDir::new("flow_hac");
+        let home = TestDir::new("flow_home");
+
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "flow-dir",
+            "---\nname: flow-skill\ndescription: >-\n  Run checks\n  `make test`\nallowed-tools: [Read, \"Bash(git *)\"] # inline\nmetadata: { author: hac }\ntags:\n- rust\n- cli\n---\nFlow body\n",
+        );
+
+        let reg = SkillRegistry::discover_in(repo.path(), hac.path(), home.path());
+        let meta = reg.skills.get("flow-skill").expect("应正常解析 flow/block/list frontmatter");
+        assert_eq!(meta.description, "Run checks `make test`");
+        let body = reg.load_body("flow-skill").unwrap();
+        assert!(body.contains("Flow body"));
+        assert!(!body.contains("allowed-tools"));
     }
 
     #[test]
