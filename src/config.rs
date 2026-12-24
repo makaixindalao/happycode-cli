@@ -219,7 +219,6 @@ impl Config {
 
     /// 将运行时激活的模型与思考等级同步回内存 `Config`。
     /// 严格保持 `self.default_base_url` 与顶层 `self.context_window` 不被预设覆盖。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn apply_active_model(
         &mut self,
         name: &str,
