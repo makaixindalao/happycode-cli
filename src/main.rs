@@ -59,7 +59,7 @@ use crate::headless::{
 };
 use crate::hooks::HookRunner;
 use crate::inbox::{Inbox, SendMode};
-use crate::input::{FileIndex, InputBox, MenuItem, select_interactive};
+use crate::input::{FileIndex, InputBox, MenuItem, select_interactive, supports_interactive_selector};
 use crate::llm::{LlmClient, LlmTarget, ModelLimits, OpenAiClient, is_cancelled_error};
 use crate::mcp::McpManager;
 use crate::models::{EffortSource, EffortSupport, ModelCatalog, REASONING_EFFORTS};
@@ -369,7 +369,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     let inbox = screen.inbox();
     agent.set_inbox(inbox.clone());
     let mut draft = Draft::default();
-    let is_tty = is_interactive_tty();
+    let is_tty = supports_interactive_selector();
 
     // 后台周期性回收空闲超时 MCP 子进程（即使用户长期停留在输入框等待期间也能生效）
     let reaper_cancel = CancellationToken::new();
@@ -1728,12 +1728,6 @@ async fn run_headless(
 
     sig_task.abort();
     res
-}
-
-fn is_interactive_tty() -> bool {
-    io::stdin().is_terminal()
-        && io::stdout().is_terminal()
-        && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
 }
 
 /// 增量 UTF-8 流解码与有界行缓冲：避免非 UTF-8 字节中断读取，也避免无换行巨型输出无限累积内存
