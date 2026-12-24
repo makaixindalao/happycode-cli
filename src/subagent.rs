@@ -267,6 +267,25 @@ pub struct SubagentEnv<C: LlmClient> {
     pub worktrees: Option<Arc<WorktreeManager>>,
 }
 
+/// 从当前允许的角色列表中选取默认角色（优先 `research`，否则取列表首项）
+fn default_allowed_role<'a>(allowed_roles: &[&'a AgentRoleDef]) -> Option<&'a str> {
+    if allowed_roles.iter().any(|r| r.name == "research") {
+        Some("research")
+    } else {
+        allowed_roles.first().map(|r| r.name.as_str())
+    }
+}
+
+/// 按当前模式、权限规则与角色注册表选取 `spawn_subagent` 的默认角色名（与 Schema 共享单一真值源）
+pub fn resolve_default_subagent_role<'a>(
+    mode: AgentMode,
+    permissions: &PermissionEngine,
+    roles: &'a AgentRoleRegistry,
+) -> Option<&'a str> {
+    let allowed_roles = collect_allowed_roles(mode, permissions, roles);
+    default_allowed_role(&allowed_roles)
+}
+
 /// 构造 `spawn_subagent` 动态工具 Schema（按权限模式与角色注册表实时收敛枚举）
 pub fn spawn_subagent_tool_definition(
     mode: AgentMode,
@@ -274,16 +293,8 @@ pub fn spawn_subagent_tool_definition(
     roles: &AgentRoleRegistry,
 ) -> Option<ToolDefinition> {
     let allowed_roles = collect_allowed_roles(mode, permissions, roles);
-    if allowed_roles.is_empty() {
-        return None;
-    }
-
+    let default_role = default_allowed_role(&allowed_roles)?;
     let role_names: Vec<&str> = allowed_roles.iter().map(|r| r.name.as_str()).collect();
-    let default_role = if role_names.contains(&"research") {
-        "research"
-    } else {
-        role_names[0]
-    };
     let role_summary = allowed_roles
         .iter()
         .map(|r| format!("\"{}\"（{}）", r.name, r.description))
