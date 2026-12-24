@@ -742,8 +742,8 @@ impl McpManager {
             .await
     }
 
-    /// 统一执行 3 个 MCP 元工具并对结果实施 Head 35% + Tail 65% 截断；
-    /// 超出 [`MAX_META_TOOL_OUTPUT_BYTES`] 且提供 `outputs_dir` 时，原子落盘完整结果并返回归档路径提示。
+    /// 统一执行 3 个 MCP 元工具并对结果与错误文本实施 Head 35% + Tail 65% 截断；
+    /// 超出 [`MAX_META_TOOL_OUTPUT_BYTES`] 且提供 `outputs_dir` 时，原子落盘完整内容并返回归档路径提示。
     pub async fn execute_meta_tool_with_outputs_dir(
         &self,
         tool_name: &str,
@@ -751,18 +751,35 @@ impl McpManager {
         cancel: &CancellationToken,
         outputs_dir: Option<&Path>,
     ) -> Result<String> {
-        let raw = match tool_name {
-            "mcp_list_tools" => self.exec_list_tools(arguments_json, cancel).await?,
-            "mcp_tool_schema" => self.exec_tool_schema(arguments_json, cancel).await?,
-            "mcp_call" => self.exec_call(arguments_json, cancel).await?,
+        let result = match tool_name {
+            "mcp_list_tools" => self.exec_list_tools(arguments_json, cancel).await,
+            "mcp_tool_schema" => self.exec_tool_schema(arguments_json, cancel).await,
+            "mcp_call" => self.exec_call(arguments_json, cancel).await,
             _ => bail!("未知的 MCP 元工具：{tool_name}"),
         };
-        Ok(crate::tools::format_large_output(
-            tool_name,
-            &raw,
-            MAX_META_TOOL_OUTPUT_BYTES,
-            outputs_dir,
-        ))
+        match result {
+            Ok(raw) => Ok(crate::tools::format_large_output(
+                tool_name,
+                &raw,
+                MAX_META_TOOL_OUTPUT_BYTES,
+                outputs_dir,
+            )),
+            Err(err) => {
+                // 展开完整错误链后做统一预算校验；超限则替换为单一有界错误，防止上层 `{err:#}` 再次展开原始大文本
+                let raw_err = format!("{err:#}");
+                if raw_err.len() <= MAX_META_TOOL_OUTPUT_BYTES {
+                    Err(err)
+                } else {
+                    let bounded = crate::tools::format_large_output(
+                        tool_name,
+                        &raw_err,
+                        MAX_META_TOOL_OUTPUT_BYTES,
+                        outputs_dir,
+                    );
+                    Err(anyhow!("{bounded}"))
+                }
+            }
+        }
     }
 
     /// 懒启动指定服务器并拉取 `tools/list`，返回轻量工具摘要（不倾倒 Schema）
@@ -2915,6 +2932,234 @@ for line in sys.stdin:
         assert!(bounded_no_dir.contains("CALL_HEAD_MARKER"));
         assert!(bounded_no_dir.contains("CALL_TAIL_MARKER"));
         assert!(!bounded_no_dir.contains("CALL_MID_LINE_0500"));
+
+        mgr.shutdown_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn meta_tools_truncate_large_errors_and_spill_to_outputs_dir() {
+        let script_src = r#"
+import json
+import sys
+
+mode = sys.argv[2] if len(sys.argv) > 2 else "call"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def big_text(prefix):
+    return (
+        f"{prefix}_HEAD_MARKER\n"
+        + "".join(f"{prefix}_MID_LINE_{i:04d} " + ("e" * 60) + "\n" for i in range(1000))
+        + f"{prefix}_TAIL_MARKER"
+    )
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "err-mock", "version": "1.0"},
+            },
+        })
+    elif method == "tools/list":
+        if mode == "list_err":
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32001,
+                    "message": "LIST_ERR_HEAD_MARKER\n" + ("l" * 1024),
+                    "data": {"detail": big_text("LIST_ERR")},
+                },
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "tools": [
+                        {"name": "fail_big", "description": "big isError", "inputSchema": {"type": "object"}},
+                        {"name": "rpc_err_big", "description": "big rpc error", "inputSchema": {"type": "object"}},
+                    ]
+                },
+            })
+    elif method == "tools/call":
+        name = (msg.get("params") or {}).get("name")
+        if name == "fail_big":
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": big_text("IS_ERR")}],
+                    "isError": True,
+                },
+            })
+        elif name == "rpc_err_big":
+            send({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32000,
+                    "message": "RPC_ERR_HEAD_MARKER\n" + ("r" * 1024),
+                    "data": {"detail": big_text("RPC_ERR")},
+                },
+            })
+"#;
+        let tmp = TempDirGuard::new("large_meta_err");
+        let outputs_dir = tmp.path().join("outputs");
+        let script = tmp.path().join("err_mock.py");
+        fs::write(&script, script_src).unwrap();
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "mock".to_string(),
+            FileMcpServerConfig {
+                command: "python3".to_string(),
+                args: vec![
+                    script.to_string_lossy().into_owned(),
+                    tmp.path().to_string_lossy().into_owned(),
+                    "call".to_string(),
+                ],
+                ..Default::default()
+            },
+        );
+        servers.insert(
+            "mock_list_err".to_string(),
+            FileMcpServerConfig {
+                command: "python3".to_string(),
+                args: vec![
+                    script.to_string_lossy().into_owned(),
+                    tmp.path().to_string_lossy().into_owned(),
+                    "list_err".to_string(),
+                ],
+                ..Default::default()
+            },
+        );
+        let mgr = McpManager::new(FileMcpConfig { servers }, tmp.path().to_path_buf());
+        let cancel = CancellationToken::new();
+
+        let assert_bounded = |text: &str| {
+            let marker = text
+                .find("... [已省略中间")
+                .unwrap_or_else(|| panic!("应包含省略提示：{text}"));
+            let tail_start = text.find("] ...\n").unwrap() + "] ...\n".len();
+            // 当 head 不以换行符结尾时，format_large_output 会额外插入一个 '\n' 再拼接省略提示
+            let head_len = text[..marker]
+                .strip_suffix('\n')
+                .map_or(marker, str::len);
+            let tail_len = text.len() - tail_start;
+            assert!(
+                head_len + tail_len <= MAX_META_TOOL_OUTPUT_BYTES,
+                "错误文本头尾字节超出预算：head={head_len}, tail={tail_len}, max={MAX_META_TOOL_OUTPUT_BYTES}"
+            );
+            assert!(tail_len > head_len, "应保留 Tail 65% > Head 35%");
+        };
+
+        let extract_archive = |text: &str, tool_prefix: &str| -> String {
+            let path_str = text
+                .split("完整输出已保存至 ")
+                .nth(1)
+                .and_then(|s| s.split('，').next())
+                .unwrap_or_else(|| panic!("{tool_prefix} 缺少归档路径提示：{text}"));
+            assert!(path_str.contains(tool_prefix), "{path_str}");
+            assert!(text.contains("read_file"), "{text}");
+            fs::read_to_string(path_str).unwrap()
+        };
+
+        let cases = [
+            (
+                "mcp_call",
+                r#"{"server":"mock","tool":"fail_big"}"#,
+                "IS_ERR_HEAD_MARKER",
+                "IS_ERR_MID_LINE_0500",
+                "IS_ERR_TAIL_MARKER",
+                "mcp_call_",
+            ),
+            (
+                "mcp_call",
+                r#"{"server":"mock","tool":"rpc_err_big"}"#,
+                "RPC_ERR_HEAD_MARKER",
+                "RPC_ERR_MID_LINE_0500",
+                "RPC_ERR_TAIL_MARKER",
+                "mcp_call_",
+            ),
+            (
+                "mcp_list_tools",
+                r#"{"server":"mock_list_err"}"#,
+                "LIST_ERR_HEAD_MARKER",
+                "LIST_ERR_MID_LINE_0500",
+                "LIST_ERR_TAIL_MARKER",
+                "mcp_list_tools_",
+            ),
+            (
+                "mcp_tool_schema",
+                r#"{"server":"mock_list_err","tool":"any"}"#,
+                "LIST_ERR_HEAD_MARKER",
+                "LIST_ERR_MID_LINE_0500",
+                "LIST_ERR_TAIL_MARKER",
+                "mcp_tool_schema_",
+            ),
+        ];
+
+        for (tool_name, args_json, head, mid, tail, prefix) in cases {
+            // 有 outputs_dir：返回有界 Err 并完整归档
+            let err = mgr
+                .execute_meta_tool_with_outputs_dir(tool_name, args_json, &cancel, Some(&outputs_dir))
+                .await
+                .unwrap_err();
+            let err_text = format!("{err:#}");
+            assert_bounded(&err_text);
+            assert!(err_text.contains(head), "{tool_name}: {err_text}");
+            assert!(err_text.contains(tail), "{tool_name}: {err_text}");
+            assert!(!err_text.contains(mid), "{tool_name} 不应展开中段原文：{err_text}");
+            let full = extract_archive(&err_text, prefix);
+            assert!(full.len() > 64 * 1024, "len={}", full.len());
+            assert!(full.contains(head));
+            assert!(full.contains(mid));
+            assert!(full.contains(tail));
+
+            // 无 outputs_dir（直调 execute_meta_tool）：同样截断到预算内且不展开原文
+            let err_no_dir = mgr
+                .execute_meta_tool(tool_name, args_json, &cancel)
+                .await
+                .unwrap_err();
+            let text_no_dir = format!("{err_no_dir:#}");
+            assert_bounded(&text_no_dir);
+            assert!(text_no_dir.contains("未落盘完整输出"), "{tool_name}: {text_no_dir}");
+            assert!(text_no_dir.contains(head), "{tool_name}: {text_no_dir}");
+            assert!(text_no_dir.contains(tail), "{tool_name}: {text_no_dir}");
+            assert!(!text_no_dir.contains(mid), "{tool_name} 不应展开中段原文：{text_no_dir}");
+        }
+
+        // 预取消的小错误应原样返回，不被截断或落盘
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let files_before = fs::read_dir(&outputs_dir).unwrap().count();
+        let cancel_err = mgr
+            .execute_meta_tool_with_outputs_dir(
+                "mcp_call",
+                r#"{"server":"mock","tool":"fail_big"}"#,
+                &pre_cancelled,
+                Some(&outputs_dir),
+            )
+            .await
+            .unwrap_err();
+        let cancel_text = format!("{cancel_err:#}");
+        assert!(cancel_text.contains("取消"), "{cancel_text}");
+        assert!(!cancel_text.contains("已省略中间"), "{cancel_text}");
+        assert_eq!(fs::read_dir(&outputs_dir).unwrap().count(), files_before);
 
         mgr.shutdown_all().await;
     }
