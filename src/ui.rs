@@ -997,6 +997,7 @@ impl StreamRenderer {
         self.out.set_progress(Some(label.to_string()));
     }
 
+    #[cfg(test)]
     pub fn on_workflow_stage(&mut self, stage: &str, detail: &str) {
         let label = if detail.trim().is_empty() {
             format!("工作流 {stage}")

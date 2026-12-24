@@ -18,6 +18,7 @@ mod models;
 mod orchestrator;
 mod permission;
 mod project;
+mod protocol;
 mod sandbox;
 mod screen;
 mod session;
@@ -3268,9 +3269,6 @@ fn dispatch_event(renderer: &mut StreamRenderer, event: AgentEvent<'_>) {
         }
         AgentEvent::ParallelProgress { label } => {
             renderer.on_parallel_progress(label);
-        }
-        AgentEvent::WorkflowStage { stage, detail } => {
-            renderer.on_workflow_stage(stage, detail);
         }
         AgentEvent::PasteArchived {
             path,

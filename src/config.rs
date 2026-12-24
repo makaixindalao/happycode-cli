@@ -63,6 +63,7 @@ pub struct LlmTarget {
 pub struct Connection {
     pub base_url: String,
     pub api_key: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub model: String,
     pub reasoning_effort: Option<String>,
 }
@@ -149,13 +150,6 @@ pub struct TrustPrompt<'a> {
 }
 
 impl Config {
-    /// 加载配置（非交互默认策略：自动发现且未获信任的项目级配置会被忽略）
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn load(overrides: &CliOverrides) -> Result<Self> {
-        Self::load_with_trust(overrides, |_| false)
-    }
-
     /// 加载配置并执行项目级 `.happycode/config.toml` -> `./config.toml` 发现、
     /// `FileConfig::parse_with_keys` 非 hac 过滤以及 `TrustStore` 首次审批/变更重审。
     /// `approve_fn` 仅在配置含敏感节且未获当前内容信任时被调用，展示 `hide_keys` 脱敏预览。

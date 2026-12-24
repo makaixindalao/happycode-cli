@@ -649,7 +649,7 @@ impl McpManager {
         canon_cwd.starts_with(&canon_root)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -1964,6 +1964,7 @@ for line in sys.stdin:
             .unwrap_or(0)
     }
 
+    #[cfg(unix)]
     fn recorded_pid_pairs(state_dir: &Path) -> Vec<(u32, u32)> {
         let path = state_dir.join("pids");
         fs::read_to_string(path)

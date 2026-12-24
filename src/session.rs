@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::llm::Message;
+use crate::protocol::Message;
 
 /// 触发大段粘贴外置归档的字符数阈值（超过该值将写入 pastes 目录）
 pub const LARGE_PASTE_CHAR_THRESHOLD: usize = 3_000;
@@ -609,7 +609,7 @@ fn make_preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{FunctionCall, ToolCall};
+    use crate::protocol::{FunctionCall, ToolCall};
 
     struct TestDir(PathBuf);
 

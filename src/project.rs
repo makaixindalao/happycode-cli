@@ -40,12 +40,6 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
-    /// 从默认位置 `~/.happycode/trust.json` 加载信任记录
-    #[allow(dead_code)]
-    pub fn load_default() -> Result<Self> {
-        Self::load(crate::config::default_home_dir().join("trust.json"))
-    }
-
     /// 从指定 JSON 文件加载信任记录；文件不存在时返回空表
     pub fn load(store_path: PathBuf) -> Result<Self> {
         let entries = match fs::read_to_string(&store_path) {
