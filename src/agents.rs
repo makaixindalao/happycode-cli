@@ -101,7 +101,7 @@ impl AgentRoleRegistry {
 
     /// 按默认路径加载角色：`~/.happycode/agents/*.md`；
     /// 项目级 `.happycode/agents/*.md` 默认 fail-closed 跳过，需通过 [`Self::load_with_trust`] 审批加载。
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn load(work_dir: &Path) -> Self {
         Self::load_with_trust(work_dir, |_| false)
     }
@@ -469,18 +469,34 @@ fn sanitize_preview_line(line: &str) -> String {
 }
 
 static INLINE_KEY_SEP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<key>[A-Za-z0-9_.-]+)(?P<sep>\s*[:=]\s*)")
+    Regex::new(r#"(?P<key>[A-Za-z0-9_.-]+)(?P<kq>(?:\\["']|["'])?)(?P<sep>\s*[:=]\s*)"#)
         .expect("INLINE_KEY_SEP_RE 必须为合法正则")
 });
 
 static SENSITIVE_VAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[Bb]earer\s+[^\s"',;)]+|[^\s"',;)]+)"#)
-        .expect("SENSITIVE_VAL_RE 必须为合法正则")
+    Regex::new(
+        r#"^(?:\\"(?:\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|(?:[Bb]earer|[Bb]asic|[Dd]igest|[Tt]oken|[Aa]pi[Kk]ey)\s+[^\s"',;)]+|[^\s"',;)]+)"#,
+    )
+    .expect("SENSITIVE_VAL_RE 必须为合法正则")
+});
+
+static AUTH_SCHEME_VAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^([A-Za-z0-9-]+)(\s+)([^\s"',;)]+)"#)
+        .expect("AUTH_SCHEME_VAL_RE 必须为合法正则")
 });
 
 static BEARER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(bearer)(\s+)([^\s"',;)]+)"#).expect("BEARER_TOKEN_RE 必须为合法正则")
 });
+
+fn looks_like_auth_header_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "auth_header" | "auth-header"
+    ) || lower.ends_with("_authorization")
+        || lower.ends_with("-authorization")
+}
 
 fn redact_inline_sensitive_kv(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -493,6 +509,7 @@ fn redact_inline_sensitive_kv(line: &str) -> String {
         };
         let m = caps.get(0).expect("正则必有组 0");
         let key = &caps["key"];
+        let kq = &caps["kq"];
         let sep = &caps["sep"];
         let after_sep_abs = cursor + m.end();
 
@@ -504,25 +521,44 @@ fn redact_inline_sensitive_kv(line: &str) -> String {
 
         out.push_str(&line[cursor..cursor + m.start()]);
         out.push_str(key);
+        out.push_str(kq);
         out.push_str(sep);
 
         let tail = &line[after_sep_abs..];
+        // 对 Authorization 等认证头，优先将 `<scheme> <credential>` 整段遮蔽（覆盖 Basic/CustomScheme 等）
+        if looks_like_auth_header_key(key)
+            && let Some(auth_caps) = AUTH_SCHEME_VAL_RE.captures(tail)
+        {
+            let auth_m = auth_caps.get(0).expect("正则必有组 0");
+            out.push_str(&auth_caps[1]);
+            out.push_str(&auth_caps[2]);
+            out.push_str("***");
+            cursor = after_sep_abs + auth_m.end();
+            continue;
+        }
+
         if let Some(val_m) = SENSITIVE_VAL_RE.find(tail) {
             let val = val_m.as_str();
-            if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+            if val.starts_with("\\\"") && val.ends_with("\\\"") && val.len() >= 4 {
+                out.push_str("\\\"***\\\"");
+            } else if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
                 out.push_str("\"***\"");
             } else if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
                 out.push_str("'***'");
-            } else if val
-                .get(..6)
-                .is_some_and(|p| p.eq_ignore_ascii_case("bearer"))
-                && val.get(6..).is_some_and(|r| r.starts_with(char::is_whitespace))
+            } else if let Some((scheme, rest_val)) = val.split_once(char::is_whitespace)
+                && !rest_val.is_empty()
             {
-                out.push_str("Bearer ***");
+                let ws_len = val.len() - scheme.len() - rest_val.len();
+                out.push_str(scheme);
+                out.push_str(&val[scheme.len()..scheme.len() + ws_len]);
+                out.push_str("***");
             } else {
                 out.push_str("***");
             }
             cursor = after_sep_abs + val_m.end();
+        } else if tail.starts_with("\\\"") {
+            out.push_str("\\\"***");
+            break;
         } else if let Some(q @ ('"' | '\'')) = tail.chars().next() {
             out.push(q);
             out.push_str("***");
@@ -1821,9 +1857,10 @@ mod tests {
         } else {
             "inline-secret.md"
         };
+        // 正文放在第 6 个非空行以内，确保 JSON 引号敏感键与 Basic/Custom/Bearer 认证值均真实进入预览并被脱敏
         fs::write(
             proj_agents.join(filename),
-            "---\nname: inline-secret\ndescription: \"use api_key=desc-secret-1 and token: 'desc-secret-2'\"\nread_only: true\nisolation: read-only\ntools: [read_file]\n---\n调用时请携带 Authorization: Bearer body-jwt-999 和 password=\"body-pw-888\" 以及 sk-live-secret777\n",
+            "---\nname: inline-secret\ndescription: \"use api_key=desc-secret-1 and token: 'desc-secret-2'\"\n---\n{\"token\":\"json-secret-3\"} Authorization: Basic basic-secret-4 Authorization: CustomScheme custom-secret-5 password=\"body-pw-888\" sk-live-secret777\n",
         )
         .unwrap();
 
@@ -1836,10 +1873,24 @@ mod tests {
         assert!(loaded.get("inline-secret").is_none());
         assert!(!preview_seen.is_empty());
         assert!(!preview_seen.contains('\x1b'), "文件名与正文中的控制字符必须被清理");
+        assert!(
+            preview_seen.contains(r#"{"token":"***"}"#),
+            "正文行应真实进入预览且 JSON 敏感键已脱敏，实际：{preview_seen}"
+        );
+        assert!(
+            preview_seen.contains("Authorization: Basic ***"),
+            "正文 Basic 认证值应真实进入预览并脱敏，实际：{preview_seen}"
+        );
+        assert!(
+            preview_seen.contains("Authorization: CustomScheme ***"),
+            "正文自定义认证方案值应脱敏，实际：{preview_seen}"
+        );
         for secret in [
             "desc-secret-1",
             "desc-secret-2",
-            "body-jwt-999",
+            "json-secret-3",
+            "basic-secret-4",
+            "custom-secret-5",
             "body-pw-888",
             "sk-live-secret777",
         ] {
@@ -1848,5 +1899,12 @@ mod tests {
                 "预览不得泄漏敏感值 {secret}，实际：{preview_seen}"
             );
         }
+
+        // 另行验证转义 JSON 与 Bearer 认证
+        let escaped = sanitize_preview_line(
+            r#"description: "cfg={\"token\":\"esc-tok-1\"} Authorization: Bearer bearer-jwt-999""#,
+        );
+        assert!(!escaped.contains("esc-tok-1"), "转义 JSON 敏感键泄漏: {escaped}");
+        assert!(!escaped.contains("bearer-jwt-999"), "Bearer 令牌泄漏: {escaped}");
     }
 }

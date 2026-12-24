@@ -217,8 +217,8 @@ struct SpawnSubagentArgs {
     #[serde(default)]
     task_id: Option<String>,
     prompt: String,
-    #[serde(default = "default_subagent_role")]
-    role: String,
+    #[serde(default)]
+    role: Option<String>,
     #[serde(default)]
     max_steps: Option<usize>,
     #[serde(default)]
@@ -230,10 +230,6 @@ struct SpawnSubagentArgs {
 #[derive(Deserialize)]
 struct DispatchTasksArgs {
     tasks: Vec<SubagentSpec>,
-}
-
-fn default_subagent_role() -> String {
-    "research".to_string()
 }
 
 struct PendingSubagentCall {
@@ -2107,11 +2103,36 @@ impl<C: LlmClient> Agent<C> {
                 }
             };
 
+            let role_key = match args.role.as_deref() {
+                Some(explicit) => explicit.trim().to_ascii_lowercase(),
+                None => match subagent::resolve_default_subagent_role(
+                    self.mode,
+                    &self.permissions,
+                    &self.roles,
+                ) {
+                    Some(default_role) => default_role.to_string(),
+                    None => {
+                        plans.push(PendingSubagentCall {
+                            call_idx,
+                            role: "unknown".to_string(),
+                            arguments: call.function.arguments.clone(),
+                            task_id: None,
+                            ui_id: None,
+                            pre_feedback: None,
+                            immediate_output: Some(
+                                "Error: 当前模式与权限策略下没有可用的子代理角色".to_string(),
+                            ),
+                        });
+                        continue;
+                    }
+                },
+            };
+
             let prompt = args.prompt.trim();
             if prompt.is_empty() {
                 plans.push(PendingSubagentCall {
                     call_idx,
-                    role: args.role.trim().to_ascii_lowercase(),
+                    role: role_key,
                     arguments: call.function.arguments.clone(),
                     task_id: None,
                     ui_id: None,
@@ -2121,7 +2142,6 @@ impl<C: LlmClient> Agent<C> {
                 continue;
             }
 
-            let role_key = args.role.trim().to_ascii_lowercase();
             let Some(role_def) = self.roles.get(&role_key).cloned() else {
                 let available: Vec<&str> =
                     self.roles.list().into_iter().map(|r| r.name.as_str()).collect();
@@ -8339,7 +8359,59 @@ for line in sys.stdin:
             "自定义只读角色 sec-audit 必须可执行"
         );
 
-        // 仅保留自定义只读角色 sec-audit 时 is_tool_totally_denied 与 Schema 一致
+        // 仅保留自定义只读角色 sec-audit 时 is_tool_totally_denied 与 Schema 一致，且省略 role 默认派发 sec-audit
+        struct OmitRoleMock {
+            ran_custom: std::sync::atomic::AtomicBool,
+            sub_saw_note: std::sync::atomic::AtomicBool,
+        }
+        impl LlmClient for OmitRoleMock {
+            async fn chat_stream(
+                &self,
+                session_id: &str,
+                messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                if session_id.contains("-sub-") {
+                    self.ran_custom
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    if messages.len() == 2 {
+                        return tool_calls_reply(vec![(
+                            "sr_omit",
+                            "read_file",
+                            r#"{"path":"note.txt"}"#,
+                        )]);
+                    }
+                    if messages
+                        .iter()
+                        .any(|m| m.role == "tool" && m.content.as_deref().is_some_and(|c| c.contains("READ_OK")))
+                    {
+                        self.sub_saw_note
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    return text_reply("omitted role ok");
+                }
+                if messages.len() == 2 {
+                    return tool_calls_reply(vec![(
+                        "omit_role",
+                        "spawn_subagent",
+                        r#"{"prompt":"读取 note.txt"}"#,
+                    )]);
+                }
+                text_reply("done")
+            }
+
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+        }
+
         let deny_builtins: crate::permission::PermissionConfig = toml::from_str(
             r#"
             [plan.task]
@@ -8348,11 +8420,10 @@ for line in sys.stdin:
             "#,
         )
         .unwrap();
-        let only_custom = Agent::new(
-            PlanRoleMock {
-                saw_schema: std::sync::Mutex::new(Vec::new()),
-                denied_research_msg: std::sync::Mutex::new(String::new()),
-                sec_audit_ran: std::sync::atomic::AtomicBool::new(false),
+        let mut only_custom = Agent::new(
+            OmitRoleMock {
+                ran_custom: std::sync::atomic::AtomicBool::new(false),
+                sub_saw_note: std::sync::atomic::AtomicBool::new(false),
             },
             ToolBox::new(work.clone()).unwrap(),
             AgentOptions {
@@ -8374,6 +8445,18 @@ for line in sys.stdin:
             only_custom_def.function.parameters["properties"]["role"]["enum"],
             serde_json::json!(["sec-audit"])
         );
+        assert_eq!(
+            only_custom_def.function.parameters["properties"]["role"]["default"],
+            serde_json::json!("sec-audit")
+        );
+        only_custom
+            .run_turn("omit role test", &cancel, |_| {}, |_| {
+                panic!("省略 role 时应使用 Schema 默认角色 sec-audit 并直接放行")
+            })
+            .await
+            .unwrap();
+        assert!(only_custom.client().ran_custom.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(only_custom.client().sub_saw_note.load(std::sync::atomic::Ordering::SeqCst));
 
         // 全部合法只读角色（含 sec-audit）都被禁止时，is_tool_totally_denied 与 Schema 同时隐藏工具
         let deny_all: crate::permission::PermissionConfig = toml::from_str(
