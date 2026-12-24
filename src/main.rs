@@ -758,7 +758,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                 }
             } else if arg == DEFAULT_EFFORT || support.allows(&arg) {
                 current_effort = (arg != DEFAULT_EFFORT).then_some(arg);
-                agent.set_reasoning_effort(current_effort.clone());
+                agent.set_reasoning_effort_for(&current_name, current_effort.clone());
                 let label = current_effort.as_deref().unwrap_or("接口默认");
                 match config.save_effort(&current_name, current_effort.clone()) {
                     Ok(path) => notice(
