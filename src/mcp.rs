@@ -732,6 +732,7 @@ impl McpManager {
 
     /// 统一执行 3 个 MCP 元工具并施加 8 KiB 有界输出保护（无落盘目录）；
     /// 需将超限完整输出原子落盘时请调用 [`Self::execute_meta_tool_with_outputs_dir`]。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn execute_meta_tool(
         &self,
         name: &str,

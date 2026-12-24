@@ -966,6 +966,7 @@ impl<C: LlmClient> Agent<C> {
     }
 
     /// `set_model_reasoning_effort` 的兼容别名（供现有调用方沿用）
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_reasoning_effort_for(&mut self, model_name: &str, effort: Option<String>) {
         self.set_model_reasoning_effort(model_name, effort);
     }
