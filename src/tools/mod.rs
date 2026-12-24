@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use bg::BgManager;
 use fs::FileReadTracker;
 use serde_json::json;
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +32,11 @@ pub enum TargetResolution {
     Target(String),
     /// 工具未知或参数/安全沙箱校验已直接失败（无需进入审批，直接返回错误给模型）
     ImmediateError(String),
+}
+
+/// 复用跨平台进程树终止逻辑（供交互层 `!cmd` 中断清理共享单一实现）
+pub(crate) async fn terminate_process_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
+    bash::terminate_process_tree(pid, child).await;
 }
 
 /// 【能力层】本地工具箱（10 工具：list_dir / read_file / find_files / grep / bg_status / write_file / edit_file / bash / bash_bg / bg_kill）
@@ -111,6 +117,26 @@ impl ToolBox {
         {
             self.extra_read_dirs.push(normalized);
         }
+    }
+
+    /// 快照当前额外的只读目录列表（供工作流 MainTurn 临时扩权后精准恢复）
+    pub fn extra_read_dirs(&self) -> Vec<PathBuf> {
+        self.extra_read_dirs.clone()
+    }
+
+    /// 恢复额外的只读目录列表
+    pub fn set_extra_read_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.extra_read_dirs = dirs;
+    }
+
+    /// 快照当前仍在运行的后台任务 ID 集合
+    pub fn snapshot_running_bg(&self) -> HashSet<String> {
+        self.bg.snapshot_running_ids()
+    }
+
+    /// 终止 `before` 之后新增的运行中后台任务
+    pub async fn kill_bg_since(&self, before: &HashSet<String>) -> usize {
+        self.bg.kill_new_since(before).await
     }
 
     /// 设置单个额外的只读目录（兼容旧调用方；保留已单独配置的 `outputs_dir` 只读权限）

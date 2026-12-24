@@ -246,6 +246,11 @@ impl InputBox {
         self.file_index.refresh();
     }
 
+    /// 标记 `@path` 文件索引过期，下次触发补全时按需刷新
+    pub fn mark_file_index_dirty(&mut self) {
+        self.file_index.mark_dirty();
+    }
+
     /// 绘制输入框并读取一行（支持多行输入）；连按两次 Ctrl+C 与 Ctrl+D 一样返回 `ReadlineError::Eof`
     /// `draft` 是预先填入的内容，如上一轮运行期间没来得及发出的输入
     pub fn read_line(&mut self, status: &StatusInfo, draft: &Draft) -> rustyline::Result<String> {
@@ -888,6 +893,7 @@ struct LazyFileIndex {
     index: Option<FileIndex>,
     lazy_cwd: bool,
     tried_cwd: bool,
+    dirty: bool,
 }
 
 impl SharedFileIndex {
@@ -896,6 +902,7 @@ impl SharedFileIndex {
             index: None,
             lazy_cwd: true,
             tried_cwd: false,
+            dirty: false,
         })))
     }
 
@@ -905,6 +912,7 @@ impl SharedFileIndex {
             index: Some(index),
             lazy_cwd: false,
             tried_cwd: true,
+            dirty: false,
         })))
     }
 
@@ -913,10 +921,17 @@ impl SharedFileIndex {
         guard.index = Some(index);
         guard.lazy_cwd = false;
         guard.tried_cwd = true;
+        guard.dirty = false;
+    }
+
+    fn mark_dirty(&self) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.dirty = true;
     }
 
     fn refresh(&self) {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.dirty = false;
         if let Some(index) = &mut guard.index {
             index.refresh();
         } else if guard.lazy_cwd
@@ -932,10 +947,16 @@ impl SharedFileIndex {
         let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.index.is_none() && guard.lazy_cwd && !guard.tried_cwd {
             guard.tried_cwd = true;
+            guard.dirty = false;
             if let Ok(cwd) = env::current_dir()
                 && cwd.parent().is_some()
             {
                 guard.index = Some(FileIndex::new(cwd));
+            }
+        } else if guard.dirty {
+            guard.dirty = false;
+            if let Some(index) = &mut guard.index {
+                index.refresh();
             }
         }
         match &guard.index {

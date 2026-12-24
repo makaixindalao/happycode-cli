@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command as TokioCommand;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -78,6 +78,10 @@ use crate::worktree::WorktreeManager;
 
 /// `!cmd` 本地直跑捕获并保留在内存中的最大字节数（64 KiB）
 const MAX_LOCAL_CAPTURE_BYTES: usize = 64 * 1024;
+/// `!cmd` 单次读取与无换行刷新分块大小（4 KiB）
+const LOCAL_STREAM_CHUNK_BYTES: usize = 4 * 1024;
+/// REPL 空闲期间周期性回收过期 MCP 子进程的间隔
+const MCP_REAP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 接口没有声明容量时的兜底值
 const DEFAULT_LIMITS: ModelLimits = ModelLimits {
@@ -265,6 +269,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         cli.max_turns,
         allowed_tools.clone(),
         None,
+        None,
     );
     let skill_count = options.skills.list().len();
     let mcp_server_count = options.mcp.server_summaries().len();
@@ -365,6 +370,25 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     agent.set_inbox(inbox.clone());
     let mut draft = Draft::default();
     let is_tty = is_interactive_tty();
+
+    // 后台周期性回收空闲超时 MCP 子进程（即使用户长期停留在输入框等待期间也能生效）
+    let reaper_cancel = CancellationToken::new();
+    let reaper_mcp = mcp_handle.clone();
+    let reaper_token = reaper_cancel.clone();
+    let reaper_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(MCP_REAP_INTERVAL);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = reaper_token.cancelled() => break,
+                _ = interval.tick() => {
+                    reaper_mcp.reap_idle().await;
+                }
+            }
+        }
+    });
 
     let repl_res: Result<()> = 'repl: loop {
         mcp_handle.reap_idle().await;
@@ -508,14 +532,13 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         match open_or_fork_session(&sessions_dir, target_id, &work_dir, &current_model)
                         {
                             Ok((new_store, msgs, switch_notice, epoch)) => {
-                                current_workflows_dir = new_store.workflows_dir();
+                                let next_workflows_dir = new_store.workflows_dir();
                                 if let Err(err) = rebuild_agent_in_place(
                                     &mut agent,
                                     &config,
                                     &work_dir,
                                     new_store,
                                     msgs,
-                                    model_limits,
                                     epoch,
                                     cli.max_turns,
                                     allowed_tools.clone(),
@@ -524,6 +547,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                 ) {
                                     notice(Notice::Fail, &format!("切换会话失败：{err:#}"));
                                 } else {
+                                    current_workflows_dir = next_workflows_dir;
                                     let msg = switch_notice
                                         .unwrap_or_else(|| format!("已切换至会话 {target_id}"));
                                     notice(Notice::Done, &msg);
@@ -845,7 +869,11 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         }
                     };
                     if target_id.is_none() {
-                        let cps = agent.list_checkpoints();
+                        let cps = if matches!(scope, Some(RewindScope::ChatOnly | RewindScope::Both)) {
+                            agent.list_checkpoints()
+                        } else {
+                            agent.list_file_checkpoints()
+                        };
                         if cps.is_empty() {
                             notice(
                                 Notice::Info,
@@ -857,10 +885,15 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             .iter()
                             .rev()
                             .map(|cp| {
+                                let tag = if !agent.is_chat_checkpoint(&cp.id) {
+                                    "[仅文件] "
+                                } else {
+                                    ""
+                                };
                                 (
                                     cp.id.clone(),
                                     format!(
-                                        "{} · {} 文件 · 消息 #{}",
+                                        "{tag}{} · {} 文件 · 消息 #{}",
                                         cp.label, cp.file_count, cp.message_index
                                     ),
                                 )
@@ -890,7 +923,35 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                     }
                     let target_id = target_id.expect("已选择目标 Checkpoint");
                     if scope.is_none() {
-                        if is_tty {
+                        if !agent.is_chat_checkpoint(&target_id) {
+                            if is_tty {
+                                let scope_items = vec![(
+                                    "files".to_string(),
+                                    "仅回滚工作区文件（该快照无有效对话边界，保留对话）"
+                                        .to_string(),
+                                )];
+                                match select_interactive("选择回滚范围", &scope_items, use_color) {
+                                    Ok(Some(0)) => scope = Some(RewindScope::FilesOnly),
+                                    Ok(_) => {
+                                        notice(Notice::Info, "已取消回滚");
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        notice(
+                                            Notice::Fail,
+                                            &format!("回滚范围选择器异常：{err:#}"),
+                                        );
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                notice(
+                                    Notice::Fail,
+                                    "该快照仅支持文件回滚，请显式指定 --files",
+                                );
+                                continue;
+                            }
+                        } else if is_tty {
                             let scope_items = vec![
                                 ("both".to_string(), "同时回滚对话历史与工作区文件".to_string()),
                                 ("chat".to_string(), "仅回滚对话历史".to_string()),
@@ -967,14 +1028,13 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                     ) {
                         Ok((new_store, rewritten_msgs)) => {
                             let new_id = new_store.session_id().to_string();
-                            current_workflows_dir = new_store.workflows_dir();
+                            let next_workflows_dir = new_store.workflows_dir();
                             if let Err(err) = rebuild_agent_in_place(
                                 &mut agent,
                                 &config,
                                 &work_dir,
                                 new_store,
                                 rewritten_msgs,
-                                model_limits,
                                 Some(0),
                                 cli.max_turns,
                                 allowed_tools.clone(),
@@ -982,16 +1042,19 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                 &inbox,
                             ) {
                                 notice(Notice::Fail, &format!("切入分叉会话失败：{err:#}"));
-                            } else if let Some(cp) = cp_id {
-                                notice(
-                                    Notice::Done,
-                                    &format!("已从 {origin_id} 的快照 {cp} 分叉为新会话 {new_id}（{count} 条消息）"),
-                                );
                             } else {
-                                notice(
-                                    Notice::Done,
-                                    &format!("已从 {origin_id} 分叉为新会话 {new_id}（{count} 条消息）"),
-                                );
+                                current_workflows_dir = next_workflows_dir;
+                                if let Some(cp) = cp_id {
+                                    notice(
+                                        Notice::Done,
+                                        &format!("已从 {origin_id} 的快照 {cp} 分叉为新会话 {new_id}（{count} 条消息）"),
+                                    );
+                                } else {
+                                    notice(
+                                        Notice::Done,
+                                        &format!("已从 {origin_id} 分叉为新会话 {new_id}（{count} 条消息）"),
+                                    );
+                                }
                             }
                         }
                         Err(err) => notice(Notice::Fail, &format!("分叉会话失败：{err:#}")),
@@ -1103,6 +1166,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                 continue;
                             };
                             let cancel = CancellationToken::new();
+                            let bg_before = agent.snapshot_running_bg();
                             let sig_task = spawn_ctrl_c_watcher(cancel.clone());
                             let live = screen.begin(
                                 status,
@@ -1111,10 +1175,9 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             );
                             let res = with_live(
                                 &screen,
-                                run_workflow_start(
+                                run_workflow_op(
+                                    WorkflowOp::Start { goal: &goal, tier },
                                     def,
-                                    &goal,
-                                    tier,
                                     &mut agent,
                                     &wf_store,
                                     &screen,
@@ -1127,9 +1190,19 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             )
                             .await;
                             sig_task.abort();
+                            screen.set_stage_progress(None);
                             screen.set_progress(None);
                             draft = live.finish();
-                            input_box.refresh_file_index();
+                            input_box.mark_file_index_dirty();
+                            let was_cancelled = cancel.is_cancelled()
+                                || res.as_ref().is_err_and(is_cancelled_error);
+                            if was_cancelled {
+                                agent.kill_bg_since(&bg_before).await;
+                                mcp_handle.shutdown_all().await;
+                            }
+                            if should_restore_inbox_after_workflow(&res, was_cancelled) {
+                                draft = draft.restore(inbox.drain());
+                            }
                             report_workflow_result(use_color, res);
                         }
                         WorkflowCommand::Resume { run_id } => {
@@ -1149,6 +1222,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                 continue;
                             };
                             let cancel = CancellationToken::new();
+                            let bg_before = agent.snapshot_running_bg();
                             let sig_task = spawn_ctrl_c_watcher(cancel.clone());
                             let live = screen.begin(
                                 status,
@@ -1157,8 +1231,10 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             );
                             let res = with_live(
                                 &screen,
-                                run_workflow_resume(
-                                    &target.run_id,
+                                run_workflow_op(
+                                    WorkflowOp::Resume {
+                                        run_id: &target.run_id,
+                                    },
                                     def,
                                     &mut agent,
                                     &wf_store,
@@ -1172,9 +1248,19 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             )
                             .await;
                             sig_task.abort();
+                            screen.set_stage_progress(None);
                             screen.set_progress(None);
                             draft = live.finish();
-                            input_box.refresh_file_index();
+                            input_box.mark_file_index_dirty();
+                            let was_cancelled = cancel.is_cancelled()
+                                || res.as_ref().is_err_and(is_cancelled_error);
+                            if was_cancelled {
+                                agent.kill_bg_since(&bg_before).await;
+                                mcp_handle.shutdown_all().await;
+                            }
+                            if should_restore_inbox_after_workflow(&res, was_cancelled) {
+                                draft = draft.restore(inbox.drain());
+                            }
                             report_workflow_result(use_color, res);
                         }
                         WorkflowCommand::Retry {
@@ -1198,6 +1284,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                 continue;
                             };
                             let cancel = CancellationToken::new();
+                            let bg_before = agent.snapshot_running_bg();
                             let sig_task = spawn_ctrl_c_watcher(cancel.clone());
                             let live = screen.begin(
                                 status,
@@ -1206,10 +1293,12 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             );
                             let res = with_live(
                                 &screen,
-                                run_workflow_retry(
-                                    &state.run_id,
-                                    target.as_deref(),
-                                    force,
+                                run_workflow_op(
+                                    WorkflowOp::Retry {
+                                        run_id: &state.run_id,
+                                        target: target.as_deref(),
+                                        force,
+                                    },
                                     def,
                                     &mut agent,
                                     &wf_store,
@@ -1223,9 +1312,19 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             )
                             .await;
                             sig_task.abort();
+                            screen.set_stage_progress(None);
                             screen.set_progress(None);
                             draft = live.finish();
-                            input_box.refresh_file_index();
+                            input_box.mark_file_index_dirty();
+                            let was_cancelled = cancel.is_cancelled()
+                                || res.as_ref().is_err_and(is_cancelled_error);
+                            if was_cancelled {
+                                agent.kill_bg_since(&bg_before).await;
+                                mcp_handle.shutdown_all().await;
+                            }
+                            if should_restore_inbox_after_workflow(&res, was_cancelled) {
+                                draft = draft.restore(inbox.drain());
+                            }
                             report_workflow_result(use_color, res);
                         }
                     }
@@ -1333,6 +1432,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         };
 
         let cancel = CancellationToken::new();
+        let bg_before = agent.snapshot_running_bg();
         let sig_task = spawn_ctrl_c_watcher(cancel.clone());
         let live = screen.begin(status, "思考中", std::mem::take(&mut draft));
         let mut renderer = StreamRenderer::new(screen.clone(), use_color, false);
@@ -1365,12 +1465,18 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         sig_task.abort();
         renderer.finish_if_open();
         draft = live.finish();
+        input_box.mark_file_index_dirty();
 
         if let Err(err) = turn_res {
+            let was_cancelled = is_cancelled_error(&err) || cancel.is_cancelled();
+            if was_cancelled {
+                agent.kill_bg_since(&bg_before).await;
+                mcp_handle.shutdown_all().await;
+            }
             // 中断或失败后由用户决定下一步，未处理的内容放回输入框
             draft = draft.restore(inbox.drain());
             println!();
-            if is_cancelled_error(&err) || cancel.is_cancelled() {
+            if was_cancelled {
                 notice(Notice::Warn, "已中断，对话历史保持一致");
             } else {
                 notice(Notice::Fail, &format!("本轮失败：{err:#}"));
@@ -1378,6 +1484,8 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         }
     };
 
+    reaper_cancel.cancel();
+    let _ = reaper_task.await;
     drop(agent);
     mcp_handle.shutdown_all().await;
     repl_res
@@ -1552,7 +1660,8 @@ async fn run_headless(
 
     let res = match options.format {
         OutputFormat::Text => {
-            let mut renderer = StreamRenderer::new(Screen::new(use_color), use_color, true);
+            let screen = Screen::new(use_color);
+            let mut renderer = StreamRenderer::new(screen.clone(), use_color, true);
             renderer.seed_session_usage(agent.session_usage());
             let run_res = agent
                 .run_turn(
@@ -1563,7 +1672,8 @@ async fn run_headless(
                 )
                 .await;
             renderer.finish_if_open();
-            run_res
+            let io_res = screen.take_write_error();
+            run_res.and(io_res.map_err(Into::into))
         }
         OutputFormat::Json => {
             let mut acc = JsonAccumulator::new(&session_id, model, &mode);
@@ -1626,7 +1736,112 @@ fn is_interactive_tty() -> bool {
         && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
 }
 
-/// `!cmd` / `!+cmd` 本地命令直跑：实时打印输出并捕获有限缓冲供可选注入对话上下文
+/// 增量 UTF-8 流解码与有界行缓冲：避免非 UTF-8 字节中断读取，也避免无换行巨型输出无限累积内存
+struct LocalStreamState {
+    carry: Vec<u8>,
+    line_buf: String,
+}
+
+impl LocalStreamState {
+    fn new() -> Self {
+        Self {
+            carry: Vec::with_capacity(4),
+            line_buf: String::new(),
+        }
+    }
+
+    fn push_bytes(
+        &mut self,
+        chunk: &[u8],
+        emit: &mut impl FnMut(&str, bool),
+        capture: &mut impl FnMut(&str),
+    ) {
+        let mut combined = Vec::with_capacity(self.carry.len() + chunk.len());
+        combined.extend_from_slice(&self.carry);
+        combined.extend_from_slice(chunk);
+        self.carry.clear();
+
+        let mut offset = 0usize;
+        while offset < combined.len() {
+            match std::str::from_utf8(&combined[offset..]) {
+                Ok(valid) => {
+                    self.push_text(valid, emit, capture);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&combined[offset..offset + valid_up_to])
+                            .expect("valid_up_to 保证 UTF-8 边界有效");
+                        self.push_text(valid, emit, capture);
+                        offset += valid_up_to;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            self.push_text("\u{FFFD}", emit, capture);
+                            offset += bad_len;
+                        }
+                        None => {
+                            self.carry.extend_from_slice(&combined[offset..]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_text(
+        &mut self,
+        text: &str,
+        emit: &mut impl FnMut(&str, bool),
+        capture: &mut impl FnMut(&str),
+    ) {
+        for ch in text.chars() {
+            if ch == '\n' {
+                let clean = strip_control(&self.line_buf);
+                emit(&clean, true);
+                capture(&clean);
+                capture("\n");
+                self.line_buf.clear();
+            } else {
+                self.line_buf.push(ch);
+                if self.line_buf.len() >= LOCAL_STREAM_CHUNK_BYTES {
+                    let clean = strip_control(&self.line_buf);
+                    emit(&clean, false);
+                    capture(&clean);
+                    self.line_buf.clear();
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, emit: &mut impl FnMut(&str, bool), capture: &mut impl FnMut(&str)) {
+        if !self.carry.is_empty() {
+            self.carry.clear();
+            self.push_text("\u{FFFD}", emit, capture);
+        }
+        if !self.line_buf.is_empty() {
+            let clean = strip_control(&self.line_buf);
+            emit(&clean, true);
+            capture(&clean);
+            capture("\n");
+            self.line_buf.clear();
+        }
+    }
+}
+
+async fn read_pipe_chunk<R: AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    match pipe.as_mut() {
+        Some(reader) => reader.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// `!cmd` / `!+cmd` 本地命令直跑：有界分块流式打印（兼容非 UTF-8 与无换行输出），中断时回收整个进程树
 async fn run_local_command(
     command: &str,
     work_dir: &Path,
@@ -1661,27 +1876,60 @@ async fn run_local_command(
             return (msg, None, false);
         }
     };
+    let pid = child.id();
 
-    let mut stdout_lines = child.stdout.take().map(|s| BufReader::new(s).lines());
-    let mut stderr_lines = child.stderr.take().map(|s| BufReader::new(s).lines());
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout_state = LocalStreamState::new();
+    let mut stderr_state = LocalStreamState::new();
+    let mut stdout_buf = [0u8; LOCAL_STREAM_CHUNK_BYTES];
+    let mut stderr_buf = [0u8; LOCAL_STREAM_CHUNK_BYTES];
+    let mut stdout_done = stdout_pipe.is_none();
+    let mut stderr_done = stderr_pipe.is_none();
+
     let mut captured = String::new();
     let mut truncated = false;
     let mut cancelled = false;
-    let mut stdout_done = stdout_lines.is_none();
-    let mut stderr_done = stderr_lines.is_none();
-
-    let mut append_line = |line: &str| {
-        if truncated {
+    let mut append_capture = |text: &str| {
+        if truncated || text.is_empty() {
             return;
         }
-        let needed = line.len() + 1;
-        if captured.len() + needed > MAX_LOCAL_CAPTURE_BYTES {
+        let remain = MAX_LOCAL_CAPTURE_BYTES.saturating_sub(captured.len());
+        if text.len() <= remain {
+            captured.push_str(text);
+        } else {
+            let cut = text.floor_char_boundary(remain);
+            captured.push_str(&text[..cut]);
             truncated = true;
-            captured.push_str("... (本地输出超过 64 KiB，后续内容已省略)\n");
-            return;
+            captured.push_str("\n... (本地输出超过 64 KiB，后续内容已省略)\n");
         }
-        captured.push_str(line);
-        captured.push('\n');
+    };
+
+    let mut stdout_at_line_start = true;
+    let mut stderr_at_line_start = true;
+    let mut emit_stdout = |chunk: &str, newline: bool| {
+        if stdout_at_line_start {
+            print!("    ");
+        }
+        if newline {
+            println!("{chunk}");
+        } else {
+            print!("{chunk}");
+            let _ = io::stdout().flush();
+        }
+        stdout_at_line_start = newline;
+    };
+    let mut emit_stderr = |chunk: &str, newline: bool| {
+        if stderr_at_line_start {
+            eprint!("    ");
+        }
+        if newline {
+            eprintln!("{chunk}");
+        } else {
+            eprint!("{chunk}");
+            let _ = io::stderr().flush();
+        }
+        stderr_at_line_start = newline;
     };
 
     while !stdout_done || !stderr_done {
@@ -1689,52 +1937,35 @@ async fn run_local_command(
             biased;
             _ = cancel.cancelled() => {
                 cancelled = true;
-                let _ = child.kill().await;
+                crate::tools::terminate_process_tree(pid, &mut child).await;
                 break;
             }
-            res = async {
-                match stdout_lines.as_mut() {
-                    Some(lines) => lines.next_line().await,
-                    None => std::future::pending().await,
-                }
-            }, if !stdout_done => {
+            res = read_pipe_chunk(&mut stdout_pipe, &mut stdout_buf), if !stdout_done => {
                 match res {
-                    Ok(Some(line)) => {
-                        let clean = strip_control(&line);
-                        println!("    {clean}");
-                        append_line(&clean);
-                    }
-                    Ok(None) | Err(_) => stdout_done = true,
+                    Ok(0) | Err(_) => stdout_done = true,
+                    Ok(n) => stdout_state.push_bytes(&stdout_buf[..n], &mut emit_stdout, &mut append_capture),
                 }
             }
-            res = async {
-                match stderr_lines.as_mut() {
-                    Some(lines) => lines.next_line().await,
-                    None => std::future::pending().await,
-                }
-            }, if !stderr_done => {
+            res = read_pipe_chunk(&mut stderr_pipe, &mut stderr_buf), if !stderr_done => {
                 match res {
-                    Ok(Some(line)) => {
-                        let clean = strip_control(&line);
-                        eprintln!("    {clean}");
-                        append_line(&clean);
-                    }
-                    Ok(None) | Err(_) => stderr_done = true,
+                    Ok(0) | Err(_) => stderr_done = true,
+                    Ok(n) => stderr_state.push_bytes(&stderr_buf[..n], &mut emit_stderr, &mut append_capture),
                 }
             }
         }
     }
 
+    stdout_state.finish(&mut emit_stdout, &mut append_capture);
+    stderr_state.finish(&mut emit_stderr, &mut append_capture);
+
     let exit_code = if cancelled {
-        let _ = child.wait().await;
         None
     } else {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 cancelled = true;
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                crate::tools::terminate_process_tree(pid, &mut child).await;
                 None
             }
             status = child.wait() => status.ok().and_then(|s| s.code()),
@@ -1955,15 +2186,23 @@ fn resolve_workflow_run(
     }
 }
 
-fn handle_workflow_event(screen: &Screen, use_color: bool, event: WorkflowEvent<'_>) {
+fn handle_workflow_event(
+    screen: &Screen,
+    use_color: bool,
+    active_run_id: &std::sync::Mutex<Option<String>>,
+    event: WorkflowEvent<'_>,
+) {
     match event {
         WorkflowEvent::RunStarted {
             run_id,
             workflow,
             tier,
         } => {
+            *active_run_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_id.to_string());
             let label = format!("工作流 {workflow} ({})", tier.as_str());
-            screen.set_progress(Some(label.clone()));
+            screen.set_stage_progress(Some(label.clone()));
             screen.set_activity(&label);
             let mut out = screen.clone();
             let _ = writeln!(
@@ -1980,7 +2219,7 @@ fn handle_workflow_event(screen: &Screen, use_color: bool, event: WorkflowEvent<
             total,
         } => {
             let label = format!("工作流 {}/{total} · {stage_id}", index + 1);
-            screen.set_progress(Some(label));
+            screen.set_stage_progress(Some(label));
             screen.set_activity(&format!("阶段 {}/{total}：{title}", index + 1));
             let mut out = screen.clone();
             let _ = writeln!(
@@ -1997,7 +2236,7 @@ fn handle_workflow_event(screen: &Screen, use_color: bool, event: WorkflowEvent<
         WorkflowEvent::StageGatePrompt {
             stage_id, title, ..
         } => {
-            screen.set_progress(Some(format!("等待门禁 {stage_id} · {title}")));
+            screen.set_stage_progress(Some(format!("等待门禁 {stage_id} · {title}")));
         }
         WorkflowEvent::StageCompleted {
             stage_id,
@@ -2026,6 +2265,7 @@ fn handle_workflow_event(screen: &Screen, use_color: bool, event: WorkflowEvent<
             summary,
         } => {
             screen.set_progress(None);
+            screen.set_stage_progress(None);
             let kind = if ok { Notice::Done } else { Notice::Warn };
             let mut out = screen.clone();
             let _ = writeln!(
@@ -2038,72 +2278,32 @@ fn handle_workflow_event(screen: &Screen, use_color: bool, event: WorkflowEvent<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_workflow_start(
-    def: &crate::workflow::WorkflowDef,
-    goal: &str,
-    tier: WorkflowTier,
-    agent: &mut Agent<OpenAiClient>,
-    store: &WorkflowStore,
-    screen: &Screen,
-    use_color: bool,
-    cancel: CancellationToken,
-) -> Result<WorkflowRunState> {
-    let env = agent.subagent_env();
-    let event_screen = screen.clone();
-    let gate_screen = screen.clone();
-    let gate_cancel = cancel.clone();
-    let turn_screen = screen.clone();
-    WorkflowOrchestrator::start_run(
-        def,
-        goal,
-        tier,
-        &env,
-        store,
-        cancel,
-        move |event| handle_workflow_event(&event_screen, use_color, event),
-        move |stage, preview| {
-            ui::prompt_workflow_gate(
-                &mut gate_screen.clone(),
-                use_color,
-                &stage.id,
-                &stage.title,
-                preview,
-                || gate_cancel.is_cancelled(),
-            )
-        },
-        async move |_stage, prompt, stage_cancel| {
-            let mut renderer = StreamRenderer::new(turn_screen.clone(), use_color, false);
-            renderer.seed_session_usage(agent.session_usage());
-            let res = agent
-                .run_turn(
-                    prompt,
-                    &stage_cancel,
-                    |event| dispatch_event(&mut renderer, event),
-                    |req| {
-                        ui::prompt_approval(
-                            &mut turn_screen.clone(),
-                            use_color,
-                            req.name,
-                            req.preview,
-                            req.grant_key,
-                            req.grant_pattern,
-                            || stage_cancel.is_cancelled(),
-                        )
-                    },
-                )
-                .await;
-            renderer.finish_if_open();
-            res?;
-            Ok(agent.last_assistant_text().unwrap_or("").to_string())
-        },
-    )
-    .await
+enum WorkflowOp<'a> {
+    Start {
+        goal: &'a str,
+        tier: WorkflowTier,
+    },
+    Resume {
+        run_id: &'a str,
+    },
+    Retry {
+        run_id: &'a str,
+        target: Option<&'a str>,
+        force: bool,
+    },
+}
+
+fn should_restore_inbox_after_workflow(
+    res: &Result<WorkflowRunState>,
+    cancelled: bool,
+) -> bool {
+    cancelled
+        || !matches!(res, Ok(state) if state.status == UnitStatus::Completed)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_workflow_resume(
-    run_id: &str,
+async fn run_workflow_op(
+    op: WorkflowOp<'_>,
     def: &crate::workflow::WorkflowDef,
     agent: &mut Agent<OpenAiClient>,
     store: &WorkflowStore,
@@ -2111,75 +2311,22 @@ async fn run_workflow_resume(
     use_color: bool,
     cancel: CancellationToken,
 ) -> Result<WorkflowRunState> {
+    let initial_run_id = match op {
+        WorkflowOp::Start { .. } => None,
+        WorkflowOp::Resume { run_id } | WorkflowOp::Retry { run_id, .. } => Some(run_id.to_string()),
+    };
+    let active_run_id = Arc::new(std::sync::Mutex::new(initial_run_id));
+    let event_run_id = Arc::clone(&active_run_id);
+    let main_run_id = Arc::clone(&active_run_id);
     let env = agent.subagent_env();
     let event_screen = screen.clone();
     let gate_screen = screen.clone();
     let gate_cancel = cancel.clone();
     let turn_screen = screen.clone();
-    WorkflowOrchestrator::resume_run(
-        run_id,
-        def,
-        &env,
-        store,
-        cancel,
-        move |event| handle_workflow_event(&event_screen, use_color, event),
-        move |stage, preview| {
-            ui::prompt_workflow_gate(
-                &mut gate_screen.clone(),
-                use_color,
-                &stage.id,
-                &stage.title,
-                preview,
-                || gate_cancel.is_cancelled(),
-            )
-        },
-        async move |_stage, prompt, stage_cancel| {
-            let mut renderer = StreamRenderer::new(turn_screen.clone(), use_color, false);
-            renderer.seed_session_usage(agent.session_usage());
-            let res = agent
-                .run_turn(
-                    prompt,
-                    &stage_cancel,
-                    |event| dispatch_event(&mut renderer, event),
-                    |req| {
-                        ui::prompt_approval(
-                            &mut turn_screen.clone(),
-                            use_color,
-                            req.name,
-                            req.preview,
-                            req.grant_key,
-                            req.grant_pattern,
-                            || stage_cancel.is_cancelled(),
-                        )
-                    },
-                )
-                .await;
-            renderer.finish_if_open();
-            res?;
-            Ok(agent.last_assistant_text().unwrap_or("").to_string())
-        },
-    )
-    .await
-}
 
-#[allow(clippy::too_many_arguments)]
-async fn run_workflow_retry(
-    run_id: &str,
-    target: Option<&str>,
-    force: bool,
-    def: &crate::workflow::WorkflowDef,
-    agent: &mut Agent<OpenAiClient>,
-    store: &WorkflowStore,
-    screen: &Screen,
-    use_color: bool,
-    cancel: CancellationToken,
-) -> Result<WorkflowRunState> {
-    let env = agent.subagent_env();
-    let event_screen = screen.clone();
-    let gate_screen = screen.clone();
-    let gate_cancel = cancel.clone();
-    let turn_screen = screen.clone();
-    let on_event = move |event: WorkflowEvent<'_>| handle_workflow_event(&event_screen, use_color, event);
+    let on_event = move |event: WorkflowEvent<'_>| {
+        handle_workflow_event(&event_screen, use_color, &event_run_id, event);
+    };
     let on_gate = move |stage: &crate::workflow::WorkflowStageDef, preview: &str| {
         ui::prompt_workflow_gate(
             &mut gate_screen.clone(),
@@ -2193,6 +2340,14 @@ async fn run_workflow_retry(
     let on_main = async move |_stage: &crate::workflow::WorkflowStageDef,
                               prompt: &str,
                               stage_cancel: CancellationToken| {
+        // 临时向主 Agent 开放当前 run 的 artifacts 只读目录，阶段结束后无论成功/失败/取消一律恢复
+        let temp_artifacts_dir = main_run_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            .and_then(|rid| store.artifacts_dir(rid).ok());
+        let prev_read_dirs = temp_artifacts_dir.map(|dir| agent.add_extra_read_dir(dir));
+
         let mut renderer = StreamRenderer::new(turn_screen.clone(), use_color, false);
         renderer.seed_session_usage(agent.session_usage());
         let res = agent
@@ -2214,27 +2369,54 @@ async fn run_workflow_retry(
             )
             .await;
         renderer.finish_if_open();
+        if let Some(prev) = prev_read_dirs {
+            agent.restore_extra_read_dirs(prev);
+        }
         res?;
         Ok(agent.last_assistant_text().unwrap_or("").to_string())
     };
-    if force {
-        WorkflowOrchestrator::retry_run_force(
+
+    match op {
+        WorkflowOp::Start { goal, tier } => {
+            WorkflowOrchestrator::start_run(
+                def, goal, tier, &env, store, cancel, on_event, on_gate, on_main,
+            )
+            .await
+        }
+        WorkflowOp::Resume { run_id } => {
+            WorkflowOrchestrator::resume_run(
+                run_id, def, &env, store, cancel, on_event, on_gate, on_main,
+            )
+            .await
+        }
+        WorkflowOp::Retry {
             run_id,
-            target.unwrap_or(""),
-            def,
-            &env,
-            store,
-            cancel,
-            on_event,
-            on_gate,
-            on_main,
-        )
-        .await
-    } else {
-        WorkflowOrchestrator::retry_run(
-            run_id, target, def, &env, store, cancel, on_event, on_gate, on_main,
-        )
-        .await
+            target,
+            force: true,
+        } => {
+            WorkflowOrchestrator::retry_run_force(
+                run_id,
+                target.unwrap_or(""),
+                def,
+                &env,
+                store,
+                cancel,
+                on_event,
+                on_gate,
+                on_main,
+            )
+            .await
+        }
+        WorkflowOp::Retry {
+            run_id,
+            target,
+            force: false,
+        } => {
+            WorkflowOrchestrator::retry_run(
+                run_id, target, def, &env, store, cancel, on_event, on_gate, on_main,
+            )
+            .await
+        }
     }
 }
 
@@ -2306,7 +2488,6 @@ fn rebuild_agent_in_place(
     work_dir: &Path,
     new_store: SessionStore,
     msgs: Vec<crate::llm::Message>,
-    model_limits: ModelLimits,
     history_epoch: Option<u64>,
     max_turns: Option<usize>,
     allowed_tools: Option<HashSet<String>>,
@@ -2315,6 +2496,8 @@ fn rebuild_agent_in_place(
 ) -> Result<()> {
     let active_mode = agent.mode();
     let active_target = agent.client().active_target();
+    let active_limits = agent.model_limits();
+    let active_connection = agent.active_connection().clone();
     let new_client = OpenAiClient::new(config)?;
     new_client.switch_target(active_target);
     let sandbox_policy = crate::sandbox::SandboxPolicy::from_config(
@@ -2328,12 +2511,13 @@ fn rebuild_agent_in_place(
         config,
         work_dir,
         &new_store,
-        model_limits,
+        active_limits,
         active_mode,
         history_epoch,
         max_turns,
         allowed_tools,
         Some(mcp_handle.clone()),
+        Some(active_connection),
     );
     let mut new_agent = Agent::new(new_client, new_tools, new_opts, Some(new_store), msgs);
     new_agent.set_inbox(inbox.clone());
@@ -2770,6 +2954,7 @@ fn build_agent_options(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -2784,6 +2969,7 @@ fn build_agent_options_with(
     max_turns: Option<usize>,
     allowed_tools: Option<HashSet<String>>,
     existing_mcp: Option<McpManager>,
+    active_connection_override: Option<Connection>,
 ) -> AgentOptions {
     let skills = SkillRegistry::discover(work_dir);
     for notice in &skills.notices {
@@ -2817,12 +3003,12 @@ fn build_agent_options_with(
         project_guide: config.project_guide.clone(),
         session_id: Some(store.session_id().to_string()),
         config: Arc::new(config.clone()),
-        active_connection: Connection {
+        active_connection: active_connection_override.unwrap_or_else(|| Connection {
             base_url: config.base_url.clone(),
             api_key: config.api_key.clone(),
             model: config.model.clone(),
             reasoning_effort: config.reasoning_effort.clone(),
-        },
+        }),
         skills,
         mcp,
         hooks,
@@ -3523,6 +3709,107 @@ mod tests {
             }
             let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600));
         }
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn local_stream_state_handles_split_utf8_invalid_bytes_and_long_lines() {
+        let mut state = LocalStreamState::new();
+        let mut emitted = Vec::new();
+        let mut captured = String::new();
+        let mut emit = |chunk: &str, nl: bool| emitted.push((chunk.to_string(), nl));
+        let mut cap = |chunk: &str| captured.push_str(chunk);
+
+        // "中" = [0xE4, 0xB8, 0xAD]，拆成两块并夹杂非法字节 0xFF
+        state.push_bytes(&[0xE4, 0xB8], &mut emit, &mut cap);
+        state.push_bytes(&[0xAD, 0xFF, b'\n'], &mut emit, &mut cap);
+        // 超过 4 KiB 的无换行输出会分块实时刷出
+        let long = vec![b'a'; LOCAL_STREAM_CHUNK_BYTES + 10];
+        state.push_bytes(&long, &mut emit, &mut cap);
+        state.finish(&mut emit, &mut cap);
+
+        assert_eq!(emitted[0], ("中\u{FFFD}".to_string(), true));
+        assert_eq!(emitted[1].0.len(), LOCAL_STREAM_CHUNK_BYTES);
+        assert!(!emitted[1].1);
+        assert_eq!(emitted[2].0.len(), 10);
+        assert!(emitted[2].1);
+        assert!(captured.starts_with("中\u{FFFD}\n"));
+    }
+
+    #[test]
+    fn workflow_inbox_restore_and_rebuild_preserves_runtime_model_state() {
+        let pending_state = WorkflowRunState::new("r1", "dev", WorkflowTier::Fast, "t", vec![]);
+        let mut failed_state = pending_state.clone();
+        failed_state.status = UnitStatus::Failed;
+        let mut done_state = pending_state.clone();
+        done_state.status = UnitStatus::Completed;
+
+        assert!(should_restore_inbox_after_workflow(&Ok(pending_state), false));
+        assert!(should_restore_inbox_after_workflow(&Ok(failed_state), false));
+        assert!(should_restore_inbox_after_workflow(&Ok(done_state.clone()), true));
+        assert!(should_restore_inbox_after_workflow(
+            &Err(anyhow::anyhow!("boom")),
+            false
+        ));
+        assert!(!should_restore_inbox_after_workflow(&Ok(done_state), false));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_rebuild_state_{nanos}"));
+        let work = base.join("work");
+        let sessions = base.join("sessions");
+        std::fs::create_dir_all(&work).unwrap();
+        let store1 = SessionStore::create(sessions.clone(), "s1".into(), &work, "m1").unwrap();
+        let store2 = SessionStore::create(sessions, "s2".into(), &work, "m1").unwrap();
+
+        let cfg = Config::default();
+        let opts1 = build_agent_options(&cfg, &work, &store1, DEFAULT_LIMITS, AgentMode::Build, Some(0));
+        let mcp_handle = opts1.mcp.clone();
+        let mut agent = Agent::new(
+            OpenAiClient::new(&cfg).unwrap(),
+            ToolBox::new(work.clone()).unwrap(),
+            opts1,
+            Some(store1),
+            Vec::new(),
+        );
+        let new_limits = ModelLimits {
+            context_window: 256_000,
+            max_output: Some(8_192),
+        };
+        agent.switch_model(
+            LlmTarget {
+                endpoint: "https://example.test/v1/chat/completions".to_string(),
+                api_key: "sk-switched".to_string(),
+                model: "switched-model".to_string(),
+                reasoning_effort: Some("high".to_string()),
+            },
+            new_limits,
+        );
+        agent.set_reasoning_effort(Some("low".to_string()));
+        let inbox = Inbox::default();
+        rebuild_agent_in_place(
+            &mut agent,
+            &cfg,
+            &work,
+            store2,
+            Vec::new(),
+            Some(0),
+            None,
+            None,
+            &mcp_handle,
+            &inbox,
+        )
+        .unwrap();
+
+        assert_eq!(agent.model_limits(), new_limits);
+        assert_eq!(agent.client().active_target().model, "switched-model");
+        assert_eq!(agent.client().active_target().reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(agent.active_connection().model, "switched-model");
+        assert_eq!(agent.active_connection().api_key, "sk-switched");
+        assert_eq!(agent.active_connection().reasoning_effort.as_deref(), Some("low"));
 
         std::fs::remove_dir_all(base).unwrap();
     }

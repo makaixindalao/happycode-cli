@@ -461,6 +461,33 @@ impl<C: LlmClient> Agent<C> {
         self.model_limits.context_window
     }
 
+    pub fn model_limits(&self) -> ModelLimits {
+        self.model_limits
+    }
+
+    pub fn active_connection(&self) -> &Connection {
+        &self.active_connection
+    }
+
+    /// 临时追加额外只读目录并返回原目录快照，供工作流 MainTurn 结束后精准恢复
+    pub fn add_extra_read_dir(&mut self, dir: PathBuf) -> Vec<PathBuf> {
+        let prev = self.tools.extra_read_dirs();
+        self.tools.add_extra_read_dir(dir);
+        prev
+    }
+
+    pub fn restore_extra_read_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.tools.set_extra_read_dirs(dirs);
+    }
+
+    pub fn snapshot_running_bg(&self) -> HashSet<String> {
+        self.tools.snapshot_running_bg()
+    }
+
+    pub async fn kill_bg_since(&self, before: &HashSet<String>) -> usize {
+        self.tools.kill_bg_since(before).await
+    }
+
     pub fn session_usage(&self) -> &SessionUsageStats {
         &self.session_usage
     }
@@ -513,6 +540,7 @@ impl<C: LlmClient> Agent<C> {
             config: Arc::clone(&self.config),
             active_connection: self.active_connection.clone(),
             permissions: self.permissions.clone(),
+            allowed_tools: self.allowed_tools.clone(),
             mode: self.mode,
             session_id: self.session_id.clone(),
             subagents_dir: self.subagents_dir.clone(),
@@ -549,6 +577,32 @@ impl<C: LlmClient> Agent<C> {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// 列出全部可用于 `FilesOnly` 恢复的快照摘要（含 `PreWaveMerge`、`PreRewind` 及对话绑定已失效的快照）
+    pub fn list_file_checkpoints(&self) -> Vec<CheckpointSummary> {
+        self.checkpoints
+            .as_ref()
+            .and_then(|cp| cp.try_lock().ok())
+            .map(|store| store.list())
+            .unwrap_or_default()
+    }
+
+    /// 判断指定快照是否仍绑定有效的对话历史边界（支持 `ChatOnly` / `Both` 回滚）
+    pub fn is_chat_checkpoint(&self, checkpoint_id: &str) -> bool {
+        let settled = self.history.settled_len();
+        self.checkpoints
+            .as_ref()
+            .and_then(|cp| cp.try_lock().ok())
+            .is_some_and(|store| {
+                store
+                    .get(checkpoint_id)
+                    .is_some_and(|rec| is_chat_checkpoint_trigger(rec.trigger))
+                    && self
+                        .chat_checkpoint_indices
+                        .get(checkpoint_id)
+                        .is_some_and(|&idx| idx <= settled)
+            })
     }
 
     fn resolve_chat_rewind_index(
@@ -803,8 +857,9 @@ impl<C: LlmClient> Agent<C> {
         self.last_usage = None;
     }
 
-    /// 运行时调整思考等级，下一次请求起生效
-    pub fn set_reasoning_effort(&self, effort: Option<String>) {
+    /// 运行时调整思考等级，同步更新客户端目标与子代理连接状态，下一次请求起生效
+    pub fn set_reasoning_effort(&mut self, effort: Option<String>) {
+        self.active_connection.reasoning_effort = effort.clone();
         self.client.set_reasoning_effort(effort);
     }
 
@@ -903,7 +958,8 @@ impl<C: LlmClient> Agent<C> {
         focus: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<CompactionResult>> {
-        self.compact_internal(true, focus, cancel, None, None).await
+        self.compact_internal(true, focus, cancel, None, None, None)
+            .await
     }
 
     /// 执行一轮用户对话（带细粒度权限裁决、钩子校验、自动快照、并发只读工具与多子代理波次调度）
@@ -1155,6 +1211,7 @@ impl<C: LlmClient> Agent<C> {
                                     cancel,
                                     Some(turn_settled_len),
                                     max_cut_index,
+                                    Some(&mut *on_event),
                                 )
                                 .await
                             {
@@ -3094,7 +3151,14 @@ impl<C: LlmClient> Agent<C> {
 
         if after_prune >= compact_at
             && let Some(res) = self
-                .compact_internal(false, None, cancel, Some(turn_settled_len), max_cut_index)
+                .compact_internal(
+                    false,
+                    None,
+                    cancel,
+                    Some(turn_settled_len),
+                    max_cut_index,
+                    Some(&mut *on_event),
+                )
                 .await?
         {
             on_event(AgentEvent::AutoCompacted {
@@ -3116,6 +3180,7 @@ impl<C: LlmClient> Agent<C> {
         cancel: &CancellationToken,
         turn_settled_len: Option<&mut Option<usize>>,
         max_cut_index: Option<usize>,
+        on_event: Option<&mut (dyn FnMut(AgentEvent<'_>) + Send)>,
     ) -> Result<Option<CompactionResult>> {
         let Some(plan) = compact::prepare_compaction_up_to(
             self.history.messages(),
@@ -3136,6 +3201,12 @@ impl<C: LlmClient> Agent<C> {
 
         if let Some(usage) = &outcome.usage {
             self.session_usage.record(usage);
+            if let Some(cb) = on_event {
+                cb(AgentEvent::TurnUsage {
+                    usage,
+                    context_window: self.model_limits.context_window,
+                });
+            }
         }
 
         let summary_text = outcome.message.content.as_deref().unwrap_or("").trim();
