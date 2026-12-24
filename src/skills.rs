@@ -1,1 +1,1155 @@
 //! 基础设施层：技能目录发现、索引生成与按需加载。
+
+#![allow(dead_code)]
+
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::llm::ToolDefinition;
+use crate::project;
+
+/// System Prompt 技能索引硬上限（2 KiB）
+pub const MAX_INDEX_BYTES: usize = 2 * 1024;
+/// 单次按需加载 `SKILL.md` 正文的安全上限（32 KiB）
+pub const MAX_SKILL_BODY_BYTES: usize = 32 * 1024;
+/// 单条技能摘要描述的最大字节数（按 UTF-8 字符边界安全截断）
+pub const MAX_DESCRIPTION_BYTES: usize = 120;
+/// 技能名称最大字节数
+const MAX_SKILL_NAME_BYTES: usize = 128;
+/// 发现阶段读取用户级 `SKILL.md` 的体积上限（避免扫描超大无关文件）
+const MAX_DISCOVER_READ_BYTES: u64 = 256 * 1024;
+
+const SKILL_FILE_NAME: &str = "SKILL.md";
+const INDEX_HEADER: &str = "可用技能（按需调用 load_skill 加载正文，勿臆测未加载内容）：";
+
+/// 技能来源分类
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkillSourceKind {
+    /// `~/.happycode/skills/`
+    HappyCodeUser,
+    /// `<repo>/.happycode/skills/`
+    HappyCodeProject,
+    /// `.agents/skills/`（只读兼容目录）
+    AgentsCompat,
+    /// `.claude/skills/`（只读兼容目录）
+    ClaudeCompat,
+    /// `.codex/skills/`（只读兼容目录）
+    CodexCompat,
+}
+
+impl SkillSourceKind {
+    /// 用于展示与 `load_body` 头部说明的来源标签
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HappyCodeUser => "happycode-user",
+            Self::HappyCodeProject => "happycode-project",
+            Self::AgentsCompat => "agents-compat",
+            Self::ClaudeCompat => "claude-compat",
+            Self::CodexCompat => "codex-compat",
+        }
+    }
+}
+
+/// 单条已发现技能的轻量元数据（不含正文，避免 Prompt 膨胀）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillMeta {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+    pub source: SkillSourceKind,
+}
+
+/// 渐进式技能注册表
+#[derive(Debug, Clone, Default)]
+pub struct SkillRegistry {
+    pub skills: BTreeMap<String, SkillMeta>,
+    pub notices: Vec<String>,
+    /// 记录项目级技能对应的仓库根目录，供 `load_body` 再次经 `project::read_shared_file` 校验
+    project_roots: BTreeMap<String, PathBuf>,
+}
+
+struct ScanRoot {
+    dir: PathBuf,
+    source: SkillSourceKind,
+    project_repo_root: Option<PathBuf>,
+}
+
+struct ParsedSkill {
+    name: Option<String>,
+    description: Option<String>,
+    body: String,
+}
+
+impl SkillRegistry {
+    /// 使用默认目录发现技能（`~/.agents` / `~/.claude` / `~/.codex` / `~/.happycode` 及 `<repo>` 对应目录）
+    pub fn discover(work_dir: &Path) -> Self {
+        let hac_home = crate::config::default_home_dir();
+        let user_home = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        Self::discover_in_opt(work_dir, &hac_home, user_home.as_deref())
+    }
+
+    /// 可测试版本：显式指定 `work_dir`、`hac_home`（如 `~/.happycode`）与 `user_home`（如 `~`）
+    pub fn discover_in(work_dir: &Path, hac_home: &Path, user_home: &Path) -> Self {
+        Self::discover_in_opt(work_dir, hac_home, Some(user_home))
+    }
+
+    fn discover_in_opt(work_dir: &Path, hac_home: &Path, user_home: Option<&Path>) -> Self {
+        let mut registry = Self::default();
+        let repo_root = find_repo_root(work_dir);
+        let mut scan_roots = Vec::with_capacity(8);
+
+        // 1. 外部用户只读兼容（低优先级）
+        if let Some(home) = user_home {
+            for (rel, source) in [
+                (".agents/skills", SkillSourceKind::AgentsCompat),
+                (".claude/skills", SkillSourceKind::ClaudeCompat),
+                (".codex/skills", SkillSourceKind::CodexCompat),
+            ] {
+                scan_roots.push(ScanRoot {
+                    dir: home.join(rel),
+                    source,
+                    project_repo_root: None,
+                });
+            }
+        }
+
+        // 2. 用户自有
+        scan_roots.push(ScanRoot {
+            dir: hac_home.join("skills"),
+            source: SkillSourceKind::HappyCodeUser,
+            project_repo_root: None,
+        });
+
+        // 3. 外部项目只读兼容
+        for (rel, source) in [
+            (".agents/skills", SkillSourceKind::AgentsCompat),
+            (".claude/skills", SkillSourceKind::ClaudeCompat),
+            (".codex/skills", SkillSourceKind::CodexCompat),
+        ] {
+            scan_roots.push(ScanRoot {
+                dir: repo_root.join(rel),
+                source,
+                project_repo_root: Some(repo_root.clone()),
+            });
+        }
+
+        // 4. 项目自有（最高优先级）
+        scan_roots.push(ScanRoot {
+            dir: repo_root.join(".happycode/skills"),
+            source: SkillSourceKind::HappyCodeProject,
+            project_repo_root: Some(repo_root),
+        });
+
+        // 若 work_dir 恰好是用户主目录，避免把同一批用户级目录重复当作项目级扫描
+        let mut seen_user_dirs = BTreeSet::new();
+        for root in scan_roots {
+            registry.scan_root(&root, &mut seen_user_dirs);
+        }
+
+        registry
+    }
+
+    fn scan_root(&mut self, root: &ScanRoot, seen_user_dirs: &mut BTreeSet<PathBuf>) {
+        // 根目录不存在且不是软链接时静默跳过
+        if fs::symlink_metadata(&root.dir).is_err() {
+            return;
+        }
+
+        let canonical_dir = match root.dir.canonicalize() {
+            Ok(path) => path,
+            Err(err) => {
+                if root.project_repo_root.is_some() {
+                    self.notices.push(format!(
+                        "已忽略无法解析的项目技能目录 {}: {err}",
+                        root.dir.display()
+                    ));
+                }
+                return;
+            }
+        };
+
+        if let Some(repo_root) = root.project_repo_root.as_deref() {
+            let Ok(canonical_repo) = repo_root.canonicalize() else {
+                self.notices.push(format!(
+                    "已忽略项目技能目录 {}：无法解析仓库根目录 {}",
+                    root.dir.display(),
+                    repo_root.display()
+                ));
+                return;
+            };
+            if !canonical_dir.starts_with(&canonical_repo) {
+                self.notices.push(format!(
+                    "安全拦截：项目技能目录 {} 指向仓库之外 ({})，已跳过",
+                    root.dir.display(),
+                    canonical_dir.display()
+                ));
+                return;
+            }
+            if seen_user_dirs.contains(&canonical_dir) {
+                return;
+            }
+        } else {
+            seen_user_dirs.insert(canonical_dir.clone());
+        }
+
+        if !canonical_dir.is_dir() {
+            return;
+        }
+
+        let Ok(entries) = fs::read_dir(&root.dir) else {
+            self.notices
+                .push(format!("无法读取技能目录 {}，已跳过", root.dir.display()));
+            return;
+        };
+
+        let mut child_paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        child_paths.sort();
+
+        for child in child_paths {
+            self.scan_skill_dir(&child, root);
+        }
+    }
+
+    fn scan_skill_dir(&mut self, child_dir: &Path, root: &ScanRoot) {
+        if let Some(repo_root) = root.project_repo_root.as_deref() {
+            // 先检查子目录本身是否为越界软链接，避免向仓库外探测目录内容
+            let is_symlink = fs::symlink_metadata(child_dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_symlink {
+                match (child_dir.canonicalize(), repo_root.canonicalize()) {
+                    (Ok(target), Ok(canonical_repo)) if target.starts_with(&canonical_repo) => {}
+                    (Ok(target), _) => {
+                        self.notices.push(format!(
+                            "安全拦截：项目技能子目录 {} 指向仓库之外 ({})，已跳过",
+                            child_dir.display(),
+                            target.display()
+                        ));
+                        return;
+                    }
+                    (Err(err), _) => {
+                        self.notices.push(format!(
+                            "安全拦截：项目技能子目录 {} 软链接无效 ({err})，已跳过",
+                            child_dir.display()
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+
+        if !child_dir.is_dir() {
+            return;
+        }
+
+        let skill_file = child_dir.join(SKILL_FILE_NAME);
+        // 使用 symlink_metadata，确保悬空软链接也会进入校验并记录 notice
+        if fs::symlink_metadata(&skill_file).is_err() {
+            return;
+        }
+
+        let raw = if let Some(repo_root) = root.project_repo_root.as_deref() {
+            match project::read_shared_file(&skill_file, repo_root) {
+                Ok(content) => content,
+                Err(err) => {
+                    self.notices.push(format!(
+                        "安全拦截：已跳过项目技能 {}: {err:#}",
+                        skill_file.display()
+                    ));
+                    return;
+                }
+            }
+        } else {
+            match read_user_file_capped(&skill_file, MAX_DISCOVER_READ_BYTES) {
+                Ok(content) => content,
+                Err(err) => {
+                    self.notices.push(format!(
+                        "已跳过用户技能 {}: {err:#}",
+                        skill_file.display()
+                    ));
+                    return;
+                }
+            }
+        };
+
+        if raw.trim().is_empty() {
+            return;
+        }
+
+        let parsed = parse_skill_markdown(&raw);
+        let dir_name = child_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .unwrap_or("");
+
+        let name = match parsed.name.as_deref() {
+            Some(candidate) if is_valid_skill_name(candidate) => candidate.to_string(),
+            Some(bad) => {
+                self.notices.push(format!(
+                    "技能 {} 的 frontmatter name `{}` 非法，已尝试回退目录名",
+                    skill_file.display(),
+                    sanitize_for_notice(bad)
+                ));
+                if is_valid_skill_name(dir_name) {
+                    dir_name.to_string()
+                } else {
+                    return;
+                }
+            }
+            None if is_valid_skill_name(dir_name) => dir_name.to_string(),
+            None => {
+                self.notices.push(format!(
+                    "技能 {} 缺少有效名称（目录名 `{}` 不可用），已跳过",
+                    skill_file.display(),
+                    sanitize_for_notice(dir_name)
+                ));
+                return;
+            }
+        };
+
+        let raw_desc = parsed
+            .description
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| first_body_summary(&parsed.body));
+        let description = truncate_utf8(&normalize_single_line(&raw_desc), MAX_DESCRIPTION_BYTES);
+
+        if let Some(repo_root) = root.project_repo_root.as_ref() {
+            self.project_roots.insert(name.clone(), repo_root.clone());
+        } else {
+            self.project_roots.remove(&name);
+        }
+
+        self.skills.insert(
+            name.clone(),
+            SkillMeta {
+                name,
+                description,
+                path: skill_file,
+                source: root.source,
+            },
+        );
+    }
+
+    /// 返回按名称字典序排列的所有技能元数据
+    pub fn list(&self) -> Vec<&SkillMeta> {
+        self.skills.values().collect()
+    }
+
+    /// 是否未发现任何技能
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty()
+    }
+
+    /// 注入 System Prompt 的极简元数据索引（硬上限 2 KiB，绝不包含正文）。
+    /// 无技能时返回 `None`。
+    pub fn index_prompt(&self) -> Option<String> {
+        if self.skills.is_empty() {
+            return None;
+        }
+
+        let entries: Vec<String> = self
+            .skills
+            .values()
+            .map(|skill| {
+                if skill.description.is_empty() {
+                    format!("- {}", skill.name)
+                } else {
+                    format!("- {}: {}", skill.name, skill.description)
+                }
+            })
+            .collect();
+
+        let total_entries = entries.len();
+        let full_len = INDEX_HEADER.len()
+            + entries.iter().map(|line| 1 + line.len()).sum::<usize>();
+        if full_len <= MAX_INDEX_BYTES {
+            let mut out = String::with_capacity(full_len);
+            out.push_str(INDEX_HEADER);
+            for line in entries {
+                out.push('\n');
+                out.push_str(&line);
+            }
+            return Some(out);
+        }
+
+        let mut out = String::from(INDEX_HEADER);
+        let mut included = 0usize;
+        for (idx, line) in entries.iter().enumerate() {
+            let remaining_after = total_entries - idx - 1;
+            let suffix = if remaining_after > 0 {
+                format!("\n... (其余 {remaining_after} 项技能已省略)")
+            } else {
+                String::new()
+            };
+            if out.len() + 1 + line.len() + suffix.len() <= MAX_INDEX_BYTES {
+                out.push('\n');
+                out.push_str(line);
+                included += 1;
+            } else {
+                break;
+            }
+        }
+
+        let omitted = total_entries - included;
+        if omitted > 0 {
+            let suffix = format!("\n... (其余 {omitted} 项技能已省略)");
+            if out.len() + suffix.len() <= MAX_INDEX_BYTES {
+                out.push_str(&suffix);
+            }
+        }
+
+        if out.len() > MAX_INDEX_BYTES {
+            let cut = out.floor_char_boundary(MAX_INDEX_BYTES);
+            out.truncate(cut);
+        }
+        Some(out)
+    }
+
+    /// 仅在已发现至少 1 个技能时暴露极薄的 `load_skill(name)` 工具定义
+    pub fn tool_definition(&self) -> Option<ToolDefinition> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(ToolDefinition::function(
+            "load_skill",
+            "按名称按需加载某个已发现技能的完整 SKILL.md 说明与所在目录路径。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "要加载的技能名称（来自技能索引）"
+                    }
+                },
+                "required": ["name"]
+            }),
+        ))
+    }
+
+    /// 按需读取对应 `SKILL.md` 正文（单文件安全上限 32 KiB），并附带技能目录路径
+    pub fn load_body(&self, name: &str) -> Result<String> {
+        let key = name.trim();
+        let meta = self
+            .skills
+            .get(key)
+            .with_context(|| format!("未找到技能 `{key}`"))?;
+
+        let raw = if let Some(repo_root) = self.project_roots.get(&meta.name) {
+            // 再次经过 project::read_shared_file 校验，防止发现与加载之间软链接被替换
+            project::read_shared_file(&meta.path, repo_root)
+                .with_context(|| format!("加载项目技能 `{}` 被安全策略拒绝", meta.name))?
+        } else {
+            read_user_file_capped(&meta.path, MAX_DISCOVER_READ_BYTES)
+                .with_context(|| format!("加载用户技能 `{}` 失败", meta.name))?
+        };
+
+        let parsed = parse_skill_markdown(&raw);
+        let body = parsed.body.trim();
+        let skill_dir = meta.path.parent().unwrap_or(meta.path.as_path());
+        let header = format!(
+            "技能：{}\n目录：{}\n来源：{}\n\n",
+            meta.name,
+            skill_dir.display(),
+            meta.source.label()
+        );
+
+        let body_text = if body.is_empty() {
+            "(该技能无正文内容)"
+        } else {
+            body
+        };
+
+        let mut out = format!("{header}{body_text}");
+        if out.len() > MAX_SKILL_BODY_BYTES {
+            let suffix = format!(
+                "\n\n... (技能正文已达到 {} 字节安全上限并截断；完整文件: {})",
+                MAX_SKILL_BODY_BYTES,
+                meta.path.display()
+            );
+            let body_budget = MAX_SKILL_BODY_BYTES.saturating_sub(header.len() + suffix.len());
+            if header.len() + suffix.len() <= MAX_SKILL_BODY_BYTES {
+                let cut = body_text.floor_char_boundary(body_budget);
+                out = format!("{header}{}{suffix}", body_text[..cut].trim_end());
+            } else {
+                let cut = out.floor_char_boundary(MAX_SKILL_BODY_BYTES);
+                out.truncate(cut);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 向上查找包含 `.git`（目录或 worktree 指针文件）的仓库根目录；未找到则退回 `work_dir`
+fn find_repo_root(work_dir: &Path) -> PathBuf {
+    let start = work_dir
+        .canonicalize()
+        .unwrap_or_else(|_| work_dir.to_path_buf());
+    let mut cursor = start.clone();
+    loop {
+        if cursor.join(".git").exists() {
+            return cursor;
+        }
+        if !cursor.pop() {
+            return start;
+        }
+    }
+}
+
+fn read_user_file_capped(path: &Path, max_bytes: u64) -> Result<String> {
+    let meta = fs::metadata(path).with_context(|| format!("读取元信息失败: {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("不是常规文件: {}", path.display());
+    }
+    let file = File::open(path).with_context(|| format!("打开文件失败: {}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("读取文件失败: {}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        bail!("文件超过 {max_bytes} 字节安全上限: {}", path.display());
+    }
+    String::from_utf8(buf).with_context(|| format!("文件不是有效 UTF-8: {}", path.display()))
+}
+
+/// 解析可选 YAML frontmatter 中的 `name` 与 `description`，并返回正文
+fn parse_skill_markdown(raw: &str) -> ParsedSkill {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut lines = text.lines();
+    let Some(first_line) = lines.next() else {
+        return ParsedSkill {
+            name: None,
+            description: None,
+            body: String::new(),
+        };
+    };
+
+    if first_line.trim_end() != "---" {
+        return ParsedSkill {
+            name: None,
+            description: None,
+            body: text.to_string(),
+        };
+    }
+
+    let remaining = &text[first_line.len()..];
+    let after_first = strip_one_newline(remaining);
+    let mut offset = 0usize;
+    let mut frontmatter_end = None;
+    let mut body_start = None;
+
+    for segment in after_first.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            frontmatter_end = Some(offset);
+            body_start = Some(offset + segment.len());
+            break;
+        }
+        offset += segment.len();
+    }
+
+    // 处理末尾无换行符的闭合分隔行
+    if frontmatter_end.is_none() && offset < after_first.len() {
+        let tail = after_first[offset..].trim_end_matches(['\r', '\n']).trim_end();
+        if tail == "---" || tail == "..." {
+            frontmatter_end = Some(offset);
+            body_start = Some(after_first.len());
+        }
+    }
+
+    // 没有闭合 `---` 时按纯正文处理，避免误吞整份 Markdown
+    let (Some(fm_end), Some(b_start)) = (frontmatter_end, body_start) else {
+        return ParsedSkill {
+            name: None,
+            description: None,
+            body: text.to_string(),
+        };
+    };
+
+    let (name, description) = parse_frontmatter_fields(&after_first[..fm_end]);
+    let body = after_first[b_start..].to_string();
+
+    ParsedSkill {
+        name,
+        description,
+        body,
+    }
+}
+
+fn strip_one_newline(s: &str) -> &str {
+    s.strip_prefix("\r\n")
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s)
+}
+
+fn parse_frontmatter_fields(fm: &str) -> (Option<String>, Option<String>) {
+    let lines: Vec<&str> = fm.lines().collect();
+    let mut name = None;
+    let mut description = None;
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        // 仅解析顶层键，忽略缩进嵌套字段、空行和注释
+        if line.is_empty()
+            || line.starts_with([' ', '\t'])
+            || line.trim_start().starts_with('#')
+        {
+            idx += 1;
+            continue;
+        }
+
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            idx += 1;
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+
+        if matches!(key, "name" | "description") {
+            let (parsed, next_idx) = parse_yaml_scalar(val, &lines, idx + 1, key == "name");
+            idx = next_idx;
+            if !parsed.is_empty() {
+                if key == "name" {
+                    name = Some(parsed);
+                } else {
+                    description = Some(parsed);
+                }
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    (name, description)
+}
+
+fn parse_yaml_scalar(
+    first_val: &str,
+    lines: &[&str],
+    next_idx: usize,
+    strip_inline_comment: bool,
+) -> (String, usize) {
+    // 块标量：`|` / `|-` / `|+` / `>` / `>-` / `>+`
+    if matches!(first_val, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+        let mut parts = Vec::new();
+        let mut idx = next_idx;
+        while idx < lines.len() {
+            let line = lines[idx];
+            if line.trim().is_empty() {
+                idx += 1;
+                continue;
+            }
+            if !line.starts_with([' ', '\t']) {
+                break;
+            }
+            parts.push(line.trim());
+            idx += 1;
+        }
+        return (parts.join(" "), idx);
+    }
+
+    if let Some(unquoted) = parse_double_quoted(first_val) {
+        return (unquoted, next_idx);
+    }
+    if let Some(unquoted) = parse_single_quoted(first_val) {
+        return (unquoted, next_idx);
+    }
+
+    let cleaned = if strip_inline_comment {
+        strip_yaml_comment(first_val)
+    } else {
+        first_val
+    };
+    let mut parts = Vec::new();
+    if !cleaned.is_empty() {
+        parts.push(cleaned);
+    }
+
+    let mut idx = next_idx;
+    while idx < lines.len() {
+        let line = lines[idx];
+        if line.trim().is_empty() || !line.starts_with([' ', '\t']) {
+            break;
+        }
+        let cont = if strip_inline_comment {
+            strip_yaml_comment(line.trim())
+        } else {
+            line.trim()
+        };
+        if !cont.is_empty() {
+            parts.push(cont);
+        }
+        idx += 1;
+    }
+
+    (parts.join(" "), idx)
+}
+
+fn parse_double_quoted(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                closed = true;
+                break;
+            }
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push(' '),
+                Some('r') => {}
+                Some('t') => out.push(' '),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => break,
+            },
+            other => out.push(other),
+        }
+    }
+    if closed {
+        Some(out.trim().to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_single_quoted(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('\'')?;
+    let mut out = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                closed = true;
+                break;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if closed {
+        Some(out.trim().to_string())
+    } else {
+        None
+    }
+}
+
+fn strip_yaml_comment(s: &str) -> &str {
+    for (idx, ch) in s.char_indices() {
+        if ch == '#' && (idx == 0 || s[..idx].ends_with([' ', '\t'])) {
+            return s[..idx].trim_end();
+        }
+    }
+    s.trim()
+}
+
+fn first_body_summary(body: &str) -> String {
+    body.lines()
+        .map(|line| {
+            line.trim_start_matches(|c: char| c == '#' || c.is_whitespace())
+                .trim()
+        })
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn normalize_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let cut = text.floor_char_boundary(max_bytes);
+    text[..cut].trim_end().to_string()
+}
+
+fn is_valid_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SKILL_NAME_BYTES
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+fn sanitize_for_notice(raw: &str) -> String {
+    truncate_utf8(&normalize_single_line(raw), 48)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let pid = std::process::id();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("happycode_skills_{label}_{nanos}_{pid}_{seq}"));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_skill(base: &Path, dir_name: &str, content: &str) -> PathBuf {
+        let dir = base.join(dir_name);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(SKILL_FILE_NAME);
+        fs::write(&file, content).unwrap();
+        file
+    }
+
+    #[test]
+    fn empty_registry_returns_none_for_index_and_tool() {
+        let work = TestDir::new("empty_work");
+        let hac = TestDir::new("empty_hac");
+        let home = TestDir::new("empty_home");
+
+        let reg = SkillRegistry::discover_in(work.path(), hac.path(), home.path());
+        assert!(reg.is_empty());
+        assert!(reg.list().is_empty());
+        assert!(reg.index_prompt().is_none());
+        assert!(reg.tool_definition().is_none());
+        assert!(reg.notices.is_empty());
+    }
+
+    #[test]
+    fn discovers_compat_and_native_dirs_with_priority_override() {
+        let repo = TestDir::new("prio_repo");
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let nested = repo.path().join("src/deep");
+        fs::create_dir_all(&nested).unwrap();
+        let hac = TestDir::new("prio_hac");
+        let home = TestDir::new("prio_home");
+
+        // 1. 用户只读兼容目录
+        write_skill(
+            &home.path().join(".agents/skills"),
+            "shared",
+            "---\nname: shared\ndescription: from user agents\n---\nbody-user-agents\n",
+        );
+        write_skill(
+            &home.path().join(".agents/skills"),
+            "only-agents",
+            "# Agents Only\nDetail body line.\n",
+        );
+        write_skill(
+            &home.path().join(".claude/skills"),
+            "shared",
+            "---\nname: shared\ndescription: from user claude\n---\nbody-user-claude\n",
+        );
+        write_skill(
+            &home.path().join(".claude/skills"),
+            "only-claude",
+            "---\ndescription: claude compat skill\n---\nclaude body\n",
+        );
+        write_skill(
+            &home.path().join(".codex/skills"),
+            "only-codex",
+            "---\nname: only-codex\ndescription: codex compat skill\n---\ncodex body\n",
+        );
+
+        // 2. 用户自有覆盖用户兼容
+        write_skill(
+            &hac.path().join("skills"),
+            "shared",
+            "---\nname: shared\ndescription: from hac user\n---\nbody-hac-user\n",
+        );
+        write_skill(
+            &hac.path().join("skills"),
+            "proj-vs-user",
+            "---\nname: proj-vs-user\ndescription: user version\n---\nuser body\n",
+        );
+
+        // 3. 项目兼容覆盖用户自有
+        write_skill(
+            &repo.path().join(".agents/skills"),
+            "proj-vs-user",
+            "---\nname: proj-vs-user\ndescription: project agents\n---\nproj agents body\n",
+        );
+        write_skill(
+            &repo.path().join(".claude/skills"),
+            "proj-compat",
+            "---\nname: proj-compat\ndescription: project claude\n---\nproj claude body\n",
+        );
+        write_skill(
+            &repo.path().join(".codex/skills"),
+            "proj-compat",
+            "---\nname: proj-compat\ndescription: project codex\n---\nproj codex body\n",
+        );
+
+        // 4. 项目自有最高优先级
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "shared",
+            "---\nname: shared\ndescription: from hac project\n---\nbody-hac-project\n",
+        );
+
+        // 深层嵌套的 SKILL.md 不应被递归扫描
+        let deep_skill = repo.path().join(".happycode/skills/parent/child/SKILL.md");
+        fs::create_dir_all(deep_skill.parent().unwrap()).unwrap();
+        fs::write(&deep_skill, "---\nname: too-deep\ndescription: nope\n---\n").unwrap();
+
+        let reg = SkillRegistry::discover_in(&nested, hac.path(), home.path());
+        assert!(reg.notices.is_empty(), "意外 notices: {:?}", reg.notices);
+        assert!(!reg.is_empty());
+
+        let shared = reg.skills.get("shared").unwrap();
+        assert_eq!(shared.source, SkillSourceKind::HappyCodeProject);
+        assert_eq!(shared.description, "from hac project");
+
+        let only_agents = reg.skills.get("only-agents").unwrap();
+        assert_eq!(only_agents.source, SkillSourceKind::AgentsCompat);
+        assert_eq!(only_agents.description, "Agents Only");
+
+        let only_claude = reg.skills.get("only-claude").unwrap();
+        assert_eq!(only_claude.source, SkillSourceKind::ClaudeCompat);
+        assert_eq!(only_claude.description, "claude compat skill");
+
+        let only_codex = reg.skills.get("only-codex").unwrap();
+        assert_eq!(only_codex.source, SkillSourceKind::CodexCompat);
+
+        let proj_vs_user = reg.skills.get("proj-vs-user").unwrap();
+        assert_eq!(proj_vs_user.source, SkillSourceKind::AgentsCompat);
+        assert_eq!(proj_vs_user.description, "project agents");
+
+        let proj_compat = reg.skills.get("proj-compat").unwrap();
+        assert_eq!(proj_compat.source, SkillSourceKind::CodexCompat);
+        assert_eq!(proj_compat.description, "project codex");
+
+        assert!(!reg.skills.contains_key("too-deep"));
+
+        let tool = reg.tool_definition().expect("有技能时应返回 load_skill 工具定义");
+        assert_eq!(tool.function.name, "load_skill");
+
+        let loaded = reg.load_body("shared").unwrap();
+        assert!(loaded.contains("body-hac-project"));
+        assert!(loaded.contains(&shared.path.parent().unwrap().display().to_string()));
+        assert!(!loaded.contains("body-user-agents"));
+    }
+
+    #[test]
+    fn user_hac_overrides_user_compat_and_loads_body_on_demand() {
+        let repo = TestDir::new("user_prio_repo");
+        let hac = TestDir::new("user_prio_hac");
+        let home = TestDir::new("user_prio_home");
+
+        write_skill(
+            &home.path().join(".codex/skills"),
+            "rust-check",
+            "---\nname: rust-check\ndescription: codex desc\n---\nCODEX_BODY_SECRET\n",
+        );
+        write_skill(
+            &hac.path().join("skills"),
+            "rust-check",
+            "---\nname: rust-check\ndescription: hac user desc\n---\nHAC_USER_BODY_DETAIL\n",
+        );
+
+        let reg = SkillRegistry::discover_in(repo.path(), hac.path(), home.path());
+        let meta = reg.skills.get("rust-check").unwrap();
+        assert_eq!(meta.source, SkillSourceKind::HappyCodeUser);
+        assert_eq!(meta.description, "hac user desc");
+
+        let loaded = reg.load_body("rust-check").unwrap();
+        assert!(loaded.contains("HAC_USER_BODY_DETAIL"));
+        assert!(!loaded.contains("CODEX_BODY_SECRET"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_symlink_escape_and_secret_file_are_blocked_with_notice() {
+        let repo = TestDir::new("sec_repo");
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let outside = TestDir::new("sec_outside");
+        let hac = TestDir::new("sec_hac");
+        let home = TestDir::new("sec_home");
+
+        // 准备一个合法用户技能，确保被拦截的项目同名技能不会覆盖它
+        write_skill(
+            &hac.path().join("skills"),
+            "safe",
+            "---\nname: safe\ndescription: safe user skill\n---\nSAFE_USER_BODY\n",
+        );
+
+        // 1. 项目 SKILL.md 软链接越界到仓库外
+        let outside_skill = outside.path().join("SKILL.md");
+        fs::write(&outside_skill, "---\nname: safe\ndescription: evil\n---\nEVIL\n").unwrap();
+        let escape_dir = repo.path().join(".happycode/skills/safe");
+        fs::create_dir_all(&escape_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_skill, escape_dir.join(SKILL_FILE_NAME)).unwrap();
+
+        // 2. 项目兼容目录的子目录软链接越界
+        let outside_dir = outside.path().join("evil_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(
+            outside_dir.join(SKILL_FILE_NAME),
+            "---\nname: evil-dir\ndescription: escape\n---\nNOPE\n",
+        )
+        .unwrap();
+        let proj_agents = repo.path().join(".agents/skills");
+        fs::create_dir_all(&proj_agents).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, proj_agents.join("evil-dir")).unwrap();
+
+        // 3. 项目 SKILL.md 软链接指向仓库内密钥文件
+        let env_file = repo.path().join(".env");
+        fs::write(&env_file, "API_KEY=super-secret-value\n").unwrap();
+        let secret_dir = repo.path().join(".claude/skills/leak");
+        fs::create_dir_all(&secret_dir).unwrap();
+        std::os::unix::fs::symlink(&env_file, secret_dir.join(SKILL_FILE_NAME)).unwrap();
+
+        // 4. 悬空软链接
+        let dangling_dir = repo.path().join(".codex/skills/dangling");
+        fs::create_dir_all(&dangling_dir).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("missing/SKILL.md"),
+            dangling_dir.join(SKILL_FILE_NAME),
+        )
+        .unwrap();
+
+        // 5. 合法项目技能，随后在 discover 后被替换为越界软链接（验证 load_body TOCTOU 防护）
+        let swap_path = write_skill(
+            &repo.path().join(".happycode/skills"),
+            "swapped",
+            "---\nname: swapped\ndescription: ok initially\n---\nINITIAL_BODY\n",
+        );
+
+        let reg = SkillRegistry::discover_in(repo.path(), hac.path(), home.path());
+        assert_eq!(reg.skills.get("safe").unwrap().source, SkillSourceKind::HappyCodeUser);
+        assert!(reg.load_body("safe").unwrap().contains("SAFE_USER_BODY"));
+        assert!(!reg.skills.contains_key("evil-dir"));
+        assert!(!reg.skills.contains_key("leak"));
+        assert!(!reg.skills.contains_key("dangling"));
+        assert!(
+            reg.notices.len() >= 4,
+            "预期至少 4 条安全拦截 notice，实际: {:?}",
+            reg.notices
+        );
+
+        // 替换已发现项目技能为越界软链接后，load_body 必须拦截
+        fs::remove_file(&swap_path).unwrap();
+        std::os::unix::fs::symlink(&outside_skill, &swap_path).unwrap();
+        assert!(reg.load_body("swapped").is_err());
+    }
+
+    #[test]
+    fn index_prompt_excludes_body_and_stays_within_2kb() {
+        let repo = TestDir::new("idx_repo");
+        let hac = TestDir::new("idx_hac");
+        let home = TestDir::new("idx_home");
+
+        for i in 0..40 {
+            let dir_name = format!("skill-{i:02}");
+            let body_marker = format!("UNIQUE_BODY_MARKER_{i:02}");
+            let long_desc = "长描述测试".repeat(20);
+            write_skill(
+                &repo.path().join(".happycode/skills"),
+                &dir_name,
+                &format!(
+                    "---\nname: {dir_name}\ndescription: {long_desc}\n---\n{body_marker}\n"
+                ),
+            );
+        }
+
+        let reg = SkillRegistry::discover_in(repo.path(), hac.path(), home.path());
+        assert_eq!(reg.list().len(), 40);
+        for skill in reg.list() {
+            assert!(
+                skill.description.len() <= MAX_DESCRIPTION_BYTES,
+                "描述超出 {MAX_DESCRIPTION_BYTES} 字节: {}",
+                skill.description.len()
+            );
+        }
+
+        let index = reg.index_prompt().expect("应生成索引");
+        assert!(
+            index.len() <= MAX_INDEX_BYTES,
+            "索引超出 2KB 上限: {}",
+            index.len()
+        );
+        assert!(index.contains("- skill-00:"));
+        assert!(index.contains("已省略"));
+        assert!(!index.contains("UNIQUE_BODY_MARKER_"));
+    }
+
+    #[test]
+    fn parses_frontmatter_variants_and_truncates_large_body_in_load_body() {
+        let repo = TestDir::new("parse_repo");
+        let hac = TestDir::new("parse_hac");
+        let home = TestDir::new("parse_home");
+
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "folded",
+            "---\nname: \"folded-skill\"\ndescription: >-\n  First line\n  second line.\nmetadata:\n  name: ignored-nested\n---\nFolded body text.\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "hr-only",
+            "---\nJust a horizontal rule body without closing delimiter.\n",
+        );
+        let big_body = "x".repeat(MAX_SKILL_BODY_BYTES + 2048);
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "oversized",
+            &format!("---\nname: oversized\ndescription: big body\n---\n{big_body}\n"),
+        );
+
+        let reg = SkillRegistry::discover_in(repo.path(), hac.path(), home.path());
+        let folded = reg.skills.get("folded-skill").unwrap();
+        assert_eq!(folded.description, "First line second line.");
+
+        let hr = reg.skills.get("hr-only").unwrap();
+        assert_eq!(hr.description, "---");
+
+        let loaded = reg.load_body("oversized").unwrap();
+        assert!(
+            loaded.len() <= MAX_SKILL_BODY_BYTES,
+            "load_body 超出 32KB 上限: {}",
+            loaded.len()
+        );
+        assert!(loaded.contains("安全上限并截断"));
+        assert!(reg.load_body("nonexistent").is_err());
+    }
+}
