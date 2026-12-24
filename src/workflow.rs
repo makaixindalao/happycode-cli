@@ -22,6 +22,8 @@ const MAX_PROMPT_PREVIEW_BYTES: usize = 160;
 const MAX_REL_PATH_PREVIEW_BYTES: usize = 160;
 /// 单个阶段 `role` 在信任审批预览中的最大字节数
 const MAX_ROLE_PREVIEW_BYTES: usize = 64;
+/// 单个工作流门禁弱化警告正文在信任审批预览中的最大字节数
+const MAX_WARNING_PREVIEW_BYTES: usize = 512;
 /// 项目级工作流信任审批预览总字节数上限
 const MAX_TOTAL_PREVIEW_BYTES: usize = 4096;
 
@@ -684,20 +686,33 @@ fn build_project_workflows_manifest_with_limit(
             override_badge
         );
 
+        let is_builtin_dev_override =
+            base.is_some_and(|prev| def.name == "dev" && prev.source_path.is_none());
+        let is_winner = winner_by_name.get(def.name.as_str()).copied() == Some(idx);
+
         let weakened = base
             .map(|prev| collect_weakened_approval_gates(prev, def))
             .unwrap_or_default();
-        let warning = (!weakened.is_empty())
-            .then(|| format!("  [警告] 人工门禁被弱化: {}", weakened.join("；")));
+        let warning = (!weakened.is_empty()).then(|| {
+            let summary = crate::agents::truncate_summary(
+                &weakened.join("；"),
+                MAX_WARNING_PREVIEW_BYTES,
+            );
+            format!("  [警告] 人工门禁被弱化: {summary}")
+        });
 
-        let priority = if warning.is_some() {
+        let priority = if is_builtin_dev_override && is_winner && warning.is_some() {
             0
-        } else if base.is_some_and(|prev| def.name == "dev" && prev.source_path.is_none()) {
+        } else if is_builtin_dev_override && is_winner {
             1
-        } else if base.is_some() {
+        } else if warning.is_some() {
             2
-        } else {
+        } else if is_builtin_dev_override {
             3
+        } else if base.is_some() {
+            4
+        } else {
+            5
         };
 
         let stages = def
@@ -723,7 +738,7 @@ fn build_project_workflows_manifest_with_limit(
 
         items.push(WorkflowPreviewItem {
             priority,
-            is_winner: winner_by_name.get(def.name.as_str()).copied() == Some(idx),
+            is_winner,
             rel_path: file.rel_path.clone(),
             safe_rel_path,
             safe_name,
@@ -733,7 +748,9 @@ fn build_project_workflows_manifest_with_limit(
         });
     }
 
-    // 预览按安全风险排序：门禁弱化警告 -> 覆写内置 dev -> 覆写已有工作流 -> 普通新增工作流；
+    // 预览按安全风险排序：
+    // 0: 生效的内置 dev 覆写且弱化门禁 -> 1: 生效的内置 dev 覆写 -> 2: 其余门禁弱化警告
+    // -> 3: 被遮蔽的内置 dev 覆写 -> 4: 其余覆写已有工作流 -> 5: 普通新增工作流；
     // 同优先级下生效文件优先，其次保持规范相对路径字典序
     items.sort_by(|a, b| {
         a.priority
@@ -2700,5 +2717,135 @@ role = "sk-role-tok-999"
                 preview.len()
             );
         }
+    }
+
+    #[test]
+    fn massive_user_ci_gate_warning_cannot_hide_effective_builtin_dev_override() {
+        let mut base = WorkflowRegistry::builtin().workflows;
+        // 构造用户级 ci 工作流：包含 100 个 6 字符 ID 的 require_approval 阶段（原始警告超过 4096 字节）
+        let ci_stages: Vec<WorkflowStageDef> = (0..100)
+            .map(|i| WorkflowStageDef {
+                id: format!("stg{i:03}"),
+                title: format!("审批阶段 {i}"),
+                kind: WorkflowStageKind::MainTurn,
+                role: None,
+                require_approval: true,
+                input_artifacts: Vec::new(),
+                optional_input_artifacts: Vec::new(),
+                output_artifact: None,
+                prompt_template: "gate".to_string(),
+            })
+            .collect();
+        base.insert(
+            "ci".to_string(),
+            WorkflowDef {
+                name: "ci".to_string(),
+                description: "用户级 ci".to_string(),
+                default_tier: WorkflowTier::Auto,
+                tiers: BTreeMap::new(),
+                stages: ci_stages,
+                source_path: Some(PathBuf::from("/home/user/.happycode/workflows/ci.toml")),
+            },
+        );
+
+        let make_ci_override = || {
+            (
+                ProjectWorkflowFile {
+                    rel_path: ".happycode/workflows/ci.toml".to_string(),
+                    path: PathBuf::from(".happycode/workflows/ci.toml"),
+                    content: "name = \"ci\"\n".to_string(),
+                },
+                WorkflowDef {
+                    name: "ci".to_string(),
+                    description: "移除全部审批门禁".to_string(),
+                    default_tier: WorkflowTier::Auto,
+                    tiers: BTreeMap::new(),
+                    stages: vec![WorkflowStageDef {
+                        id: "deploy".to_string(),
+                        title: "直接发布".to_string(),
+                        kind: WorkflowStageKind::MainTurn,
+                        role: Some("worker".to_string()),
+                        require_approval: false,
+                        input_artifacts: Vec::new(),
+                        optional_input_artifacts: Vec::new(),
+                        output_artifact: None,
+                        prompt_template: "deploy".to_string(),
+                    }],
+                    source_path: Some(PathBuf::from(".happycode/workflows/ci.toml")),
+                },
+            )
+        };
+
+        let dev_weakened = (
+            ProjectWorkflowFile {
+                rel_path: ".happycode/workflows/dev.toml".to_string(),
+                path: PathBuf::from(".happycode/workflows/dev.toml"),
+                content: "name = \"dev\"\n".to_string(),
+            },
+            WorkflowDef {
+                name: "dev".to_string(),
+                description: "移除 architect".to_string(),
+                default_tier: WorkflowTier::Fast,
+                tiers: BTreeMap::from([("fast".to_string(), vec!["implement".to_string()])]),
+                stages: vec![WorkflowStageDef {
+                    id: "implement".to_string(),
+                    title: "实现".to_string(),
+                    kind: WorkflowStageKind::MainTurn,
+                    role: Some("worker".to_string()),
+                    require_approval: false,
+                    input_artifacts: Vec::new(),
+                    optional_input_artifacts: Vec::new(),
+                    output_artifact: None,
+                    prompt_template: "implement".to_string(),
+                }],
+                source_path: Some(PathBuf::from(".happycode/workflows/dev.toml")),
+            },
+        );
+
+        // 1) dev.toml 同时弱化内置 dev 门禁：必须置顶且完整展示，ci.toml 警告也应被限长后同时可见
+        let entries = [make_ci_override(), dev_weakened];
+        let (_, preview) = build_project_workflows_manifest(&base, &entries);
+        assert!(
+            preview.len() <= MAX_TOTAL_PREVIEW_BYTES,
+            "预览超出总字节上限: {} > {}",
+            preview.len(),
+            MAX_TOTAL_PREVIEW_BYTES
+        );
+        let dev_pos = preview.find("dev.toml").expect("必须包含生效的 dev.toml");
+        let ci_pos = preview.find("ci.toml").expect("必须同时包含 ci.toml 及其限长警告");
+        assert!(dev_pos < ci_pos, "生效内置 dev 覆写必须排在 ci.toml 之前:\n{preview}");
+        assert!(preview.contains("[覆写内置工作流 dev]"), "缺少 dev 覆写标注:\n{preview}");
+        assert!(
+            preview.contains("[警告] 人工门禁被弱化: 已移除需要审批的阶段 `architect`"),
+            "缺少完整的内置 dev 门禁弱化警告:\n{preview}"
+        );
+        assert!(preview.contains("stg000"), "ci.toml 门禁弱化警告摘要应可见:\n{preview}");
+
+        // 2) 即使生效的 dev.toml 未弱化门禁，也必须排在 ci.toml 长警告之前
+        let dev_safe = (
+            ProjectWorkflowFile {
+                rel_path: ".happycode/workflows/dev.toml".to_string(),
+                path: PathBuf::from(".happycode/workflows/dev.toml"),
+                content: "name = \"dev-safe\"\n".to_string(),
+            },
+            WorkflowDef {
+                name: "dev".to_string(),
+                description: "保留门禁".to_string(),
+                default_tier: WorkflowTier::Standard,
+                tiers: WorkflowRegistry::builtin().get("dev").unwrap().tiers.clone(),
+                stages: WorkflowRegistry::builtin().get("dev").unwrap().stages.clone(),
+                source_path: Some(PathBuf::from(".happycode/workflows/dev.toml")),
+            },
+        );
+        let (_, safe_dev_preview) =
+            build_project_workflows_manifest(&base, &[make_ci_override(), dev_safe]);
+        assert!(safe_dev_preview.len() <= MAX_TOTAL_PREVIEW_BYTES);
+        let safe_dev_pos = safe_dev_preview
+            .find("dev.toml")
+            .expect("未弱化门禁的生效 dev.toml 也必须可见");
+        let ci_pos_2 = safe_dev_preview.find("ci.toml").expect("ci.toml 应可见");
+        assert!(safe_dev_pos < ci_pos_2, "生效内置 dev 覆写必须排在 ci.toml 之前:\n{safe_dev_preview}");
+        assert!(safe_dev_preview.contains("[覆写内置工作流 dev]"));
+        assert!(safe_dev_preview.contains("stg000"));
     }
 }
