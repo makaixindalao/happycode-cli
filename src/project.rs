@@ -117,6 +117,101 @@ pub fn project_config_path(work_dir: &Path) -> PathBuf {
     work_dir.join(".happycode").join("config.toml")
 }
 
+/// 项目级共享声明文件（如 `.happycode/agents/*.md`、`.happycode/workflows/*.toml`）最大读取字节数
+const MAX_SHARED_FILE_BYTES: u64 = 1024 * 1024;
+
+/// 安全读取项目级共享文本文件：
+/// 1. `path` 规范化后必须严格位于 `work_dir` 内（阻止 `..` 与软链接越界）；
+/// 2. 禁止访问 `.git` / 常见凭据目录与敏感密钥文件；
+/// 3. 仅允许普通文件，并限制最大读取字节数。
+pub fn read_shared_file(work_dir: &Path, path: &Path) -> Result<String> {
+    use anyhow::bail;
+    use std::io::Read;
+
+    let canonical_root = work_dir
+        .canonicalize()
+        .with_context(|| format!("无法解析项目根目录: {}", work_dir.display()))?;
+    let canonical_path = path
+        .canonicalize()
+        .with_context(|| format!("无法解析项目级共享文件: {}", path.display()))?;
+
+    if !canonical_path.starts_with(&canonical_root) {
+        bail!(
+            "安全限制：项目级文件越出工作目录边界: {}",
+            path.display()
+        );
+    }
+
+    let rel = canonical_path
+        .strip_prefix(&canonical_root)
+        .unwrap_or(&canonical_path);
+    if rel.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| matches!(s, ".git" | ".ssh" | ".aws" | ".gnupg" | ".kube"))
+    }) {
+        bail!("安全限制：禁止读取受保护目录中的文件: {}", path.display());
+    }
+
+    if is_secret_shared_file(path) || is_secret_shared_file(&canonical_path) {
+        bail!("安全限制：禁止读取敏感密钥文件: {}", path.display());
+    }
+
+    let meta = fs::metadata(&canonical_path)
+        .with_context(|| format!("无法获取文件元数据: {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("安全限制：项目级共享路径不是普通文件: {}", path.display());
+    }
+
+    let file = fs::File::open(&canonical_path)
+        .with_context(|| format!("打开项目级共享文件失败: {}", path.display()))?;
+    let file_meta = file
+        .metadata()
+        .with_context(|| format!("无法读取已打开文件元数据: {}", path.display()))?;
+    if !file_meta.is_file() {
+        bail!("安全限制：项目级共享路径不是普通文件: {}", path.display());
+    }
+
+    let mut buf = Vec::new();
+    file.take(MAX_SHARED_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("读取项目级共享文件失败: {}", path.display()))?;
+    if (buf.len() as u64) > MAX_SHARED_FILE_BYTES {
+        bail!(
+            "安全限制：项目级共享文件超过 {} 字节上限: {}",
+            MAX_SHARED_FILE_BYTES,
+            path.display()
+        );
+    }
+
+    String::from_utf8(buf)
+        .with_context(|| format!("项目级共享文件不是有效 UTF-8: {}", path.display()))
+}
+
+fn is_secret_shared_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "config.toml"
+        || lower == "trust.json"
+        || lower == ".env"
+        || (lower.starts_with(".env.") && !lower.ends_with(".example"))
+        || lower == ".netrc"
+        || lower == ".npmrc"
+        || lower == ".pypirc"
+        || lower == "credentials.json"
+        || lower == "auth.json"
+        || lower == "id_rsa"
+        || lower == "id_ed25519"
+        || lower == "id_ecdsa"
+        || lower == "id_dsa"
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+}
+
 /// 判断 TOML 配置是否包含任何不在 `HARMLESS_KEYS` 白名单内的顶层键
 pub fn requires_trust(raw: &str) -> Result<bool> {
     let table: toml::Table = toml::from_str(raw).context("解析项目级 TOML 配置失败")?;
@@ -490,5 +585,45 @@ env = { SLACK_BOT_TOKEN = "xoxb-secret", PORT = "3000" }
 
         // 非法 TOML 不得回显原始密钥
         assert!(!hide_keys("api_key = \"sk-leak").contains("sk-leak"));
+    }
+
+    #[test]
+    fn read_shared_file_enforces_root_and_secret_boundaries() {
+        let outer = TestDir::new("shared_file");
+        let work_dir = outer.path().join("project");
+        let shared_dir = work_dir.join(".happycode/agents");
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let normal = shared_dir.join("custom.md");
+        fs::write(&normal, "hello role\n").unwrap();
+        assert_eq!(read_shared_file(&work_dir, &normal).unwrap(), "hello role\n");
+
+        // 禁止直接读取密钥文件或 .git 目录
+        let env_file = work_dir.join(".env");
+        fs::write(&env_file, "SECRET=1\n").unwrap();
+        assert!(read_shared_file(&work_dir, &env_file).is_err());
+
+        let git_dir = work_dir.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        let git_cfg = git_dir.join("config");
+        fs::write(&git_cfg, "[core]\n").unwrap();
+        assert!(read_shared_file(&work_dir, &git_cfg).is_err());
+
+        let cfg_file = project_config_path(&work_dir);
+        fs::write(&cfg_file, "api_key = \"sk-secret\"\n").unwrap();
+        assert!(read_shared_file(&work_dir, &cfg_file).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = outer.path().join("outside.md");
+            fs::write(&outside, "leak\n").unwrap();
+            let escape_link = shared_dir.join("escape.md");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            assert!(read_shared_file(&work_dir, &escape_link).is_err());
+
+            let secret_link = shared_dir.join("env_link.md");
+            std::os::unix::fs::symlink(&env_file, &secret_link).unwrap();
+            assert!(read_shared_file(&work_dir, &secret_link).is_err());
+        }
     }
 }
