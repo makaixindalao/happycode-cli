@@ -142,6 +142,22 @@ impl Screen {
         }
     }
 
+    /// 更新底栏实时进度文案（如并行子代理波次、工作流阶段或重试倒计时）并立即重绘
+    #[allow(dead_code)] // 由后续编排层/交互层单元接入
+    pub fn set_progress(&self, progress: Option<String>) {
+        let normalized = progress.and_then(|text| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        let mut inner = self.lock();
+        if let Some(live) = &mut inner.live
+            && live.status.active_progress != normalized
+        {
+            live.status.active_progress = normalized;
+            inner.repaint(self.use_color);
+        }
+    }
+
     /// 推进转圈动画与耗时
     pub fn tick(&self) {
         let mut inner = self.lock();
@@ -772,5 +788,46 @@ mod tests {
         let mut tiny = live((80, 5));
         assert!(tiny.draw(&Cursor::default(), "", "", 0, false).is_empty());
         assert_eq!(tiny.parked, None);
+    }
+
+    #[test]
+    fn set_progress_updates_status_and_normalizes_blank_values() {
+        let screen = Screen::new(false);
+        // 未进入 live 状态时安全忽略
+        screen.set_progress(Some("工作流 build".into()));
+
+        screen.lock().live = Some(live((80, 24)));
+        screen.set_progress(Some("  子代理 2/4 · 波次 1  ".into()));
+        assert_eq!(
+            screen
+                .lock()
+                .live
+                .as_ref()
+                .unwrap()
+                .status
+                .active_progress
+                .as_deref(),
+            Some("子代理 2/4 · 波次 1")
+        );
+        screen.set_progress(Some("   ".into()));
+        assert_eq!(
+            screen.lock().live.as_ref().unwrap().status.active_progress,
+            None
+        );
+
+        // 带进度和缓存命中率时窄屏状态行同样不折行
+        for cols in MIN_COLS..120 {
+            let mut l = live((cols, 24));
+            l.status.cache_hit_pct = Some(85);
+            l.status.active_progress = Some("重试 2/5 (1.5s) · 子代理 3/4".into());
+            let out = l.draw(&Cursor::default(), "动作", "❯ ", 2, false);
+            let rows: Vec<&str> = out.split("\r\n").skip(1).collect();
+            let status_row = rows[4]
+                .split('\r')
+                .next()
+                .unwrap()
+                .trim_end_matches(ERASE_BELOW);
+            assert!(status_row.width() < cols, "{cols}: {status_row}");
+        }
     }
 }

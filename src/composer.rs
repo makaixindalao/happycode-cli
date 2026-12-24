@@ -169,7 +169,7 @@ impl Composer {
                 match key {
                     Key::PasteEnd => self.pasting = false,
                     Key::Char(ch) => self.draft.insert(ch),
-                    Key::Enter => self.draft.insert('\n'),
+                    Key::Enter | Key::Newline => self.draft.insert('\n'),
                     _ => {}
                 }
                 continue;
@@ -178,6 +178,7 @@ impl Composer {
             let (at, end) = (draft.at, draft.text.len());
             match key {
                 Key::Char(ch) => draft.insert(ch),
+                Key::Newline => draft.insert('\n'),
                 Key::Enter => {
                     if !draft.text.trim().is_empty() {
                         submit(std::mem::take(draft).text.trim().to_string());
@@ -218,6 +219,7 @@ impl Composer {
 enum Key {
     Char(char),
     Enter,
+    Newline,
     Up,
     Left,
     Right,
@@ -285,6 +287,8 @@ fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
                 (b'~', b"3") => Key::Delete,
                 (b'~', b"200") => Key::PasteStart,
                 (b'~', b"201") => Key::PasteEnd,
+                (b'u', params) if is_modified_enter_csi_u(params) => Key::Newline,
+                (b'~', params) if is_modified_enter_xterm(params) => Key::Newline,
                 _ => Key::Other,
             };
             Some((key, end + 1))
@@ -302,10 +306,42 @@ fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
         }
         b'b' => Some((Key::WordLeft, 2)),
         b'f' => Some((Key::WordRight, 2)),
+        b'\r' | b'\n' => Some((Key::Newline, 2)),
         0x7f => Some((Key::KillWord, 2)),
         // 其余情况只丢弃 Esc 本身，后面的内容照常处理
         _ => Some((Key::Other, 1)),
     }
+}
+
+/// 识别 CSI-u 修饰回车（如 Shift+Enter `13;2u`、Alt+Enter `13;3u`），忽略释放事件 `:3`
+fn is_modified_enter_csi_u(params: &[u8]) -> bool {
+    let mut parts = params.split(|&b| b == b';');
+    let (Some(b"13"), Some(rest), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (modifier, event) = match rest.iter().position(|&b| b == b':') {
+        Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+        None => (rest, None),
+    };
+    let has_mod = std::str::from_utf8(modifier)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|m| m >= 2);
+    has_mod && !matches!(event, Some(b"3"))
+}
+
+/// 识别 xterm modifyOtherKeys 修饰回车（如 Shift+Enter `27;2;13~`）
+fn is_modified_enter_xterm(params: &[u8]) -> bool {
+    let mut parts = params.split(|&b| b == b';');
+    let (Some(b"27"), Some(modifier), Some(b"13"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    std::str::from_utf8(modifier)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|m| m >= 2)
 }
 
 #[cfg(test)]
@@ -392,5 +428,28 @@ mod tests {
         assert_eq!(restored.split(), ("一\n二\n草稿", ""));
         let only = Draft::default().restore(vec!["一".into()]);
         assert_eq!(only.split(), ("一", ""));
+    }
+
+    #[test]
+    fn shift_enter_and_alt_enter_insert_newline_without_submitting() {
+        // Shift+Enter (CSI-u)、Shift+Enter (xterm modifyOtherKeys)、Alt+Enter (ESC CR / ESC LF)
+        let (draft, sent) = typed(&[
+            b"line1",
+            b"\x1b[13;2u",
+            b"line2",
+            b"\x1b[27;2;13~",
+            b"line3",
+            b"\x1b\r",
+            b"line4",
+            b"\x1b\n",
+            b"line5",
+        ]);
+        assert!(sent.is_empty());
+        assert_eq!(draft.split(), ("line1\nline2\nline3\nline4\nline5", ""));
+
+        // 分片到达时仍能正确拼装并忽略释放事件 `:3`
+        let (draft, sent) = typed(&[b"a\x1b[13;", b"2u\x1b[13;2:3u\x1b", b"\rb\n"]);
+        assert_eq!(sent, ["a\n\nb"]);
+        assert!(draft.is_empty());
     }
 }
