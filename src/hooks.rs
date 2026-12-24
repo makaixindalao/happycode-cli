@@ -71,6 +71,14 @@ pub enum HookOutcome {
     Feedback(String),
 }
 
+/// 区分业务反馈与非严格执行告警的详细执行结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookRunResult {
+    pub outcome: HookOutcome,
+    /// 仅包含由钩子业务输出产生的反馈（不含非严格退出码/超时/执行异常告警）
+    pub actionable_feedback: Option<String>,
+}
+
 #[derive(Default)]
 struct StreamCapture {
     bytes: Vec<u8>,
@@ -175,13 +183,25 @@ impl HookRunner {
 
     /// 按配置顺序执行命中当前事件的全部钩子，合并 `Feedback`，遇任一 `Block` 立即短路返回。
     pub async fn run(&self, input: &HookInput, cancel: &CancellationToken) -> HookOutcome {
+        self.run_detailed(input, cancel).await.outcome
+    }
+
+    /// 执行命中钩子并单独返回业务反馈 `actionable_feedback`，便于 `Stop` 钩子忽略非严格执行告警以免触发多余续跑。
+    pub async fn run_detailed(
+        &self,
+        input: &HookInput,
+        cancel: &CancellationToken,
+    ) -> HookRunResult {
         let rules = self.rules_for(input.event);
         let matched: Vec<&CompiledHookRule> = rules
             .iter()
             .filter(|rule| rule.matcher.matches(input.event, input.tool_name.as_deref()))
             .collect();
         if matched.is_empty() {
-            return HookOutcome::Allow;
+            return HookRunResult {
+                outcome: HookOutcome::Allow,
+                actionable_feedback: None,
+            };
         }
 
         let payload: Arc<[u8]> = match serde_json::to_vec(input) {
@@ -192,37 +212,58 @@ impl HookRunner {
                     error = %err,
                     "序列化 HookInput 失败，已跳过本轮钩子"
                 );
-                return HookOutcome::Allow;
+                return HookRunResult {
+                    outcome: HookOutcome::Allow,
+                    actionable_feedback: None,
+                };
             }
         };
 
         let mut feedbacks = Vec::new();
+        let mut actionable = Vec::new();
         for rule in matched {
             if cancel.is_cancelled() {
-                return HookOutcome::Block("钩子执行已取消".to_string());
+                return HookRunResult {
+                    outcome: HookOutcome::Block("钩子执行已取消".to_string()),
+                    actionable_feedback: None,
+                };
             }
 
-            match self
+            let single = self
                 .run_single(input.event, rule, Arc::clone(&payload), cancel)
-                .await
-            {
+                .await;
+            match single.outcome {
                 HookOutcome::Allow => {}
                 HookOutcome::Feedback(msg) => {
                     let trimmed = msg.trim();
                     if !trimmed.is_empty() {
                         feedbacks.push(trimmed.to_string());
                     }
+                    if let Some(fb) = single.actionable_feedback {
+                        let trimmed_fb = fb.trim();
+                        if !trimmed_fb.is_empty() {
+                            actionable.push(trimmed_fb.to_string());
+                        }
+                    }
                 }
                 HookOutcome::Block(reason) => {
-                    return HookOutcome::Block(reason);
+                    return HookRunResult {
+                        outcome: HookOutcome::Block(reason),
+                        actionable_feedback: None,
+                    };
                 }
             }
         }
 
-        if feedbacks.is_empty() {
+        let outcome = if feedbacks.is_empty() {
             HookOutcome::Allow
         } else {
             HookOutcome::Feedback(feedbacks.join("\n\n"))
+        };
+        let actionable_feedback = (!actionable.is_empty()).then(|| actionable.join("\n\n"));
+        HookRunResult {
+            outcome,
+            actionable_feedback,
         }
     }
 
@@ -240,7 +281,7 @@ impl HookRunner {
         rule: &CompiledHookRule,
         payload: Arc<[u8]>,
         cancel: &CancellationToken,
-    ) -> HookOutcome {
+    ) -> HookRunResult {
         // 独立进程组，便于超时或取消时可靠清理整个子进程树；
         // Windows 通过保持存活的包装进程承载脚本执行，避免脚本提前退出后 taskkill /T 丢失后代。
         #[cfg(unix)]
@@ -258,7 +299,7 @@ impl HookRunner {
             }
             Err(err) => {
                 let msg = format!("准备 Windows 钩子包装脚本失败：{err}");
-                return handle_hook_failure(event, rule, msg);
+                return handle_hook_failure_result(event, rule, msg);
             }
         };
 
@@ -272,7 +313,7 @@ impl HookRunner {
             Ok(child) => child,
             Err(err) => {
                 let msg = format!("启动钩子命令失败：{err}");
-                return handle_hook_failure(event, rule, msg);
+                return handle_hook_failure_result(event, rule, msg);
             }
         };
 
@@ -307,7 +348,10 @@ impl HookRunner {
                 abort_task(stdin_task);
                 abort_handle(&stdout_abort);
                 abort_handle(&stderr_abort);
-                return HookOutcome::Block("钩子执行已取消".to_string());
+                return HookRunResult {
+                    outcome: HookOutcome::Block("钩子执行已取消".to_string()),
+                    actionable_feedback: None,
+                };
             }
             _ = tokio::time::sleep_until(deadline) => {
                 terminate_process_tree(pid, Some(&mut child)).await;
@@ -315,7 +359,7 @@ impl HookRunner {
                 abort_handle(&stdout_abort);
                 abort_handle(&stderr_abort);
                 let msg = format!("钩子执行超过 {} 秒已强制终止", rule.timeout_secs);
-                return handle_hook_failure(event, rule, msg);
+                return handle_hook_failure_result(event, rule, msg);
             }
             code = wait_exit_code_file(exit_file.as_deref()) => {
                 // 包装进程仍存活作为进程树根，此处整树终止以清理提前退出脚本留下的后代并释放管道写端
@@ -330,7 +374,7 @@ impl HookRunner {
                         abort_handle(&stdout_abort);
                         abort_handle(&stderr_abort);
                         let msg = format!("等待钩子退出失败：{err}");
-                        return handle_hook_failure(event, rule, msg);
+                        return handle_hook_failure_result(event, rule, msg);
                     }
                 }
             }
@@ -363,7 +407,10 @@ impl HookRunner {
             }
             abort_handle(&stdout_abort);
             abort_handle(&stderr_abort);
-            return HookOutcome::Block("钩子执行已取消".to_string());
+            return HookRunResult {
+                outcome: HookOutcome::Block("钩子执行已取消".to_string()),
+                actionable_feedback: None,
+            };
         }
 
         let mut timed_out_during_drain = false;
@@ -386,7 +433,7 @@ impl HookRunner {
         let stdout = String::from_utf8_lossy(&stdout_bytes);
         let stderr = String::from_utf8_lossy(&stderr_bytes);
 
-        let outcome = interpret_hook_status(
+        let result = interpret_hook_status_result(
             event,
             rule,
             exit_code,
@@ -396,19 +443,23 @@ impl HookRunner {
             stderr_capped,
         );
         if timed_out_during_drain {
-            if matches!(outcome, HookOutcome::Block(_)) {
-                return outcome;
+            if matches!(result.outcome, HookOutcome::Block(_)) {
+                return result;
             }
             let msg = format!("钩子执行超过 {} 秒已强制终止", rule.timeout_secs);
-            let timeout_outcome = handle_hook_failure(event, rule, msg);
-            return match (outcome, timeout_outcome) {
-                (HookOutcome::Feedback(prev), HookOutcome::Feedback(warn)) => {
-                    HookOutcome::Feedback(format!("{prev}\n\n{warn}"))
-                }
-                (_, other) => other,
+            let timeout_res = handle_hook_failure_result(event, rule, msg);
+            return match (result.outcome, timeout_res.outcome) {
+                (HookOutcome::Feedback(prev), HookOutcome::Feedback(warn)) => HookRunResult {
+                    outcome: HookOutcome::Feedback(format!("{prev}\n\n{warn}")),
+                    actionable_feedback: result.actionable_feedback,
+                },
+                (_, other) => HookRunResult {
+                    outcome: other,
+                    actionable_feedback: None,
+                },
             };
         }
-        outcome
+        result
     }
 }
 
@@ -455,7 +506,7 @@ fn is_exact_tool_name(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn interpret_hook_status(
+fn interpret_hook_status_result(
     event: HookEvent,
     rule: &CompiledHookRule,
     exit_code: Option<i32>,
@@ -463,9 +514,19 @@ fn interpret_hook_status(
     stdout_capped: bool,
     stderr: &str,
     stderr_capped: bool,
-) -> HookOutcome {
+) -> HookRunResult {
     match exit_code {
-        Some(0) => interpret_exit_zero(event, stdout, stdout_capped),
+        Some(0) => {
+            let outcome = interpret_exit_zero(event, stdout, stdout_capped);
+            let actionable_feedback = match &outcome {
+                HookOutcome::Feedback(fb) => Some(fb.clone()),
+                _ => None,
+            };
+            HookRunResult {
+                outcome,
+                actionable_feedback,
+            }
+        }
         Some(2) => {
             let reason = format_stream_output(stderr, stderr_capped)
                 .or_else(|| format_stream_output(stdout, stdout_capped))
@@ -476,7 +537,10 @@ fn interpret_hook_status(
                         rule.command
                     )
                 });
-            HookOutcome::Block(reason)
+            HookRunResult {
+                outcome: HookOutcome::Block(reason),
+                actionable_feedback: None,
+            }
         }
         Some(code) => {
             let detail = format_stream_output(stderr, stderr_capped)
@@ -485,7 +549,7 @@ fn interpret_hook_status(
                 Some(text) => format!("钩子执行失败（exit_code: {code}）：{text}"),
                 None => format!("钩子执行失败（exit_code: {code}）"),
             };
-            handle_hook_failure(event, rule, msg)
+            handle_hook_failure_result(event, rule, msg)
         }
         None => {
             let detail = format_stream_output(stderr, stderr_capped)
@@ -494,7 +558,7 @@ fn interpret_hook_status(
                 Some(text) => format!("钩子进程被信号终止：{text}"),
                 None => "钩子进程被信号终止".to_string(),
             };
-            handle_hook_failure(event, rule, msg)
+            handle_hook_failure_result(event, rule, msg)
         }
     }
 }
@@ -547,7 +611,11 @@ fn interpret_exit_zero(event: HookEvent, stdout: &str, stdout_capped: bool) -> H
     }
 }
 
-fn handle_hook_failure(event: HookEvent, rule: &CompiledHookRule, message: String) -> HookOutcome {
+fn handle_hook_failure_result(
+    event: HookEvent,
+    rule: &CompiledHookRule,
+    message: String,
+) -> HookRunResult {
     tracing::warn!(
         event = %event.as_str(),
         command = %rule.command,
@@ -555,9 +623,15 @@ fn handle_hook_failure(event: HookEvent, rule: &CompiledHookRule, message: Strin
         "{message}"
     );
     if rule.strict {
-        HookOutcome::Block(message)
+        HookRunResult {
+            outcome: HookOutcome::Block(message),
+            actionable_feedback: None,
+        }
     } else {
-        HookOutcome::Feedback(format!("[hook 告警] {message}"))
+        HookRunResult {
+            outcome: HookOutcome::Feedback(format!("[hook 告警] {message}")),
+            actionable_feedback: None,
+        }
     }
 }
 

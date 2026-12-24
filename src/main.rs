@@ -185,17 +185,19 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             config.reasoning_effort = None;
         }
     }
-    let (store, restored_messages, resumed_notice) = match cli.resume.as_deref() {
+    let (store, restored_messages, resumed_notice, reuse_checkpoints) = match cli.resume.as_deref() {
         Some("latest") => {
             match SessionStore::find_latest_session_id(&sessions_dir, Some(tools.root()))? {
                 Some(id) => {
-                    let (store, _meta, msgs) =
+                    let (store, meta, msgs) =
                         SessionStore::open_existing(sessions_dir.clone(), &id)?;
+                    let same_dir = same_work_dir(&meta.work_dir, tools.root());
                     let count = msgs.len();
                     (
                         store,
                         msgs,
                         Some(format!("已恢复最近会话 {id}（{count} 条活跃消息）")),
+                        same_dir,
                     )
                 }
                 None => bail!(
@@ -205,20 +207,26 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             }
         }
         Some(target_id) => {
-            let (store, _meta, msgs) =
+            let (store, meta, msgs) =
                 SessionStore::open_existing(sessions_dir.clone(), target_id)?;
+            let same_dir = same_work_dir(&meta.work_dir, tools.root());
             let count = msgs.len();
-            (
-                store,
-                msgs,
-                Some(format!("已恢复会话 {target_id}（{count} 条活跃消息）")),
-            )
+            let notice = if same_dir {
+                format!("已恢复会话 {target_id}（{count} 条活跃消息）")
+            } else {
+                format!(
+                    "已恢复会话 {target_id}（{count} 条活跃消息）；原工作目录 {} 与当前 {} 不一致，已禁用复用旧文件快照",
+                    meta.work_dir,
+                    tools.root().display()
+                )
+            };
+            (store, msgs, Some(notice), same_dir)
         }
         None => {
             let id = generate_session_id();
             let store =
                 SessionStore::create(sessions_dir.clone(), id, tools.root(), &config.model)?;
-            (store, Vec::new(), None)
+            (store, Vec::new(), None, true)
         }
     };
 
@@ -231,7 +239,14 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         mode = initial_mode.as_str(),
         "hac 会话已就绪"
     );
-    let options = build_agent_options(&config, tools.root(), &store, model_limits, initial_mode);
+    let options = build_agent_options(
+        &config,
+        tools.root(),
+        &store,
+        model_limits,
+        initial_mode,
+        reuse_checkpoints,
+    );
 
     let active_model_label = config.model.clone();
 
@@ -962,12 +977,24 @@ fn expand_if_custom_command(input: &str, commands: &CommandRegistry) -> Option<S
     commands.expand(name, args)
 }
 
+fn same_work_dir(stored: &str, current: &Path) -> bool {
+    let stored_path = Path::new(stored);
+    if stored_path == current {
+        return true;
+    }
+    match (stored_path.canonicalize(), current.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn build_agent_options(
     config: &Config,
     work_dir: &Path,
     store: &SessionStore,
     model_limits: ModelLimits,
     mode: AgentMode,
+    reuse_checkpoints: bool,
 ) -> AgentOptions {
     let skills = SkillRegistry::discover(work_dir);
     for notice in &skills.notices {
@@ -976,16 +1003,25 @@ fn build_agent_options(
     let mcp = McpManager::new(config.mcp.clone(), work_dir.to_path_buf());
     let hooks = HookRunner::new(&config.hooks, work_dir);
     let roles = AgentRoleRegistry::load(work_dir);
-    let checkpoints = match CheckpointStore::open(work_dir.to_path_buf(), store.checkpoints_dir()) {
-        Ok(cp) => Some(cp),
-        Err(err) => {
-            tracing::warn!(
-                session_id = %store.session_id(),
-                error = %err,
-                "初始化会话 Checkpoint 存储失败，将禁用自动快照"
-            );
-            None
+    let checkpoints = if reuse_checkpoints {
+        match CheckpointStore::open(work_dir.to_path_buf(), store.checkpoints_dir()) {
+            Ok(cp) => Some(cp),
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %store.session_id(),
+                    error = %err,
+                    "初始化会话 Checkpoint 存储失败，将禁用自动快照"
+                );
+                None
+            }
         }
+    } else {
+        tracing::warn!(
+            session_id = %store.session_id(),
+            current_dir = %work_dir.display(),
+            "会话工作目录与当前目录不一致，拒绝复用原会话文件快照存储"
+        );
+        None
     };
     let worktrees_dir = default_home_dir()
         .join("worktrees")
