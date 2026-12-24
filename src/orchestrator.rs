@@ -2020,6 +2020,11 @@ fn resolve_effective_tier(
         return Ok(explicit);
     }
 
+    if def.default_tier != WorkflowTier::Auto {
+        let _ = def.stages_for_tier(def.default_tier)?;
+        return Ok(def.default_tier);
+    }
+
     let classified = classify_tier(goal, WorkflowTier::Auto);
     if def.tiers.is_empty() || def.tiers.contains_key(classified.as_str()) {
         return Ok(classified);
@@ -2036,10 +2041,6 @@ fn resolve_effective_tier(
         if def.tiers.contains_key(candidate.as_str()) {
             return Ok(candidate);
         }
-    }
-
-    if def.default_tier != WorkflowTier::Auto && def.tiers.contains_key(def.default_tier.as_str()) {
-        return Ok(def.default_tier);
     }
 
     let _ = def.stages_for_tier(WorkflowTier::Auto)?;
@@ -2446,7 +2447,7 @@ fn cleanup_invalidated_stage_files(
 }
 
 fn mark_state_ready_to_resume(state: &mut WorkflowRunState, now: u64) {
-    if state.status == UnitStatus::Failed {
+    if matches!(state.status, UnitStatus::Failed | UnitStatus::Completed) {
         state.status = UnitStatus::Pending;
     }
     if let Some(idx) = state
@@ -6447,5 +6448,240 @@ optional_input_artifacts = ["plan.md"]
             store.read_artifact(&done.run_id, "research.md").unwrap(),
             "普通调研文本（无 DAG）"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_tier_prefers_custom_default_tier_over_classifier() {
+        let root = TestDir::new("custom_default_tier");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let def: WorkflowDef = toml::from_str(
+            r#"
+name = "prefer_fast"
+default_tier = "fast"
+[tiers]
+fast = ["quick"]
+standard = ["plan", "quick"]
+parallel = ["plan", "quick"]
+[[stages]]
+id = "plan"
+title = "规划"
+kind = "subagent"
+role = "architect"
+output_artifact = "plan.md"
+[[stages]]
+id = "quick"
+title = "快修"
+kind = "main_turn"
+output_artifact = "quick.md"
+"#,
+        )
+        .unwrap();
+
+        let parallel_goal = "并行跨模块拆分多个文件：\n1. src/a.rs\n2. src/b.rs\n3. src/c.rs";
+        assert_eq!(
+            classify_tier(parallel_goal, WorkflowTier::Auto),
+            WorkflowTier::Parallel
+        );
+        assert_eq!(
+            resolve_effective_tier(&def, parallel_goal, WorkflowTier::Auto).unwrap(),
+            WorkflowTier::Fast
+        );
+        assert_eq!(
+            resolve_effective_tier(&def, parallel_goal, WorkflowTier::Standard).unwrap(),
+            WorkflowTier::Standard
+        );
+
+        let llm = MockLlm::new(|_, _, _, _, _| async move {
+            panic!("default_tier=fast 在 Auto 模式下不应调用 architect")
+        });
+        let env = make_env(root.path(), &work_dir, llm);
+        let done = WorkflowOrchestrator::start_run(
+            &def,
+            parallel_goal,
+            WorkflowTier::Auto,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |stage, _, _| Ok(format!("ran:{}", stage.id)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.tier, WorkflowTier::Fast);
+        assert_eq!(done.status, UnitStatus::Completed);
+        assert_eq!(done.stages.len(), 1);
+        assert_eq!(done.stages[0].stage_id, "quick");
+
+        // default_tier = Auto 时仍继续走 classify_tier
+        let mut auto_def = def;
+        auto_def.default_tier = WorkflowTier::Auto;
+        assert_eq!(
+            resolve_effective_tier(&auto_def, parallel_goal, WorkflowTier::Auto).unwrap(),
+            WorkflowTier::Parallel
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_run_force_on_completed_workflow_resets_state_status_to_pending() {
+        let root = TestDir::new("force_completed_pending");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let dev = WorkflowRegistry::builtin().get("dev").unwrap().clone();
+        let llm = MockLlm::new(|sid, _, _, _, _| async move {
+            if sid.contains("architect") {
+                Ok(assistant_outcome("# 方案 V1"))
+            } else {
+                Ok(assistant_outcome("verify-v1"))
+            }
+        });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        let completed = WorkflowOrchestrator::start_run(
+            &dev,
+            "重构模块接口",
+            WorkflowTier::Standard,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok("IMPL-V1".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.status, UnitStatus::Completed);
+        assert_eq!(completed.current_stage_index, 2);
+
+        // 直接验证 mark_state_ready_to_resume（经 reset_targeted_for_rerun 触发）将 Completed 改回 Pending
+        let mut reset_state = completed.clone();
+        let _ = reset_targeted_for_rerun(&mut reset_state, "architect", true, &dev).unwrap();
+        assert_eq!(reset_state.status, UnitStatus::Pending);
+        assert_eq!(reset_state.current_stage_index, 0);
+
+        // 端到端验证：对 Completed 工作流执行 retry_run_force 并中途立即取消时，持久化状态必须为 Pending 而非 Completed
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let paused = WorkflowOrchestrator::retry_run_force(
+            &completed.run_id,
+            "implement",
+            &dev,
+            &env,
+            &store,
+            cancelled,
+            |_| {},
+            |_, _| panic!("未重置的 architect 门禁不应重问"),
+            async |_, _, _| panic!("已取消不应执行 on_main_turn"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused.status, UnitStatus::Pending);
+        assert_eq!(paused.current_stage_index, 1);
+        let persisted = store.load(&completed.run_id).unwrap();
+        assert_eq!(persisted.status, UnitStatus::Pending);
+        assert_eq!(persisted.current_stage_index, 1);
+    }
+
+    #[tokio::test]
+    async fn non_git_workflow_writable_subagent_and_dag_wave_capture_pre_write_checkpoint() {
+        let root = TestDir::new("non_git_wf_cp");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(work_dir.join("orig.txt"), "v0\n").unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let def: WorkflowDef = toml::from_str(
+            r#"
+name = "non_git_write"
+[tiers]
+fast = ["edit_one", "edit_wave"]
+[[stages]]
+id = "edit_one"
+title = "单写"
+kind = "subagent"
+role = "worker"
+output_artifact = "one.md"
+[[stages]]
+id = "edit_wave"
+title = "波次写"
+kind = "dag_wave"
+role = "worker"
+input_artifacts = ["one.md"]
+output_artifact = "wave.md"
+"#,
+        )
+        .unwrap();
+
+        let llm = MockLlm::new(|sid, _, msgs, _, _| async move {
+            let tool_replies = msgs.iter().filter(|m| m.role == "tool").count();
+            if sid.ends_with("-edit_one") {
+                if tool_replies == 0 {
+                    Ok(tool_call_outcome(
+                        "c1",
+                        "write_file",
+                        json!({"path": "sub.txt", "content": "from-subagent\n"}),
+                    ))
+                } else {
+                    Ok(assistant_outcome(
+                        r#"<dag-units>{"units":[{"unit_id":"u1","prompt":"write wave_a.txt","owned_paths":["wave_a.txt"]}]}</dag-units>"#,
+                    ))
+                }
+            } else if sid.ends_with("-u1") {
+                if tool_replies == 0 {
+                    Ok(tool_call_outcome(
+                        "c2",
+                        "write_file",
+                        json!({"path": "wave_a.txt", "content": "from-wave\n"}),
+                    ))
+                } else {
+                    Ok(assistant_outcome("u1 done"))
+                }
+            } else {
+                bail!("unexpected sid: {sid}")
+            }
+        });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        let done = WorkflowOrchestrator::start_run(
+            &def,
+            "非 Git 可写阶段自动快照",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| panic!("无 main_turn"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.status, UnitStatus::Completed);
+        assert_eq!(
+            fs::read_to_string(work_dir.join("sub.txt")).unwrap(),
+            "from-subagent\n"
+        );
+        assert_eq!(
+            fs::read_to_string(work_dir.join("wave_a.txt")).unwrap(),
+            "from-wave\n"
+        );
+
+        let cp = env.checkpoints.as_ref().unwrap().lock().await;
+        let summaries = cp.list();
+        assert_eq!(summaries.len(), 2);
+        for s in &summaries {
+            assert_eq!(s.trigger, crate::checkpoint::CheckpointTrigger::PreWaveMerge);
+            assert_eq!(s.label, "wave-1-pre-write");
+        }
+        let rec_one = cp.get(&summaries[0].id).unwrap();
+        assert!(rec_one.files.contains_key("orig.txt"));
+        assert!(!rec_one.files.contains_key("sub.txt"));
+        assert!(!rec_one.files.contains_key("wave_a.txt"));
+
+        let rec_wave = cp.get(&summaries[1].id).unwrap();
+        assert!(rec_wave.files.contains_key("orig.txt"));
+        assert!(rec_wave.files.contains_key("sub.txt"));
+        assert!(!rec_wave.files.contains_key("wave_a.txt"));
     }
 }
