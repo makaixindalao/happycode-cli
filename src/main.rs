@@ -212,7 +212,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         .map_err(fatal_if_headless)?;
     let sandbox_status = tools.sandbox_status();
     let commands = CommandRegistry::load(tools.root());
-    let workflows = WorkflowRegistry::load(tools.root());
+    let workflows = load_workflows_with_trust(tools.root(), interactive_trust, use_color);
     let sessions_dir = default_sessions_dir();
 
     // 优先使用显式配置窗口，否则从接口 `/models` 自动探测（含最大输出预留），失败退回默认 128k
@@ -1150,7 +1150,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                     cancel.clone(),
                                 ),
                                 |line| {
-                                    accept_line(&mut input_box, &inbox, line, send_mode, &commands);
+                                    accept_line(&mut input_box, &inbox, line, SendMode::Queue, &commands);
                                 },
                             )
                             .await;
@@ -1208,7 +1208,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                     cancel.clone(),
                                 ),
                                 |line| {
-                                    accept_line(&mut input_box, &inbox, line, send_mode, &commands);
+                                    accept_line(&mut input_box, &inbox, line, SendMode::Queue, &commands);
                                 },
                             )
                             .await;
@@ -1272,7 +1272,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                     cancel.clone(),
                                 ),
                                 |line| {
-                                    accept_line(&mut input_box, &inbox, line, send_mode, &commands);
+                                    accept_line(&mut input_box, &inbox, line, SendMode::Queue, &commands);
                                 },
                             )
                             .await;
@@ -1528,6 +1528,7 @@ fn apply_model_switch<C: LlmClient>(
     };
     agent.switch_model(target, limits);
     let key = name.trim();
+    config.apply_active_model(key, profile, effort.clone());
     if unsupported.is_some()
         && config.presets_with_effort.contains(key)
         && config.models.contains_key(key)
@@ -2445,14 +2446,50 @@ fn should_restore_inbox_after_workflow(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_workflow_op(
+async fn run_workflow_op<C: LlmClient>(
     op: WorkflowOp<'_>,
     def: &crate::workflow::WorkflowDef,
-    agent: &mut Agent<OpenAiClient>,
+    agent: &mut Agent<C>,
     store: &WorkflowStore,
     screen: &Screen,
     use_color: bool,
     cancel: CancellationToken,
+) -> Result<WorkflowRunState> {
+    let gate_screen = screen.clone();
+    let gate_cancel = cancel.clone();
+    run_workflow_op_with_gate(
+        op,
+        def,
+        agent,
+        store,
+        screen,
+        use_color,
+        cancel,
+        move |stage, preview| {
+            ui::prompt_workflow_gate(
+                &mut gate_screen.clone(),
+                use_color,
+                &stage.id,
+                &stage.title,
+                preview,
+                || gate_cancel.is_cancelled(),
+            )
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_workflow_op_with_gate<C: LlmClient>(
+    op: WorkflowOp<'_>,
+    def: &crate::workflow::WorkflowDef,
+    agent: &mut Agent<C>,
+    store: &WorkflowStore,
+    screen: &Screen,
+    use_color: bool,
+    cancel: CancellationToken,
+    on_gate: impl FnMut(&crate::workflow::WorkflowStageDef, &str) -> crate::orchestrator::GateDecision
+        + Send,
 ) -> Result<WorkflowRunState> {
     let initial_run_id = match op {
         WorkflowOp::Start { .. } => None,
@@ -2463,22 +2500,10 @@ async fn run_workflow_op(
     let main_run_id = Arc::clone(&active_run_id);
     let env = agent.subagent_env();
     let event_screen = screen.clone();
-    let gate_screen = screen.clone();
-    let gate_cancel = cancel.clone();
     let turn_screen = screen.clone();
 
     let on_event = move |event: WorkflowEvent<'_>| {
         handle_workflow_event(&event_screen, use_color, &event_run_id, event);
-    };
-    let on_gate = move |stage: &crate::workflow::WorkflowStageDef, preview: &str| {
-        ui::prompt_workflow_gate(
-            &mut gate_screen.clone(),
-            use_color,
-            &stage.id,
-            &stage.title,
-            preview,
-            || gate_cancel.is_cancelled(),
-        )
     };
     let on_main = async move |_stage: &crate::workflow::WorkflowStageDef,
                               prompt: &str,
@@ -2494,7 +2519,7 @@ async fn run_workflow_op(
         let mut renderer = StreamRenderer::new(turn_screen.clone(), use_color, false);
         renderer.seed_session_usage(agent.session_usage());
         let res = agent
-            .run_turn(
+            .run_turn_isolated(
                 prompt,
                 &stage_cancel,
                 |event| dispatch_event(&mut renderer, event),
@@ -3080,6 +3105,40 @@ fn ensure_forked_archive_refs_exist(
     Ok(())
 }
 
+fn load_workflows_with_trust(
+    work_dir: &Path,
+    interactive_trust: bool,
+    use_color: bool,
+) -> WorkflowRegistry {
+    let mut prompt_fn = |prompt: TrustPrompt<'_>| prompt_project_workflows_trust(use_color, prompt);
+    WorkflowRegistry::load_with_trust(work_dir, |prompt| {
+        approve_project_workflows_prompt(prompt, interactive_trust, use_color, &mut prompt_fn)
+    })
+}
+
+fn approve_project_workflows_prompt(
+    prompt: TrustPrompt<'_>,
+    interactive_trust: bool,
+    use_color: bool,
+    prompt_fn: &mut impl FnMut(TrustPrompt<'_>) -> bool,
+) -> bool {
+    if !interactive_trust {
+        eprintln!(
+            "{}",
+            ui::format_notice(
+                use_color,
+                Notice::Warn,
+                &format!(
+                    "项目级工作流 {} 未获信任且当前为非交互模式，未予加载",
+                    prompt.path.display()
+                ),
+            )
+        );
+        return false;
+    }
+    prompt_fn(prompt)
+}
+
 fn load_roles_with_trust(
     work_dir: &Path,
     interactive_trust: bool,
@@ -3186,12 +3245,10 @@ fn build_agent_options_with(
             None
         }
     };
-    let worktrees_dir = default_home_dir()
-        .join("worktrees")
-        .join(store.session_id());
-    let worktrees = WorktreeManager::detect(work_dir, worktrees_dir);
+    let worktrees_root = default_home_dir().join("worktrees");
+    let worktrees = WorktreeManager::detect(work_dir, worktrees_root.join(store.session_id()));
     if let Some(wt) = &worktrees {
-        wt.reclaim_orphans();
+        wt.reclaim_orphans_under_root(&worktrees_root);
     }
 
     AgentOptions {
@@ -3366,6 +3423,11 @@ fn prompt_project_trust(use_color: bool, prompt: TrustPrompt<'_>) -> bool {
 /// 在交互启动前展示脱敏后的项目级角色 manifest 预览，由用户决定是否信任并写入 `TrustStore`
 fn prompt_project_roles_trust(use_color: bool, prompt: TrustPrompt<'_>) -> bool {
     prompt_trust_resource(use_color, "项目级角色", "角色定义", prompt)
+}
+
+/// 在交互启动前展示脱敏后的项目级工作流 manifest 预览，由用户决定是否信任并写入 `TrustStore`
+fn prompt_project_workflows_trust(use_color: bool, prompt: TrustPrompt<'_>) -> bool {
+    prompt_trust_resource(use_color, "项目级工作流", "工作流定义", prompt)
 }
 
 fn prompt_trust_resource(
@@ -4618,6 +4680,396 @@ reasoning_effort = \"max\"\n\
 
         // 磁盘配置未被修改
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_text);
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn workflow_trust_policy_fail_closed_and_persists_approval() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_wf_trust_policy_{nanos}"));
+        let work = base.join("work");
+        let hac_home = base.join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        std::fs::create_dir_all(work.join(".happycode/workflows")).unwrap();
+        std::fs::create_dir_all(&hac_home).unwrap();
+        std::fs::write(
+            work.join(".happycode/workflows/custom.toml"),
+            "name = \"custom\"\n\
+description = \"自定义测试工作流\"\n\
+default_tier = \"fast\"\n\
+[tiers]\n\
+fast = [\"impl\"]\n\
+[[stages]]\n\
+id = \"impl\"\n\
+title = \"实现\"\n\
+kind = \"main_turn\"\n\
+output_artifact = \"implementation.md\"\n\
+prompt_template = \"{{task}}\"\n",
+        )
+        .unwrap();
+
+        // 1. 非交互模式 fail-closed：不触发提示回调，不加载项目工作流（保留内置 dev）
+        let mut non_interactive_calls = 0usize;
+        let reg_non_interactive =
+            WorkflowRegistry::load_in_with_trust(&work, &hac_home, &trust_path, |p| {
+                let mut prompt_fn = |_: TrustPrompt<'_>| {
+                    non_interactive_calls += 1;
+                    true
+                };
+                approve_project_workflows_prompt(p, false, false, &mut prompt_fn)
+            });
+        assert_eq!(non_interactive_calls, 0);
+        assert!(reg_non_interactive.get("custom").is_none());
+        assert!(reg_non_interactive.get("dev").is_some());
+
+        // 2. 交互模式拒绝：调用一次提示回调，不加载项目工作流
+        let mut deny_calls = 0usize;
+        let reg_denied =
+            WorkflowRegistry::load_in_with_trust(&work, &hac_home, &trust_path, |p| {
+                let mut prompt_fn = |_: TrustPrompt<'_>| {
+                    deny_calls += 1;
+                    false
+                };
+                approve_project_workflows_prompt(p, true, false, &mut prompt_fn)
+            });
+        assert_eq!(deny_calls, 1);
+        assert!(reg_denied.get("custom").is_none());
+
+        // 3. 交互模式批准：持久化到 TrustStore，二次加载复用信任不再提示
+        let mut approve_calls = 0usize;
+        let first = WorkflowRegistry::load_in_with_trust(&work, &hac_home, &trust_path, |p| {
+            let mut prompt_fn = |_: TrustPrompt<'_>| {
+                approve_calls += 1;
+                true
+            };
+            approve_project_workflows_prompt(p, true, false, &mut prompt_fn)
+        });
+        assert_eq!(approve_calls, 1);
+        assert!(first.get("custom").is_some());
+
+        let second = WorkflowRegistry::load_in_with_trust(&work, &hac_home, &trust_path, |p| {
+            let mut prompt_fn = |_: TrustPrompt<'_>| {
+                approve_calls += 1;
+                false
+            };
+            approve_project_workflows_prompt(p, true, false, &mut prompt_fn)
+        });
+        assert_eq!(approve_calls, 1);
+        assert!(second.get("custom").is_some());
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn apply_model_switch_syncs_config_across_providers_and_guards_save_model() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_model_provider_sync_{nanos}"));
+        let work = base.join("work");
+        let sessions = base.join("sessions");
+        let cfg_path = base.join("config.toml");
+        std::fs::create_dir_all(&work).unwrap();
+        let cfg_text = "\
+api_key = \"sk-provider-a\"\n\
+base_url = \"https://provider-a.test/v1\"\n\
+model = \"model-a\"\n\
+reasoning_effort = \"low\"\n\
+\n\
+[models.alt]\n\
+model = \"model-b\"\n\
+base_url = \"https://provider-b.test/v1\"\n\
+api_key = \"sk-provider-b\"\n\
+reasoning_effort = \"high\"\n";
+        std::fs::write(&cfg_path, cfg_text).unwrap();
+
+        let mut cfg = Config {
+            config_path: Some(cfg_path.clone()),
+            api_key: "sk-provider-a".to_string(),
+            base_url: "https://provider-a.test/v1".to_string(),
+            default_base_url: "https://provider-a.test/v1".to_string(),
+            model: "model-a".to_string(),
+            model_name: "model-a".to_string(),
+            context_window: Some(64_000),
+            reasoning_effort: Some("low".to_string()),
+            preferred_effort: Some("low".to_string()),
+            ..Config::default()
+        };
+        cfg.models.insert(
+            "alt".to_string(),
+            crate::config::ModelProfile {
+                alias: "alt".to_string(),
+                model: "model-b".to_string(),
+                base_url: "https://provider-b.test/v1".to_string(),
+                api_key: "sk-provider-b".to_string(),
+                context_window: 128_000,
+                reasoning_effort: Some("high".to_string()),
+            },
+        );
+        cfg.presets_with_effort.insert("alt".to_string());
+
+        let store = SessionStore::create(sessions, "s_prov".into(), &work, "model-a").unwrap();
+        let opts = build_agent_options(&cfg, &work, &store, DEFAULT_LIMITS, AgentMode::Build, Some(0));
+        let mut agent = Agent::new(
+            OpenAiClient::new(&cfg).unwrap(),
+            ToolBox::new(work.clone()).unwrap(),
+            opts,
+            Some(store),
+            Vec::new(),
+        );
+
+        // 1. 切换至提供商 B 预设 alt：同步内存 config 的连接信息，保持 default_base_url 与 context_window 不变
+        let alt_profile = cfg.resolve_model("alt");
+        let (effort, unsupported) =
+            apply_model_switch(&mut agent, &mut cfg, &NO_CATALOG, "alt", &alt_profile);
+        assert_eq!((effort.as_deref(), unsupported), (Some("high"), None));
+        assert_eq!(cfg.base_url, "https://provider-b.test/v1");
+        assert_eq!(cfg.api_key, "sk-provider-b");
+        assert_eq!(cfg.model, "model-b");
+        assert_eq!(cfg.model_name, "alt");
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(cfg.default_base_url, "https://provider-a.test/v1");
+        assert_eq!(cfg.context_window, Some(64_000));
+
+        // 2. 模拟 /effort 调整：同步更新 config.models["alt"] 与 config.reasoning_effort
+        cfg.set_effort("alt", Some("medium".to_string()));
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(cfg.models["alt"].reasoning_effort.as_deref(), Some("medium"));
+
+        // 3. 在提供商 B 上切换至裸模型 ID：resolve_model 命中 B 的 base_url/api_key，save_model 返回 Ok(None) 不写盘
+        let bare = cfg.resolve_model("bare-model-b");
+        assert_eq!(bare.base_url, "https://provider-b.test/v1");
+        assert_eq!(bare.api_key, "sk-provider-b");
+        assert_eq!(bare.model, "bare-model-b");
+        assert_eq!(bare.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(cfg.save_model("bare-model-b", &bare).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_text);
+
+        let _ = apply_model_switch(&mut agent, &mut cfg, &NO_CATALOG, "bare-model-b", &bare);
+        assert_eq!(
+            agent.client().active_target().endpoint,
+            "https://provider-b.test/v1/chat/completions"
+        );
+        assert_eq!(agent.client().active_target().api_key, "sk-provider-b");
+        assert_eq!(agent.client().active_target().model, "bare-model-b");
+        assert_eq!(cfg.base_url, "https://provider-b.test/v1");
+        assert_eq!(cfg.model_name, "bare-model-b");
+
+        // 4. 若显式预设的思考等级被目录驳回，最终 config.reasoning_effort 与 agent 均为 None
+        let reject_catalog = ModelCatalog::parse(
+            r#"{"data":[{"id":"model-b","reasoning":{"supported_efforts":[]}}]}"#,
+        )
+        .unwrap();
+        let alt_again = cfg.resolve_model("alt");
+        let (eff2, unsup2) =
+            apply_model_switch(&mut agent, &mut cfg, &reject_catalog, "alt", &alt_again);
+        assert_eq!((eff2, unsup2), (None, Some("medium".to_string())));
+        assert_eq!(cfg.reasoning_effort, None);
+        assert_eq!(cfg.models["alt"].reasoning_effort, None);
+        assert_eq!(agent.client().active_target().reasoning_effort, None);
+        assert_eq!(cfg.preferred_effort.as_deref(), Some("low"));
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    struct MockWorkflowLlm {
+        reply: String,
+        seen_user_messages: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        mid_turn_push: Option<(Inbox, String)>,
+    }
+
+    impl LlmClient for MockWorkflowLlm {
+        async fn chat_stream(
+            &self,
+            _session_id: &str,
+            messages: &[crate::llm::Message],
+            _tools: &[crate::llm::ToolDefinition],
+            _cancel: &CancellationToken,
+            on_delta: &mut (impl FnMut(crate::llm::StreamDelta<'_>) + Send),
+        ) -> Result<crate::llm::ChatOutcome> {
+            let users: Vec<String> = messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .filter_map(|m| m.content.clone())
+                .collect();
+            self.seen_user_messages.lock().unwrap().push(users);
+            if let Some((inbox, line)) = &self.mid_turn_push {
+                let mut input_box = InputBox::new(Vec::new(), AgentMode::Build, false).unwrap();
+                accept_line(
+                    &mut input_box,
+                    inbox,
+                    line.clone(),
+                    SendMode::Queue,
+                    &CommandRegistry::default(),
+                );
+            }
+            on_delta(crate::llm::StreamDelta::Text(&self.reply));
+            Ok(crate::llm::ChatOutcome {
+                message: crate::llm::Message::assistant(self.reply.clone()),
+                usage: None,
+            })
+        }
+
+        async fn chat_once(
+            &self,
+            _session_id: &str,
+            _messages: &[crate::llm::Message],
+            _cancel: &CancellationToken,
+        ) -> Result<crate::llm::ChatOutcome> {
+            Ok(crate::llm::ChatOutcome {
+                message: crate::llm::Message::assistant(self.reply.clone()),
+                usage: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_op_isolates_inbox_and_restores_draft_on_gate_pause() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_wf_inbox_iso_{nanos}"));
+        let work = base.join("work");
+        let sessions = base.join("sessions");
+        std::fs::create_dir_all(&work).unwrap();
+        let store = SessionStore::create(sessions, "s_wf".into(), &work, "mock").unwrap();
+        let wf_store = WorkflowStore::new(store.workflows_dir());
+
+        let make_def = |require_approval: bool| crate::workflow::WorkflowDef {
+            name: "iso".to_string(),
+            description: "隔离测试".to_string(),
+            default_tier: WorkflowTier::Fast,
+            tiers: std::collections::BTreeMap::from([(
+                "fast".to_string(),
+                vec!["implement".to_string()],
+            )]),
+            stages: vec![crate::workflow::WorkflowStageDef {
+                id: "implement".to_string(),
+                title: "实现".to_string(),
+                kind: crate::workflow::WorkflowStageKind::MainTurn,
+                role: None,
+                require_approval,
+                input_artifacts: Vec::new(),
+                optional_input_artifacts: Vec::new(),
+                output_artifact: Some("implementation.md".to_string()),
+                prompt_template: "执行阶段：{{task}}".to_string(),
+            }],
+            source_path: None,
+        };
+
+        let run_case = |require_approval: bool, sub: &str| {
+            let work = work.clone();
+            let store = store.clone();
+            let wf_store = wf_store.clone();
+            let def = make_def(require_approval);
+            let sub = sub.to_string();
+            async move {
+                let inbox = Inbox::default();
+                let mut input_box = InputBox::new(Vec::new(), AgentMode::Build, false).unwrap();
+                let commands = CommandRegistry::default();
+                // 预存一条 SendMode::Now 可直达消息 + 一条工作流期间以 SendMode::Queue 入队的跟进消息
+                inbox.push("预存立刻消息".to_string(), Some("预存立刻消息".to_string()));
+                accept_line(
+                    &mut input_box,
+                    &inbox,
+                    "队列跟进消息".to_string(),
+                    SendMode::Queue,
+                    &commands,
+                );
+
+                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let client = MockWorkflowLlm {
+                    reply: format!("干净实现-{sub}"),
+                    seen_user_messages: Arc::clone(&seen),
+                    mid_turn_push: Some((inbox.clone(), "运行中跟进消息".to_string())),
+                };
+                let cfg = Config::default();
+                let opts = build_agent_options(
+                    &cfg,
+                    &work,
+                    &store,
+                    DEFAULT_LIMITS,
+                    AgentMode::Build,
+                    Some(0),
+                );
+                let mut agent = Agent::new(
+                    client,
+                    ToolBox::new(work.clone()).unwrap(),
+                    opts,
+                    Some(store),
+                    Vec::new(),
+                );
+                agent.set_inbox(inbox.clone());
+                let screen = Screen::new(false);
+                screen.init_live_for_test();
+
+                let res = run_workflow_op_with_gate(
+                    WorkflowOp::Start {
+                        goal: "实现隔离",
+                        tier: WorkflowTier::Fast,
+                    },
+                    &def,
+                    &mut agent,
+                    &wf_store,
+                    &screen,
+                    false,
+                    CancellationToken::new(),
+                    |_, _| crate::orchestrator::GateDecision::Abort,
+                )
+                .await;
+                (res, seen, inbox)
+            }
+        };
+
+        // 1. 完成态：implementation.md 不受预存或运行中跟进消息污染，且 inbox 保留全部待处理消息
+        let (done_res, done_seen, done_inbox) = run_case(false, "ok").await;
+        let done_state = done_res.unwrap();
+        assert_eq!(done_state.status, UnitStatus::Completed);
+        assert!(!should_restore_inbox_after_workflow(&Ok(done_state.clone()), false));
+        {
+            let recorded = done_seen.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "隔离轮次不应因 inbox.has_ready() 续跑");
+            let joined = recorded[0].join("\n");
+            assert!(joined.contains("实现隔离"), "{joined}");
+            assert!(!joined.contains("预存立刻消息"), "{joined}");
+            assert!(!joined.contains("队列跟进消息"), "{joined}");
+            assert!(!joined.contains("运行中跟进消息"), "{joined}");
+        }
+        let impl_artifact = std::fs::read_to_string(
+            wf_store
+                .artifacts_dir(&done_state.run_id)
+                .unwrap()
+                .join("implementation.md"),
+        )
+        .unwrap();
+        assert!(impl_artifact.contains("干净实现-ok"), "{impl_artifact}");
+        assert!(!impl_artifact.contains("预存立刻消息"), "{impl_artifact}");
+        assert!(!impl_artifact.contains("队列跟进消息"), "{impl_artifact}");
+        assert!(!impl_artifact.contains("运行中跟进消息"), "{impl_artifact}");
+        assert!(done_inbox.has_ready());
+        assert_eq!(
+            done_inbox.drain(),
+            ["预存立刻消息", "队列跟进消息", "运行中跟进消息"]
+        );
+
+        // 2. 门禁暂停态：should_restore_inbox_after_workflow 为 true，inbox.drain() 完整恢复至 Draft
+        let (paused_res, paused_seen, paused_inbox) = run_case(true, "paused").await;
+        let paused_state = paused_res.as_ref().unwrap();
+        assert_eq!(paused_state.status, UnitStatus::Pending);
+        assert_eq!(paused_seen.lock().unwrap().len(), 1);
+        assert!(should_restore_inbox_after_workflow(&paused_res, false));
+        let restored = Draft::from("原有草稿".to_string()).restore(paused_inbox.drain());
+        assert_eq!(
+            restored.split().0,
+            "预存立刻消息\n队列跟进消息\n运行中跟进消息\n原有草稿"
+        );
+        assert!(paused_inbox.drain().is_empty());
 
         std::fs::remove_dir_all(base).unwrap();
     }
