@@ -201,19 +201,44 @@ pub fn prune_old_tool_outputs(messages: &mut [Message], protect_recent_tokens: u
 /// - 从末尾回扫，在 `keep_recent_tokens` 预算内保留尽可能多的最近完整轮次；
 ///   若最新一轮自身已超过预算，则退回至最近一个合法用户边界。
 /// - 若不存在内部合法切分点：手动模式且 `messages.len() > 1` 返回 `Some(messages.len())` 压缩全部历史；自动模式返回 `None`。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn find_safe_cut_point(
     messages: &[Message],
     keep_recent_tokens: u64,
     manual: bool,
 ) -> Option<usize> {
+    find_safe_cut_point_up_to(messages, keep_recent_tokens, manual, None)
+}
+
+/// 在不超过 `max_cut_index` 的前提下寻找安全切分点（保留本轮首步未完成消息不被摘要吸收）。
+/// 若默认预算内找不到合法切点但 `<= max_cut_index` 存在合法 `user` 边界，则回退至最近的合法边界以压缩旧历史。
+pub fn find_safe_cut_point_up_to(
+    messages: &[Message],
+    keep_recent_tokens: u64,
+    manual: bool,
+    max_cut_index: Option<usize>,
+) -> Option<usize> {
     if messages.len() <= 1 || (!manual && messages.len() <= 2) {
         return None;
     }
 
-    let mut tail_tokens: u64 = 0;
+    let limit = max_cut_index
+        .map_or(messages.len() - 1, |m| m.min(messages.len() - 1));
+    if limit < 2 {
+        return if manual && max_cut_index.is_none() {
+            Some(messages.len())
+        } else {
+            None
+        };
+    }
+
+    let mut tail_tokens: u64 = messages
+        .get(limit + 1..)
+        .map_or(0, |tail| tail.iter().map(estimate_message_tokens).sum());
     let mut best_cut: Option<usize> = None;
 
-    for (idx, msg) in messages.iter().enumerate().skip(2).rev() {
+    for idx in (2..=limit).rev() {
+        let msg = &messages[idx];
         tail_tokens = tail_tokens.saturating_add(estimate_message_tokens(msg));
         let is_valid_cut = msg.role == "user" && !is_compaction_summary(msg);
 
@@ -224,7 +249,7 @@ pub fn find_safe_cut_point(
         } else if best_cut.is_some() {
             break;
         } else if is_valid_cut {
-            // 最新一轮单轮体积已超过预算，但仍存在更早历史可压缩：退回该安全边界
+            // 最新一轮单轮体积（或本轮首步大粘贴）已超过预算，但仍存在更早历史可压缩：退回该安全边界
             best_cut = Some(idx);
             break;
         }
@@ -234,7 +259,7 @@ pub fn find_safe_cut_point(
         return best_cut;
     }
 
-    if manual {
+    if manual && max_cut_index.is_none() {
         Some(messages.len())
     } else {
         None
@@ -345,6 +370,7 @@ fn collect_user_intents_with_offset(
 }
 
 /// 第二层压缩预处理：定位安全切分点、提取文件清单与用户意图，并组装 6 段式摘要请求
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn prepare_compaction(
     messages: &[Message],
     keep_recent_tokens: u64,
@@ -352,7 +378,20 @@ pub fn prepare_compaction(
     focus: Option<&str>,
     paste_refs: &HashMap<usize, PathBuf>,
 ) -> Option<CompactionPlan> {
-    let cut_index = find_safe_cut_point(messages, keep_recent_tokens, manual)?;
+    prepare_compaction_up_to(messages, keep_recent_tokens, manual, focus, paste_refs, None)
+}
+
+/// 同 [`prepare_compaction`]，额外允许指定 `max_cut_index` 以保护未完成首步的消息边界不被压缩吸收。
+pub fn prepare_compaction_up_to(
+    messages: &[Message],
+    keep_recent_tokens: u64,
+    manual: bool,
+    focus: Option<&str>,
+    paste_refs: &HashMap<usize, PathBuf>,
+    max_cut_index: Option<usize>,
+) -> Option<CompactionPlan> {
+    let cut_index =
+        find_safe_cut_point_up_to(messages, keep_recent_tokens, manual, max_cut_index)?;
     let old_slice = &messages[1..cut_index];
 
     let files = extract_file_operations(old_slice);
