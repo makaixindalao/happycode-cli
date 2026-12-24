@@ -28,6 +28,9 @@ const MAX_LIST_PAGES: usize = 32;
 const MAX_BRIEF_DESC_CHARS: usize = 200;
 const MAX_STDERR_LOG_BYTES: usize = 1024;
 
+/// 单个 MCP 元工具输出预算（与 `ToolBox::MAX_OUTPUT_BYTES` 对齐）
+pub const MAX_META_TOOL_OUTPUT_BYTES: usize = 8 * 1024;
+
 /// 工具目录发现时返回的轻量摘要（不含 `inputSchema`）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpToolBrief {
@@ -727,19 +730,39 @@ impl McpManager {
         ]
     }
 
-    /// 统一执行 3 个 MCP 元工具并返回适合直接回传模型的精简文本
+    /// 统一执行 3 个 MCP 元工具并施加 8 KiB 有界输出保护（无落盘目录）；
+    /// 需将超限完整输出原子落盘时请调用 [`Self::execute_meta_tool_with_outputs_dir`]。
     pub async fn execute_meta_tool(
         &self,
         name: &str,
         arguments_json: &str,
         cancel: &CancellationToken,
     ) -> Result<String> {
-        match name {
-            "mcp_list_tools" => self.exec_list_tools(arguments_json, cancel).await,
-            "mcp_tool_schema" => self.exec_tool_schema(arguments_json, cancel).await,
-            "mcp_call" => self.exec_call(arguments_json, cancel).await,
-            _ => bail!("未知的 MCP 元工具：{name}"),
-        }
+        self.execute_meta_tool_with_outputs_dir(name, arguments_json, cancel, None)
+            .await
+    }
+
+    /// 统一执行 3 个 MCP 元工具并对结果实施 Head 35% + Tail 65% 截断；
+    /// 超出 [`MAX_META_TOOL_OUTPUT_BYTES`] 且提供 `outputs_dir` 时，原子落盘完整结果并返回归档路径提示。
+    pub async fn execute_meta_tool_with_outputs_dir(
+        &self,
+        tool_name: &str,
+        arguments_json: &str,
+        cancel: &CancellationToken,
+        outputs_dir: Option<&Path>,
+    ) -> Result<String> {
+        let raw = match tool_name {
+            "mcp_list_tools" => self.exec_list_tools(arguments_json, cancel).await?,
+            "mcp_tool_schema" => self.exec_tool_schema(arguments_json, cancel).await?,
+            "mcp_call" => self.exec_call(arguments_json, cancel).await?,
+            _ => bail!("未知的 MCP 元工具：{tool_name}"),
+        };
+        Ok(crate::tools::format_large_output(
+            tool_name,
+            &raw,
+            MAX_META_TOOL_OUTPUT_BYTES,
+            outputs_dir,
+        ))
     }
 
     /// 懒启动指定服务器并拉取 `tools/list`，返回轻量工具摘要（不倾倒 Schema）
@@ -2714,5 +2737,185 @@ for line in sys.stdin:
 
             mgr.shutdown_all().await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn meta_tools_truncate_large_outputs_and_spill_to_outputs_dir() {
+        let script_src = r#"
+import json
+import sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+TOOLS = []
+for i in range(400):
+    TOOLS.append({
+        "name": f"tool_{i:03d}",
+        "description": f"TOOL_DESC_{i:03d}_" + ("x" * 170),
+        "inputSchema": {"type": "object", "properties": {}},
+    })
+
+BIG_PROPS = {}
+for i in range(900):
+    BIG_PROPS[f"field_{i:04d}"] = {
+        "type": "string",
+        "description": f"SCHEMA_FIELD_{i:04d}_" + ("s" * 50),
+    }
+TOOLS[0]["inputSchema"] = {"type": "object", "properties": BIG_PROPS}
+
+BIG_CALL_TEXT = (
+    "CALL_HEAD_MARKER\n"
+    + "".join(f"CALL_MID_LINE_{i:04d} " + ("m" * 60) + "\n" for i in range(1000))
+    + "CALL_TAIL_MARKER\n"
+)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "big-mock", "version": "1.0"},
+            },
+        })
+    elif method == "tools/list":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"tools": TOOLS},
+        })
+    elif method == "tools/call":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": BIG_CALL_TEXT}],
+                "isError": False,
+            },
+        })
+"#;
+        let tmp = TempDirGuard::new("large_meta");
+        let outputs_dir = tmp.path().join("outputs");
+        let script = tmp.path().join("big_mock.py");
+        fs::write(&script, script_src).unwrap();
+
+        let mgr = McpManager::new(
+            mock_config(&script, tmp.path(), Some(60)),
+            tmp.path().to_path_buf(),
+        );
+        let cancel = CancellationToken::new();
+
+        let extract_archive = |out: &str, tool_prefix: &str| -> String {
+            let path_str = out
+                .split("完整输出已保存至 ")
+                .nth(1)
+                .and_then(|s| s.split('，').next())
+                .unwrap_or_else(|| panic!("{tool_prefix} 缺少归档路径提示：{out}"));
+            assert!(path_str.contains(tool_prefix), "{path_str}");
+            assert!(out.contains("read_file"), "{out}");
+            fs::read_to_string(path_str).unwrap()
+        };
+
+        let assert_bounded = |out: &str| {
+            let marker = out
+                .find("... [已省略中间")
+                .unwrap_or_else(|| panic!("应包含省略提示：{out}"));
+            let tail_start = out.find("] ...\n").unwrap() + "] ...\n".len();
+            let head_len = marker;
+            let tail_len = out.len() - tail_start;
+            assert!(
+                head_len + tail_len <= MAX_META_TOOL_OUTPUT_BYTES,
+                "头尾字节超出预算：head={head_len}, tail={tail_len}, max={MAX_META_TOOL_OUTPUT_BYTES}"
+            );
+            assert!(tail_len > head_len, "应保留 Tail 65% > Head 35%");
+        };
+
+        // 1. mcp_list_tools (> 64 KiB)
+        let list_out = mgr
+            .execute_meta_tool_with_outputs_dir(
+                "mcp_list_tools",
+                r#"{"server":"mock"}"#,
+                &cancel,
+                Some(&outputs_dir),
+            )
+            .await
+            .unwrap();
+        assert_bounded(&list_out);
+        assert!(list_out.contains("TOOL_DESC_000_"), "{list_out}");
+        assert!(list_out.contains("TOOL_DESC_399_"), "{list_out}");
+        assert!(!list_out.contains("TOOL_DESC_200_"), "{list_out}");
+        let list_full = extract_archive(&list_out, "mcp_list_tools_");
+        assert!(list_full.len() > 64 * 1024, "len={}", list_full.len());
+        assert!(list_full.contains("TOOL_DESC_000_"));
+        assert!(list_full.contains("TOOL_DESC_200_"));
+        assert!(list_full.contains("TOOL_DESC_399_"));
+
+        // 2. mcp_tool_schema (> 64 KiB)
+        let schema_out = mgr
+            .execute_meta_tool_with_outputs_dir(
+                "mcp_tool_schema",
+                r#"{"server":"mock","tool":"tool_000"}"#,
+                &cancel,
+                Some(&outputs_dir),
+            )
+            .await
+            .unwrap();
+        assert_bounded(&schema_out);
+        assert!(schema_out.contains("SCHEMA_FIELD_0000_"), "{schema_out}");
+        assert!(schema_out.contains("SCHEMA_FIELD_0899_"), "{schema_out}");
+        assert!(!schema_out.contains("SCHEMA_FIELD_0450_"), "{schema_out}");
+        let schema_full = extract_archive(&schema_out, "mcp_tool_schema_");
+        assert!(schema_full.len() > 64 * 1024, "len={}", schema_full.len());
+        assert!(schema_full.contains("SCHEMA_FIELD_0000_"));
+        assert!(schema_full.contains("SCHEMA_FIELD_0450_"));
+        assert!(schema_full.contains("SCHEMA_FIELD_0899_"));
+
+        // 3. mcp_call (> 64 KiB)
+        let call_out = mgr
+            .execute_meta_tool_with_outputs_dir(
+                "mcp_call",
+                r#"{"server":"mock","tool":"tool_000"}"#,
+                &cancel,
+                Some(&outputs_dir),
+            )
+            .await
+            .unwrap();
+        assert_bounded(&call_out);
+        assert!(call_out.contains("CALL_HEAD_MARKER"), "{call_out}");
+        assert!(call_out.contains("CALL_TAIL_MARKER"), "{call_out}");
+        assert!(!call_out.contains("CALL_MID_LINE_0500"), "{call_out}");
+        let call_full = extract_archive(&call_out, "mcp_call_");
+        assert!(call_full.len() > 64 * 1024, "len={}", call_full.len());
+        assert!(call_full.contains("CALL_HEAD_MARKER"));
+        assert!(call_full.contains("CALL_MID_LINE_0500"));
+        assert!(call_full.contains("CALL_TAIL_MARKER"));
+
+        // 4. 直调 execute_meta_tool 同样受到 8 KiB 有界截断保护（无落盘目录）
+        let bounded_no_dir = mgr
+            .execute_meta_tool(
+                "mcp_call",
+                r#"{"server":"mock","tool":"tool_000"}"#,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_bounded(&bounded_no_dir);
+        assert!(bounded_no_dir.contains("未落盘完整输出"), "{bounded_no_dir}");
+        assert!(bounded_no_dir.contains("CALL_HEAD_MARKER"));
+        assert!(bounded_no_dir.contains("CALL_TAIL_MARKER"));
+        assert!(!bounded_no_dir.contains("CALL_MID_LINE_0500"));
+
+        mgr.shutdown_all().await;
     }
 }
