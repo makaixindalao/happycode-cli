@@ -1017,7 +1017,11 @@ impl FileMenu {
     }
 
     fn update(&mut self, line: &str, pos: usize, recalled: bool, index: &SharedFileIndex) {
-        if self.max_rows == 0 || (recalled && pos == line.len()) {
+        let same_cursor = line == self.line && pos == self.pos;
+        // 若同一光标位置上菜单已因搜索退出等交互而展示，后续重绘不再被历史行抑制误关闭
+        if self.max_rows == 0
+            || (recalled && pos == line.len() && !(same_cursor && self.is_open()))
+        {
             self.close();
             return;
         }
@@ -1026,7 +1030,6 @@ impl FileMenu {
             return;
         };
         let (version, results) = index.search(query, MAX_FILE_MATCHES);
-        let same_cursor = line == self.line && pos == self.pos;
         if !same_cursor || version != self.index_version {
             self.line = line.to_string();
             self.pos = pos;
@@ -2751,6 +2754,84 @@ mod tests {
         let (start, items) = helper.complete(short, short.len(), &ctx).unwrap();
         assert_eq!(start, 7);
         assert_eq!(items, ["@src/agent.rs "]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recalled_history_keeps_menu_open_after_search_exit_step_and_enter() {
+        let dir = make_temp_dir("recalled_search_exit");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/agent.rs"), "").unwrap();
+        fs::write(dir.join("src/agents.rs"), "").unwrap();
+
+        let mut helper = helper(ExitGuard::default(), menu_with(10));
+        helper.file_index = SharedFileIndex::from_index(FileIndex::new(&dir));
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let move_end = CursorMoveKey {
+            file_menu: helper.file_menu.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
+            pending_move: helper.pending_move.clone(),
+            non_default_prompt: helper.non_default_prompt.clone(),
+            kind: CursorMove::End,
+        };
+        let down = MenuKey {
+            menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
+            pending_move: helper.pending_move.clone(),
+            non_default_prompt: helper.non_default_prompt.clone(),
+            down: true,
+        };
+        let enter = EnterKey {
+            menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
+            search_exit_move: helper.search_exit_move.clone(),
+            pending_move: helper.pending_move.clone(),
+            non_default_prompt: helper.non_default_prompt.clone(),
+        };
+
+        let line = "检查 @src/agent.rs";
+        // 1) 普通 ↑ 翻阅历史（菜单关闭）仍抑制 @path 弹窗
+        helper
+            .file_menu
+            .lock()
+            .update(line, line.len(), true, &helper.file_index);
+        assert!(!helper.file_menu.lock().is_open());
+
+        // 2) 在同一历史行上 Ctrl+R 搜 `agent` 后按 End 退出，菜单展开
+        let _ = helper.highlight_prompt("(reverse-i-search)`agent': ", false);
+        assert_eq!(move_end.on_move(line, 11, 1, true), None);
+        let shown = helper.hint(line, 11, &ctx).unwrap().0;
+        let _ = helper.highlight_prompt("──\n❯ ", true);
+        assert!(shown.contains("❯ @src/agent.rs"), "{shown}");
+        assert!(shown.contains("@src/agents.rs"), "{shown}");
+
+        // 3) 按 ↓ 选中第二项，随后即使重绘时 recalled=true（模拟 ctx.history_index 仍指向该条），菜单仍保持打开
+        assert_eq!(down.on_step(line, line.len(), 1), Some(Cmd::Repaint));
+        helper
+            .file_menu
+            .lock()
+            .update(line, line.len(), true, &helper.file_index);
+        assert!(helper.file_menu.lock().is_open());
+        let rows = helper.file_menu.lock().render(80, false);
+        assert!(rows.iter().any(|r| r.contains("❯ @src/agents.rs")), "{rows:?}");
+
+        // 4) 按 Enter 插入刚刚选中的第二个候选，而非提交原始历史文本
+        assert_eq!(enter.on_enter(line, line.len()), Some(Cmd::Complete));
+        let (start, items) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(start, 7);
+        assert_eq!(items, ["@src/agents.rs "]);
+
+        // 5) 切换到其他历史行（不同 line）时仍正常抑制弹窗
+        let other = "另一条 @src/agent.rs";
+        helper
+            .file_menu
+            .lock()
+            .update(other, other.len(), true, &helper.file_index);
+        assert!(!helper.file_menu.lock().is_open());
 
         fs::remove_dir_all(&dir).unwrap();
     }
