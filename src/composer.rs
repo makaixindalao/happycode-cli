@@ -241,7 +241,8 @@ enum Key {
 fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
     let key = match *bytes.first()? {
         0x1b => return decode_escape(bytes),
-        b'\r' | b'\n' => Key::Enter,
+        b'\r' => Key::Enter,
+        b'\n' => Key::Newline,
         b'\t' => Key::Other,
         0x7f | 0x08 => Key::Backspace,
         0x01 => Key::Home,
@@ -359,12 +360,12 @@ mod tests {
 
     #[test]
     fn typing_edits_and_submits_lines() {
-        let (draft, sent) = typed(&["  先跑测试 \n再看".as_bytes()]);
+        let (draft, sent) = typed(&["  先跑测试 \r再看".as_bytes()]);
         assert_eq!(sent, ["先跑测试"]);
         assert_eq!(draft.split(), ("再看", ""));
 
         // 空行不发出；中文按整字删除与移动
-        let (draft, sent) = typed(&[b"  \n", "\x15检查一下\x7f\x1b[D\x1b[D完整".as_bytes()]);
+        let (draft, sent) = typed(&[b"  \r", "\x15检查一下\x7f\x1b[D\x1b[D完整".as_bytes()]);
         assert!(sent.is_empty());
         assert_eq!(draft.split(), ("检完整", "查一"));
 
@@ -388,8 +389,8 @@ mod tests {
 
     #[test]
     fn pasted_newlines_do_not_submit() {
-        let (draft, sent) = typed(&[b"\x1b[200~a\nb\x1b[201~", b"\n"]);
-        assert_eq!(sent, ["a\nb"]);
+        let (draft, sent) = typed(&[b"\x1b[200~a\nb\rc\x1b[201~", b"\r"]);
+        assert_eq!(sent, ["a\nb\nc"]);
         assert!(draft.is_empty());
     }
 
@@ -448,8 +449,25 @@ mod tests {
         assert_eq!(draft.split(), ("line1\nline2\nline3\nline4\nline5", ""));
 
         // 分片到达时仍能正确拼装并忽略释放事件 `:3`
-        let (draft, sent) = typed(&[b"a\x1b[13;", b"2u\x1b[13;2:3u\x1b", b"\rb\n"]);
+        let (draft, sent) = typed(&[b"a\x1b[13;", b"2u\x1b[13;2:3u\x1b", b"\rb\r"]);
         assert_eq!(sent, ["a\n\nb"]);
         assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn ctrl_j_inserts_newline_and_enter_submits_multiline() {
+        let mut composer = Composer::default();
+        let mut sent = Vec::new();
+        let inbox = Inbox::default();
+
+        // 运行期发送 Ctrl+J（0x0A, '\n'）仅插入换行，不触发提交
+        composer.feed(b"first\nsecond", &inbox, &mut |line| sent.push(line));
+        assert!(sent.is_empty());
+        assert_eq!(composer.draft().split(), ("first\nsecond", ""));
+
+        // 随后发送 Enter（0x0D, '\r'）才整体提交多行内容
+        composer.feed(b"\r", &inbox, &mut |line| sent.push(line));
+        assert_eq!(sent, ["first\nsecond"]);
+        assert!(composer.draft().is_empty());
     }
 }
