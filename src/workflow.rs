@@ -301,7 +301,6 @@ impl WorkflowRegistry {
     }
 
     /// 加载内置、用户级与经 `TrustStore` 审批的项目级工作流定义。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_with_trust(
         work_dir: &Path,
         approve_fn: impl FnMut(TrustPrompt<'_>) -> bool,
@@ -312,7 +311,6 @@ impl WorkflowRegistry {
     }
 
     /// 可测试版本：显式指定 `hac_home` 与 `trust_path`，依次加载内置、用户级与经信任审批的项目级工作流定义
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_in_with_trust(
         work_dir: &Path,
         hac_home: &Path,

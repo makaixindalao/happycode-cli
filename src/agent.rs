@@ -1079,7 +1079,6 @@ impl<C: LlmClient> Agent<C> {
 
     /// 执行一轮隔离的阶段对话（供工作流 MainTurn 使用）：
     /// 全程不消费也不修改 `self.inbox`，保证即使中途取消、报错或 panic 也不会破坏或泄露外层收件箱。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn run_turn_isolated(
         &mut self,
         user_input: &str,

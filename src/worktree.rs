@@ -599,12 +599,10 @@ impl WorktreeManager {
     /// 仅当 `worktrees_root` 真实存在、为非符号链接目录、不等于仓库目录且 `self.base_dir`
     /// 为其直接子目录时才执行同级扫描，绝不触碰无关目录、其他仓库孤儿、当前进程或
     /// `Alive`/`Unknown` PID 状态的活跃 worktree。
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reclaim_orphans_under_root(&self, worktrees_root: &Path) {
         self.reclaim_orphans_under_root_with(worktrees_root, probe_pid_state);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn reclaim_orphans_under_root_with(
         &self,
         worktrees_root: &Path,
