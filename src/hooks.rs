@@ -153,6 +153,16 @@ impl HookRunner {
         }
     }
 
+    /// 复用已编译规则并派生绑定到指定工作目录的新执行器（用于 Git Worktree 物理隔离）。
+    pub fn with_work_dir(&self, work_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            work_dir: work_dir.into(),
+            pre_tool_use: Arc::clone(&self.pre_tool_use),
+            post_tool_use: Arc::clone(&self.post_tool_use),
+            stop: Arc::clone(&self.stop),
+        }
+    }
+
     /// 是否未配置任何可执行钩子规则
     pub fn is_empty(&self) -> bool {
         self.pre_tool_use.is_empty() && self.post_tool_use.is_empty() && self.stop.is_empty()

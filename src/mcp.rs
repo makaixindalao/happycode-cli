@@ -593,6 +593,60 @@ impl McpManager {
         }
     }
 
+    /// 为隔离工作区（如 Git Worktree）派生独立状态的管理器：
+    /// 默认工作目录、相对 `cwd` 以及原本指向旧工作区内的绝对 `cwd` 均重定向至 `work_dir`。
+    pub fn with_work_dir(&self, work_dir: PathBuf) -> Self {
+        let old_canon = self
+            .work_dir
+            .canonicalize()
+            .unwrap_or_else(|_| (*self.work_dir).clone());
+        let mut next_cfg = (*self.config).clone();
+        for server_cfg in next_cfg.servers.values_mut() {
+            if let Some(raw_cwd) = server_cfg
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let p = Path::new(raw_cwd);
+                if p.is_absolute()
+                    && let Ok(rel) = resolve_path_for_prefix(p).strip_prefix(&old_canon)
+                {
+                    server_cfg.cwd = Some(work_dir.join(rel).to_string_lossy().into_owned());
+                }
+            }
+        }
+        Self {
+            config: Arc::new(next_cfg),
+            work_dir: Arc::new(work_dir),
+            request_timeout: self.request_timeout,
+            lifecycle: Arc::new(RwLock::new(())),
+            shutdown: Arc::new(std::sync::Mutex::new(ShutdownState::default())),
+            state: Arc::new(Mutex::new(McpState::default())),
+        }
+    }
+
+    /// 检查指定 MCP 服务器解析后的 `cwd` 是否严格落在 `root` 边界内。
+    pub fn server_cwd_within(&self, server: &str, root: &Path) -> bool {
+        let Some(cfg) = self.config.servers.get(server.trim()) else {
+            return false;
+        };
+        let resolved_cwd = match cfg.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let p = PathBuf::from(raw);
+                if p.is_absolute() {
+                    p
+                } else {
+                    self.work_dir.join(p)
+                }
+            }
+            None => (*self.work_dir).clone(),
+        };
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canon_cwd = resolve_path_for_prefix(&resolved_cwd);
+        canon_cwd.starts_with(&canon_root)
+    }
+
     #[cfg(test)]
     fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
@@ -1153,6 +1207,39 @@ async fn lock_slot_cancellable<'a>(
         _ = cancel.cancelled() => bail!("{}", cancel.reason()),
         guard = slot.lock() => Ok(guard),
     }
+}
+
+fn resolve_path_for_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut cursor = normalized.as_path();
+    let mut missing = Vec::new();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return normalized;
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return normalized;
+        };
+        cursor = parent;
+    }
+    let mut resolved = cursor.canonicalize().unwrap_or_else(|_| cursor.to_path_buf());
+    for seg in missing.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved
 }
 
 fn spawn_server(server: &str, cfg: &FileMcpServerConfig, work_dir: &Path) -> Result<ServerConn> {
