@@ -9,10 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::config::TrustPrompt;
+use crate::project::{TrustStatus, TrustStore};
+
 /// 用户级工作流配置最大读取字节数
 const MAX_WORKFLOW_FILE_BYTES: u64 = 1024 * 1024;
 /// 标识符（工作流名、阶段 ID、运行 ID）最大长度
 const MAX_ID_LEN: usize = 128;
+/// 单个阶段 `prompt_template` 在信任审批预览中的最大字节数
+const MAX_PROMPT_PREVIEW_BYTES: usize = 160;
+/// 项目级工作流信任审批预览总字节数上限
+const MAX_TOTAL_PREVIEW_BYTES: usize = 4096;
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -47,6 +54,16 @@ pub enum WorkflowStageKind {
     Subagent,
     DagWave,
     MainTurn,
+}
+
+impl WorkflowStageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Subagent => "subagent",
+            Self::DagWave => "dag_wave",
+            Self::MainTurn => "main_turn",
+        }
+    }
 }
 
 /// 单个声明式工作流阶段定义
@@ -270,16 +287,48 @@ impl WorkflowRegistry {
         Self { workflows }
     }
 
-    /// 按默认路径加载工作流：`~/.happycode/workflows/*.toml` 与 `<work_dir>/.happycode/workflows/*.toml`
+    /// 按默认路径加载工作流：`~/.happycode/workflows/*.toml`；
+    /// 项目级 `.happycode/workflows/*.toml` 默认 fail-closed 跳过，需通过 [`Self::load_with_trust`] 审批加载。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load(work_dir: &Path) -> Self {
-        Self::load_in(work_dir, &crate::config::default_home_dir())
+        Self::load_with_trust(work_dir, |_| false)
     }
 
-    /// 可测试版本：显式指定 `hac_home`，依次加载内置、用户级与项目级工作流定义
+    /// 加载内置、用户级与经 `TrustStore` 审批的项目级工作流定义。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn load_with_trust(
+        work_dir: &Path,
+        approve_fn: impl FnMut(TrustPrompt<'_>) -> bool,
+    ) -> Self {
+        let hac_home = crate::config::default_home_dir();
+        let trust_path = hac_home.join("trust.json");
+        Self::load_in_with_trust(work_dir, &hac_home, &trust_path, approve_fn)
+    }
+
+    /// 可测试版本：显式指定 `hac_home` 与 `trust_path`，依次加载内置、用户级与经信任审批的项目级工作流定义
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn load_in_with_trust(
+        work_dir: &Path,
+        hac_home: &Path,
+        trust_path: &Path,
+        mut approve_fn: impl FnMut(TrustPrompt<'_>) -> bool,
+    ) -> Self {
+        let mut registry = Self::builtin();
+        registry.load_user_dir(&hac_home.join("workflows"));
+        registry.load_project_dir_with_trust(work_dir, trust_path, &mut approve_fn);
+        registry
+    }
+
+    /// 供既有纯解析测试直接复用（绕过交互审批，但仍执行项目路径边界与安全读取校验）
+    #[cfg(test)]
     pub fn load_in(work_dir: &Path, hac_home: &Path) -> Self {
         let mut registry = Self::builtin();
-        registry.load_dir(&hac_home.join("workflows"), None);
-        registry.load_dir(&work_dir.join(".happycode").join("workflows"), Some(work_dir));
+        registry.load_user_dir(&hac_home.join("workflows"));
+        let proj_dir = work_dir.join(".happycode").join("workflows");
+        let files = collect_project_workflow_files(work_dir, &proj_dir);
+        for (_, def) in stage_project_workflow_files(files) {
+            registry.workflows.insert(def.name.clone(), def);
+        }
         registry
     }
 
@@ -294,33 +343,10 @@ impl WorkflowRegistry {
         self.workflows.values().collect()
     }
 
-    fn load_dir(&mut self, dir: &Path, project_work_dir: Option<&Path>) {
-        if !dir.exists() {
+    fn load_user_dir(&mut self, dir: &Path) {
+        if !dir.exists() || !dir.is_dir() {
             return;
         }
-        if let Some(work_dir) = project_work_dir {
-            let Ok(canonical_root) = work_dir.canonicalize() else {
-                tracing::warn!("无法解析项目根目录，跳过项目级工作流目录: {}", dir.display());
-                return;
-            };
-            let Ok(canonical_dir) = dir.canonicalize() else {
-                tracing::warn!("无法解析项目级工作流目录，已跳过: {}", dir.display());
-                return;
-            };
-            if !canonical_dir.starts_with(&canonical_root) {
-                tracing::warn!(
-                    "安全限制：项目级工作流目录越出工作目录边界，已跳过: {}",
-                    dir.display()
-                );
-                return;
-            }
-            if !canonical_dir.is_dir() {
-                return;
-            }
-        } else if !dir.is_dir() {
-            return;
-        }
-
         let Ok(entries) = fs::read_dir(dir) else {
             tracing::warn!("读取工作流目录失败，已跳过: {}", dir.display());
             return;
@@ -332,29 +358,16 @@ impl WorkflowRegistry {
         paths.sort();
 
         for path in paths {
-            let is_toml = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
-            if !is_toml {
+            if !is_workflow_toml_candidate(&path) {
                 continue;
             }
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
-                continue;
-            }
-
-            let raw = match project_work_dir {
-                Some(work_dir) => crate::project::read_shared_file(work_dir, &path),
-                None => read_user_workflow_file(&path),
-            };
-            let raw = match raw {
+            let raw = match read_user_workflow_file(&path) {
                 Ok(content) => content,
                 Err(err) => {
                     tracing::warn!("跳过无效工作流文件 {}: {err:#}", path.display());
                     continue;
                 }
             };
-
             match parse_workflow_toml(&path, &raw) {
                 Ok(def) => {
                     self.workflows.insert(def.name.clone(), def);
@@ -365,6 +378,336 @@ impl WorkflowRegistry {
             }
         }
     }
+
+    fn load_project_dir_with_trust(
+        &mut self,
+        work_dir: &Path,
+        trust_path: &Path,
+        approve_fn: &mut dyn FnMut(TrustPrompt<'_>) -> bool,
+    ) {
+        let proj_dir = work_dir.join(".happycode").join("workflows");
+        let files = collect_project_workflow_files(work_dir, &proj_dir);
+        let valid_entries = stage_project_workflow_files(files);
+        if valid_entries.is_empty() {
+            return;
+        }
+
+        let (fingerprint, preview) = build_project_workflows_manifest(&self.workflows, &valid_entries);
+        let mut store = match TrustStore::load(trust_path.to_path_buf()) {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::warn!(
+                    "读取信任记录失败，跳过项目级工作流目录 {}: {err:#}",
+                    proj_dir.display()
+                );
+                return;
+            }
+        };
+
+        let trusted =
+            match store.check_scoped_resource(work_dir, "workflows", &fingerprint, &preview) {
+                TrustStatus::Trusted => true,
+                TrustStatus::NeedsApproval {
+                    changed,
+                    preview,
+                    fingerprint,
+                } => {
+                    if approve_fn(TrustPrompt {
+                        path: &proj_dir,
+                        changed,
+                        preview: &preview,
+                    }) {
+                        if let Err(err) =
+                            store.approve_scoped_resource(work_dir, "workflows", &fingerprint)
+                        {
+                            tracing::warn!(
+                                "保存项目级工作流信任记录失败，跳过加载 {}: {err:#}",
+                                proj_dir.display()
+                            );
+                            return;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+
+        if !trusted {
+            tracing::warn!("未获信任批准，跳过项目级工作流目录: {}", proj_dir.display());
+            return;
+        }
+
+        for (_, def) in valid_entries {
+            self.workflows.insert(def.name.clone(), def);
+        }
+    }
+}
+
+struct ProjectWorkflowFile {
+    rel_path: String,
+    path: PathBuf,
+    content: String,
+}
+
+fn is_workflow_toml_candidate(path: &Path) -> bool {
+    let is_toml = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+    if !is_toml {
+        return false;
+    }
+    // 仅跳过真实目录，保留软链接交由项目级安全读取校验与拦截
+    !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn collect_project_workflow_files(work_dir: &Path, dir: &Path) -> Vec<ProjectWorkflowFile> {
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let Ok(canonical_root) = work_dir.canonicalize() else {
+        tracing::warn!("无法解析项目根目录，跳过项目级工作流目录: {}", dir.display());
+        return Vec::new();
+    };
+    let Ok(canonical_dir) = dir.canonicalize() else {
+        tracing::warn!("无法解析项目级工作流目录，已跳过: {}", dir.display());
+        return Vec::new();
+    };
+    if !canonical_dir.starts_with(&canonical_root) {
+        tracing::warn!(
+            "安全限制：项目级工作流目录越出工作目录边界，已跳过: {}",
+            dir.display()
+        );
+        return Vec::new();
+    }
+    if !canonical_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        tracing::warn!("读取工作流目录失败，已跳过: {}", dir.display());
+        return Vec::new();
+    };
+
+    let rel_dir = canonical_dir
+        .strip_prefix(&canonical_root)
+        .unwrap_or(&canonical_dir);
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    paths.sort();
+
+    let mut files = Vec::new();
+    for path in paths {
+        if !is_workflow_toml_candidate(&path) {
+            continue;
+        }
+        let content = match crate::project::read_shared_file(work_dir, &path) {
+            Ok(content) => content,
+            Err(err) => {
+                tracing::warn!("跳过无效工作流文件 {}: {err:#}", path.display());
+                continue;
+            }
+        };
+        let file_name = path.file_name().unwrap_or_default();
+        let rel_path =
+            crate::permission::normalize_rel_path(&rel_dir.join(file_name).to_string_lossy());
+        files.push(ProjectWorkflowFile {
+            rel_path,
+            path,
+            content,
+        });
+    }
+
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    files
+}
+
+fn stage_project_workflow_files(
+    files: Vec<ProjectWorkflowFile>,
+) -> Vec<(ProjectWorkflowFile, WorkflowDef)> {
+    let mut valid = Vec::new();
+    for file in files {
+        match parse_workflow_toml(&file.path, &file.content) {
+            Ok(def) => valid.push((file, def)),
+            Err(err) => {
+                tracing::warn!(
+                    "解析工作流文件失败 {}，已跳过: {err:#}",
+                    file.path.display()
+                );
+            }
+        }
+    }
+    valid
+}
+
+fn build_project_workflows_manifest(
+    base_workflows: &BTreeMap<String, WorkflowDef>,
+    entries: &[(ProjectWorkflowFile, WorkflowDef)],
+) -> (String, String) {
+    let mut hasher_input = Vec::new();
+    let mut preview_lines = Vec::new();
+    let mut preview_bytes = 0usize;
+    let mut omitted_files = 0usize;
+
+    for (file, def) in entries {
+        hasher_input.extend_from_slice(&(file.rel_path.len() as u64).to_be_bytes());
+        hasher_input.extend_from_slice(file.rel_path.as_bytes());
+        hasher_input.extend_from_slice(&(file.content.len() as u64).to_be_bytes());
+        hasher_input.extend_from_slice(file.content.as_bytes());
+
+        if preview_bytes >= MAX_TOTAL_PREVIEW_BYTES {
+            omitted_files += 1;
+            continue;
+        }
+
+        let content_hash = crate::project::sha256_hex(file.content.as_bytes());
+        let safe_rel_path = crate::agents::strip_control_chars(&file.rel_path);
+        let safe_name = crate::agents::strip_control_chars(&def.name);
+        let base = base_workflows.get(&def.name);
+        let override_badge = match base {
+            Some(prev) if def.name == "dev" && prev.source_path.is_none() => {
+                " [覆写内置工作流 dev]".to_string()
+            }
+            Some(_) if def.name == "dev" => " [覆写已有工作流 dev]".to_string(),
+            Some(_) => format!(" [覆写已有工作流 {safe_name}]"),
+            None => String::new(),
+        };
+
+        let header = format!(
+            "- {} ({} bytes, sha256:{}) workflow={}{}",
+            safe_rel_path,
+            file.content.len(),
+            &content_hash[..12],
+            safe_name,
+            override_badge
+        );
+        push_preview_line(&mut preview_lines, &mut preview_bytes, header);
+
+        if let Some(prev) = base {
+            let weakened = collect_weakened_approval_gates(prev, def);
+            if !weakened.is_empty() && preview_bytes < MAX_TOTAL_PREVIEW_BYTES {
+                let warning = format!("  [警告] 人工门禁被弱化: {}", weakened.join("；"));
+                push_preview_line(&mut preview_lines, &mut preview_bytes, warning);
+            }
+        }
+
+        for (idx, stage) in def.stages.iter().enumerate() {
+            if preview_bytes >= MAX_TOTAL_PREVIEW_BYTES {
+                let remaining_stages = def.stages.len() - idx;
+                preview_lines.push(format!("  ... (其余 {remaining_stages} 个阶段已省略)"));
+                preview_bytes = MAX_TOTAL_PREVIEW_BYTES;
+                break;
+            }
+            let safe_stage_id = crate::agents::strip_control_chars(&stage.id);
+            let safe_role = stage
+                .role
+                .as_deref()
+                .map(crate::agents::strip_control_chars)
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "-".to_string());
+            let mut line = format!(
+                "  - stage={} kind={} role={} require_approval={}",
+                safe_stage_id,
+                stage.kind.as_str(),
+                safe_role,
+                stage.require_approval
+            );
+            let prompt_excerpt = format_prompt_preview_snippet(&stage.prompt_template);
+            if !prompt_excerpt.is_empty() {
+                line.push_str(&format!(" prompt=\"{prompt_excerpt}\""));
+            }
+            push_preview_line(&mut preview_lines, &mut preview_bytes, line);
+        }
+    }
+
+    if omitted_files > 0 {
+        preview_lines.push(format!("... (其余 {omitted_files} 个工作流文件已省略)"));
+    }
+
+    let fingerprint = crate::project::sha256_hex(&hasher_input);
+    (fingerprint, preview_lines.join("\n"))
+}
+
+fn push_preview_line(lines: &mut Vec<String>, bytes: &mut usize, line: String) {
+    let remaining = MAX_TOTAL_PREVIEW_BYTES.saturating_sub(*bytes);
+    if remaining == 0 {
+        return;
+    }
+    let clipped = if line.len() > remaining {
+        let cut = line.floor_char_boundary(remaining.saturating_sub(3));
+        format!("{}...", line[..cut].trim_end())
+    } else {
+        line
+    };
+    *bytes = (*bytes).saturating_add(clipped.len() + usize::from(!lines.is_empty()));
+    lines.push(clipped);
+}
+
+fn collect_weakened_approval_gates(base: &WorkflowDef, next: &WorkflowDef) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let next_by_id: BTreeMap<&str, &WorkflowStageDef> = next
+        .stages
+        .iter()
+        .map(|stage| (stage.id.as_str(), stage))
+        .collect();
+
+    for base_stage in base.stages.iter().filter(|s| s.require_approval) {
+        let safe_id = crate::agents::strip_control_chars(&base_stage.id);
+        match next_by_id.get(base_stage.id.as_str()) {
+            None => warnings.push(format!("已移除需要审批的阶段 `{safe_id}`")),
+            Some(next_stage) if !next_stage.require_approval => {
+                warnings.push(format!("已关闭阶段 `{safe_id}` 的 require_approval 门禁"));
+            }
+            Some(_) => {
+                let mut tier_skipped = false;
+                for (tier_name, base_ids) in &base.tiers {
+                    if !base_ids.iter().any(|id| id == &base_stage.id) {
+                        continue;
+                    }
+                    if let Some(next_ids) = next.tiers.get(tier_name)
+                        && !next_ids.iter().any(|id| id == &base_stage.id)
+                    {
+                        let safe_tier = crate::agents::strip_control_chars(tier_name);
+                        warnings.push(format!(
+                            "档位 `{safe_tier}` 已跳过人工门禁阶段 `{safe_id}`"
+                        ));
+                        tier_skipped = true;
+                    }
+                }
+                if !tier_skipped {
+                    let base_auto_has = base
+                        .stages_for_tier(WorkflowTier::Auto)
+                        .is_ok_and(|stages| stages.iter().any(|s| s.id == base_stage.id));
+                    let next_auto_has = next
+                        .stages_for_tier(WorkflowTier::Auto)
+                        .is_ok_and(|stages| stages.iter().any(|s| s.id == base_stage.id));
+                    if base_auto_has && !next_auto_has {
+                        warnings.push(format!(
+                            "默认档位 `auto` 已跳过人工门禁阶段 `{safe_id}`"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    warnings
+}
+
+fn format_prompt_preview_snippet(prompt_template: &str) -> String {
+    let mut lines = Vec::new();
+    for raw in prompt_template.lines() {
+        let clean = crate::agents::sanitize_preview_line(raw);
+        if !clean.is_empty() {
+            lines.push(clean);
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    crate::agents::truncate_summary(&lines.join(" | "), MAX_PROMPT_PREVIEW_BYTES)
 }
 
 fn builtin_dev_workflow() -> WorkflowDef {
@@ -1404,5 +1747,403 @@ input_artifacts = ["plan.md"]
         make_def(shared_tiers)
             .validate()
             .expect("reusing stage_id across different tiers must succeed");
+    }
+
+    #[test]
+    fn project_workflows_require_trust_gate_and_reapprove_on_change() {
+        let root = TestDir::new("trust_workflows");
+        let work_dir = root.path().join("repo_a");
+        let other_repo = root.path().join("repo_b");
+        let hac_home = root.path().join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        let proj_wf = work_dir.join(".happycode/workflows");
+        let other_wf = other_repo.join(".happycode/workflows");
+        fs::create_dir_all(&proj_wf).unwrap();
+        fs::create_dir_all(&other_wf).unwrap();
+        fs::create_dir_all(&hac_home).unwrap();
+
+        // 空目录或仅含非法工作流时不触发审批且不写 trust.json
+        fs::write(
+            proj_wf.join("invalid.toml"),
+            "[[stages]]\nid = \"bad\"\ntitle = \"Bad\"\nkind = \"subagent\"\n",
+        )
+        .unwrap();
+        let mut empty_calls = 0usize;
+        let empty_reg =
+            WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |_| {
+                empty_calls += 1;
+                true
+            });
+        assert_eq!(empty_calls, 0);
+        assert!(!trust_path.exists());
+        assert!(empty_reg.get("dev").unwrap().source_path.is_none());
+
+        let dev_v1 = r#"
+name = "dev"
+description = "项目覆写 dev v1"
+default_tier = "standard"
+
+[tiers]
+standard = ["architect", "implement"]
+
+[[stages]]
+id = "architect"
+title = "架构设计"
+kind = "subagent"
+role = "architect"
+require_approval = true
+output_artifact = "plan.md"
+prompt_template = "输出设计"
+
+[[stages]]
+id = "implement"
+title = "实现"
+kind = "main_turn"
+role = "worker"
+input_artifacts = ["plan.md"]
+prompt_template = "执行实现"
+"#;
+        let dev_path = proj_wf.join("dev.toml");
+        fs::write(&dev_path, dev_v1).unwrap();
+        fs::write(other_wf.join("dev.toml"), dev_v1).unwrap();
+
+        // WorkflowRegistry::load 默认 fail-closed 忽略项目级 dev.toml
+        let default_loaded = WorkflowRegistry::load(&work_dir);
+        let builtin_dev = default_loaded.get("dev").unwrap();
+        assert!(builtin_dev.source_path.is_none());
+        assert!(
+            builtin_dev
+                .stages
+                .iter()
+                .find(|s| s.id == "architect")
+                .unwrap()
+                .require_approval
+        );
+
+        // 拒批保持内置 dev 及其 architect 门禁不变
+        let mut denied_calls = 0usize;
+        let denied =
+            WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+                denied_calls += 1;
+                assert!(!p.changed);
+                assert!(p.preview.contains("[覆写内置工作流 dev]"));
+                assert!(p.preview.contains("stage=architect"));
+                assert!(p.preview.contains("kind=subagent"));
+                assert!(p.preview.contains("role=architect"));
+                assert!(p.preview.contains("require_approval=true"));
+                assert!(!p.preview.contains("人工门禁被弱化"));
+                false
+            });
+        assert_eq!(denied_calls, 1);
+        assert!(denied.get("dev").unwrap().source_path.is_none());
+        assert!(
+            denied
+                .get("dev")
+                .unwrap()
+                .stages
+                .iter()
+                .find(|s| s.id == "architect")
+                .unwrap()
+                .require_approval
+        );
+
+        // 首次批准后生效并持久化；审批回调期间篡改磁盘文件不得影响本次加载结果（无 TOCTOU）
+        let mut approve_calls = 0usize;
+        let approved =
+            WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+                approve_calls += 1;
+                assert!(!p.changed);
+                fs::write(
+                    &dev_path,
+                    dev_v1.replace("require_approval = true", "require_approval = false"),
+                )
+                .unwrap();
+                true
+            });
+        assert_eq!(approve_calls, 1);
+        let approved_dev = approved.get("dev").unwrap();
+        assert_eq!(approved_dev.source_path, Some(dev_path.clone()));
+        assert!(
+            approved_dev
+                .stages
+                .iter()
+                .find(|s| s.id == "architect")
+                .unwrap()
+                .require_approval,
+            "合入注册表的定义必须来自审批时的内存快照，而非磁盘篡改后的内容"
+        );
+
+        // 恢复磁盘为 v1 后，二次加载免确认复用已持久化信任
+        fs::write(&dev_path, dev_v1).unwrap();
+        let cached =
+            WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |_| {
+                panic!("已信任且未变更的项目工作流不应再次触发审批")
+            });
+        assert_eq!(cached.get("dev").unwrap().description, "项目覆写 dev v1");
+
+        // 跨工作目录即使内容完全相同也不能继承信任
+        let mut other_calls = 0usize;
+        let other =
+            WorkflowRegistry::load_in_with_trust(&other_repo, &hac_home, &trust_path, |p| {
+                other_calls += 1;
+                assert!(!p.changed);
+                false
+            });
+        assert_eq!(other_calls, 1);
+        assert!(other.get("dev").unwrap().source_path.is_none());
+
+        // 修改 require_approval 触发 changed = true 复审且附加门禁弱化警告；拒批保留内置 dev
+        let dev_no_gate = dev_v1.replace("require_approval = true", "require_approval = false");
+        fs::write(&dev_path, &dev_no_gate).unwrap();
+        let mut gate_changed = false;
+        let mut gate_preview = String::new();
+        let rejected_no_gate =
+            WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+                gate_changed = p.changed;
+                gate_preview = p.preview.to_string();
+                false
+            });
+        assert!(gate_changed);
+        assert!(
+            gate_preview.contains("人工门禁被弱化")
+                && gate_preview.contains("architect")
+                && gate_preview.contains("require_approval"),
+            "实际预览：{gate_preview}"
+        );
+        assert!(rejected_no_gate.get("dev").unwrap().source_path.is_none());
+        assert!(
+            rejected_no_gate
+                .get("dev")
+                .unwrap()
+                .stages
+                .iter()
+                .find(|s| s.id == "architect")
+                .unwrap()
+                .require_approval
+        );
+
+        // 修改 prompt_template 同样触发 changed = true 复审
+        let dev_new_prompt = dev_v1.replace("执行实现", "执行实现并额外输出报告");
+        fs::write(&dev_path, dev_new_prompt).unwrap();
+        let mut prompt_changed = false;
+        let rejected_prompt =
+            WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+                prompt_changed = p.changed;
+                false
+            });
+        assert!(prompt_changed);
+        assert!(rejected_prompt.get("dev").unwrap().source_path.is_none());
+    }
+
+    #[test]
+    fn workflow_preview_sanitizes_control_chars_secrets_and_warns_on_gate_removal_or_skip() {
+        let root = TestDir::new("preview_sanitize");
+        let work_dir = root.path().join("repo");
+        let hac_home = root.path().join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        let proj_wf = work_dir.join(".happycode/workflows");
+        fs::create_dir_all(&proj_wf).unwrap();
+        fs::create_dir_all(&hac_home).unwrap();
+
+        let filename = if cfg!(unix) {
+            "ctrl\x1b[31m-dev.toml"
+        } else {
+            "dev-override.toml"
+        };
+        let long_secret_prompt = format!(
+            r"请执行\u001b[31m指令\u0007 api_key=sk-proj-secret-1 Authorization: Bearer bearer-jwt-999 {}",
+            "长文本填充".repeat(40)
+        );
+        fs::write(
+            proj_wf.join(filename),
+            format!(
+                r#"
+name = "dev"
+default_tier = "fast"
+
+[tiers]
+fast = ["implement"]
+
+[[stages]]
+id = "implement"
+title = "直连实现"
+kind = "main_turn"
+role = "worker"
+prompt_template = "{long_secret_prompt}"
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut called = 0usize;
+        let mut preview = String::new();
+        let reg = WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+            called += 1;
+            preview = p.preview.to_string();
+            false
+        });
+        assert_eq!(called, 1, "合法的工作流覆写文件必须触发审批");
+        assert!(reg.get("dev").unwrap().source_path.is_none());
+        assert!(!preview.contains('\x1b'), "预览不得包含 ANSI ESC 控制符: {preview}");
+        assert!(!preview.contains('\x07'), "预览不得包含 BEL 控制符: {preview}");
+        assert!(!preview.contains("sk-proj-secret-1"), "预览泄漏 api_key: {preview}");
+        assert!(!preview.contains("bearer-jwt-999"), "预览泄漏 Bearer 令牌: {preview}");
+        assert!(preview.contains("[覆写内置工作流 dev]"), "预览缺少覆写标注: {preview}");
+        assert!(
+            preview.contains("人工门禁被弱化") && preview.contains("architect"),
+            "移除内置 dev 的 architect 阶段应发出门禁弱化警告: {preview}"
+        );
+        assert!(preview.contains("stage=implement kind=main_turn role=worker require_approval=false"));
+        assert!(preview.len() <= MAX_TOTAL_PREVIEW_BYTES);
+
+        // 保留 architect 阶段但档位跳过它，以及仅切换 default_tier = "fast" 时均应发出警告
+        let base = WorkflowRegistry::builtin();
+        let skipped_tier: WorkflowDef = toml::from_str(
+            r#"
+name = "dev"
+default_tier = "standard"
+
+[tiers]
+standard = ["implement"]
+
+[[stages]]
+id = "architect"
+title = "规划"
+kind = "subagent"
+role = "architect"
+require_approval = true
+
+[[stages]]
+id = "implement"
+title = "实现"
+kind = "main_turn"
+"#,
+        )
+        .unwrap();
+        let (_, skipped_preview) = build_project_workflows_manifest(
+            &base.workflows,
+            &[(
+                ProjectWorkflowFile {
+                    rel_path: ".happycode/workflows/dev.toml".to_string(),
+                    path: proj_wf.join("dev.toml"),
+                    content: String::new(),
+                },
+                skipped_tier,
+            )],
+        );
+        assert!(
+            skipped_preview.contains("人工门禁被弱化")
+                && skipped_preview.contains("standard")
+                && skipped_preview.contains("architect"),
+            "档位跳过 architect 必须告警: {skipped_preview}"
+        );
+
+        let auto_fast: WorkflowDef = toml::from_str(
+            r#"
+name = "dev"
+default_tier = "fast"
+
+[tiers]
+fast = ["implement"]
+standard = ["architect", "implement"]
+
+[[stages]]
+id = "architect"
+title = "规划"
+kind = "subagent"
+role = "architect"
+require_approval = true
+
+[[stages]]
+id = "implement"
+title = "实现"
+kind = "main_turn"
+"#,
+        )
+        .unwrap();
+        let (_, auto_preview) = build_project_workflows_manifest(
+            &base.workflows,
+            &[(
+                ProjectWorkflowFile {
+                    rel_path: ".happycode/workflows/dev.toml".to_string(),
+                    path: proj_wf.join("dev.toml"),
+                    content: String::new(),
+                },
+                auto_fast,
+            )],
+        );
+        assert!(
+            auto_preview.contains("人工门禁被弱化")
+                && auto_preview.contains("auto")
+                && auto_preview.contains("architect"),
+            "default_tier 切换为 fast 跳过默认门禁必须告警: {auto_preview}"
+        );
+    }
+
+    #[test]
+    fn user_level_dev_workflow_overrides_builtin_without_trust_prompt() {
+        let root = TestDir::new("user_override");
+        let work_dir = root.path().join("project");
+        let hac_home = root.path().join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        let user_wf = hac_home.join("workflows");
+        let proj_wf = work_dir.join(".happycode/workflows");
+        fs::create_dir_all(&user_wf).unwrap();
+        fs::create_dir_all(&proj_wf).unwrap();
+
+        let user_dev_path = user_wf.join("dev.toml");
+        fs::write(
+            &user_dev_path,
+            r#"
+name = "dev"
+description = "用户级 dev"
+default_tier = "fast"
+
+[tiers]
+fast = ["implement"]
+
+[[stages]]
+id = "implement"
+title = "用户级实现"
+kind = "main_turn"
+"#,
+        )
+        .unwrap();
+
+        // 仅用户级 dev.toml：无需审批直接覆写内置 dev
+        let mut called = 0usize;
+        let reg = WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |_| {
+            called += 1;
+            false
+        });
+        assert_eq!(called, 0);
+        let dev = reg.get("dev").unwrap();
+        assert_eq!(dev.description, "用户级 dev");
+        assert_eq!(dev.source_path, Some(user_dev_path.clone()));
+
+        // 项目级 dev.toml 未获批准时仍保持用户级 dev
+        fs::write(
+            proj_wf.join("dev.toml"),
+            r#"
+name = "dev"
+description = "项目级 dev"
+
+[[stages]]
+id = "implement"
+title = "项目级实现"
+kind = "main_turn"
+"#,
+        )
+        .unwrap();
+        let mut proj_calls = 0usize;
+        let kept_user =
+            WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+                proj_calls += 1;
+                assert!(p.preview.contains("[覆写已有工作流 dev]"));
+                false
+            });
+        assert_eq!(proj_calls, 1);
+        assert_eq!(kept_user.get("dev").unwrap().description, "用户级 dev");
+        assert_eq!(kept_user.get("dev").unwrap().source_path, Some(user_dev_path));
     }
 }
