@@ -1206,7 +1206,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             report_workflow_result(use_color, res);
                         }
                         WorkflowCommand::Resume { run_id } => {
-                            let target = match resolve_workflow_run(&wf_store, run_id.as_deref(), false, is_tty, use_color) {
+                            let target = match resolve_workflow_run(&wf_store, run_id.as_deref(), false, is_tty, screen.cols(), use_color) {
                                 Ok(Some(state)) => state,
                                 Ok(None) => continue,
                                 Err(err) => {
@@ -1268,7 +1268,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                             target,
                             force,
                         } => {
-                            let state = match resolve_workflow_run(&wf_store, run_id.as_deref(), true, is_tty, use_color) {
+                            let state = match resolve_workflow_run(&wf_store, run_id.as_deref(), true, is_tty, screen.cols(), use_color) {
                                 Ok(Some(s)) => s,
                                 Ok(None) => continue,
                                 Err(err) => {
@@ -2164,6 +2164,7 @@ fn resolve_workflow_run(
     run_id: Option<&str>,
     only_failed: bool,
     is_tty: bool,
+    cols: usize,
     use_color: bool,
 ) -> Result<Option<WorkflowRunState>> {
     if let Some(id) = run_id {
@@ -2191,7 +2192,7 @@ fn resolve_workflow_run(
         ui::print_notice(use_color, Notice::Info, hint);
         return Ok(None);
     }
-    if runs.len() == 1 || !is_tty {
+    if runs.len() == 1 {
         return Ok(runs.into_iter().next());
     }
     let items: Vec<(String, String)> = runs
@@ -2209,6 +2210,17 @@ fn resolve_workflow_run(
             )
         })
         .collect();
+    if !is_tty {
+        let heading = if only_failed {
+            "可重试的工作流（用法：/workflow retry <run_id> [unit_or_stage] [--force]）"
+        } else {
+            "待续跑的工作流（用法：/workflow resume <run_id>）"
+        };
+        ui::print_section(use_color, heading);
+        ui::print_rows(use_color, cols, &items);
+        println!();
+        return Ok(None);
+    }
     match select_interactive(
         if only_failed {
             "选择要重试的工作流"
@@ -3942,5 +3954,56 @@ mod tests {
         assert_eq!(agent.active_connection().reasoning_effort.as_deref(), Some("low"));
 
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn resolve_workflow_run_avoids_guessing_when_selector_unavailable() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hac_resolve_wf_test_{nanos}"));
+        let store = WorkflowStore::new(dir.clone());
+
+        let mut failed = WorkflowRunState::new(
+            "wf-failed",
+            "dev",
+            WorkflowTier::Fast,
+            "修复登录",
+            Vec::new(),
+        );
+        failed.status = UnitStatus::Failed;
+        let pending = WorkflowRunState::new(
+            "wf-pending",
+            "dev",
+            WorkflowTier::Standard,
+            "重构配置",
+            Vec::new(),
+        );
+        store.save(&failed).unwrap();
+        store.save(&pending).unwrap();
+
+        // 显式指定 run_id 仍直接加载
+        assert_eq!(
+            resolve_workflow_run(&store, Some("wf-pending"), false, false, 80, false)
+                .unwrap()
+                .map(|r| r.run_id),
+            Some("wf-pending".to_string())
+        );
+        // 唯一匹配候选（仅 1 个失败工作流）仍自动返回
+        assert_eq!(
+            resolve_workflow_run(&store, None, true, false, 80, false)
+                .unwrap()
+                .map(|r| r.run_id),
+            Some("wf-failed".to_string())
+        );
+        // 多个候选且选择器不可用时返回 None，阻止误执行第一项
+        assert!(
+            resolve_workflow_run(&store, None, false, false, 80, false)
+                .unwrap()
+                .is_none()
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
