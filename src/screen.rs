@@ -58,6 +58,7 @@ struct Inner {
 struct Live {
     status: StatusInfo,
     activity: String,
+    retry_countdown: Option<(u32, u32, Instant)>,
     composer: Composer,
     inbox: Inbox,
     started: Instant,
@@ -105,6 +106,7 @@ impl Screen {
         inner.live = Some(Live {
             status,
             activity: activity.to_string(),
+            retry_countdown: None,
             composer: Composer::new(draft),
             inbox: self.inbox(),
             started: Instant::now(),
@@ -143,7 +145,6 @@ impl Screen {
     }
 
     /// 更新底栏实时进度文案（如并行子代理波次、工作流阶段或重试倒计时）并立即重绘
-    #[allow(dead_code)] // 由后续编排层/交互层单元接入
     pub fn set_progress(&self, progress: Option<String>) {
         let normalized = progress.and_then(|text| {
             let trimmed = text.trim();
@@ -154,6 +155,17 @@ impl Screen {
             && live.status.active_progress != normalized
         {
             live.status.active_progress = normalized;
+            inner.repaint(self.use_color);
+        }
+    }
+
+    /// 设置或清除底栏 `LlmRetry` 退避倒计时（随每次 `tick()` 实时刷新剩余秒数）
+    pub fn set_retry_countdown(&self, countdown: Option<(u32, u32, u64)>) {
+        let mut inner = self.lock();
+        if let Some(live) = &mut inner.live {
+            live.retry_countdown = countdown.map(|(attempt, max_attempts, delay_ms)| {
+                (attempt, max_attempts, Instant::now() + Duration::from_millis(delay_ms))
+            });
             inner.repaint(self.use_color);
         }
     }
@@ -365,7 +377,20 @@ impl Live {
         let room = self.size.0.saturating_sub(3);
         // 空间不足时优先保留当前动作
         let hint = if room >= hint.width() + 12 { hint } else { String::new() };
-        let activity = fit(&self.activity, room.saturating_sub(hint.width()));
+        let live_activity = match self.retry_countdown {
+            Some((attempt, max_attempts, deadline)) => {
+                let remain = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64();
+                if remain > 0.0 {
+                    format!("重试 {attempt}/{max_attempts} · {remain:.1}s")
+                } else {
+                    format!("重试 {attempt}/{max_attempts} · 即将发起")
+                }
+            }
+            None => self.activity.clone(),
+        };
+        let activity = fit(&live_activity, room.saturating_sub(hint.width()));
         format!(
             "{} {activity}{}",
             paint(use_color, ACCENT, spinner),
@@ -680,6 +705,7 @@ mod tests {
         Live {
             status: sample_status(AgentMode::Build),
             activity: "正在执行 bash".to_string(),
+            retry_countdown: None,
             composer: Composer::default(),
             inbox: Inbox::default(),
             started: Instant::now(),

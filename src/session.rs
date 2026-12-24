@@ -142,7 +142,6 @@ impl SessionStore {
     }
 
     /// 从给定活跃消息快照克隆创建一个独立新会话（原会话不受影响）
-    #[allow(dead_code)]
     pub fn fork(
         base_dir: PathBuf,
         new_session_id: String,
@@ -358,26 +357,22 @@ impl SessionStore {
     }
 
     /// 子代理完整轨迹目录：`<base_dir>/<session_id>_subagents`
-    #[allow(dead_code)]
     pub fn subagents_dir(&self) -> PathBuf {
         self.base_dir.join(format!("{}_subagents", self.session_id))
     }
 
     /// 自动文件快照目录：`<base_dir>/<session_id>_checkpoints`
-    #[allow(dead_code)]
     pub fn checkpoints_dir(&self) -> PathBuf {
         self.base_dir
             .join(format!("{}_checkpoints", self.session_id))
     }
 
     /// 工作流状态与产物目录：`<base_dir>/<session_id>_workflows`
-    #[allow(dead_code)]
     pub fn workflows_dir(&self) -> PathBuf {
         self.base_dir.join(format!("{}_workflows", self.session_id))
     }
 
     /// 超大工具输出落盘目录：`<base_dir>/<session_id>_outputs`
-    #[allow(dead_code)]
     pub fn outputs_dir(&self) -> PathBuf {
         self.base_dir.join(format!("{}_outputs", self.session_id))
     }
@@ -398,7 +393,6 @@ impl SessionStore {
     }
 
     /// 追加一条回退边界记录到 `.jsonl`（保持严格只追加）
-    #[allow(dead_code)]
     pub fn append_rewind(
         &self,
         keep_messages: usize,

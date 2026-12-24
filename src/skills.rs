@@ -1,7 +1,5 @@
 //! 基础设施层：技能目录发现、索引生成与按需加载。
 
-#![allow(dead_code)]
-
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -96,6 +94,7 @@ impl SkillRegistry {
     }
 
     /// 可测试版本：显式指定 `work_dir`、`hac_home`（如 `~/.happycode`）与 `user_home`（如 `~`）
+    #[cfg(test)]
     pub fn discover_in(work_dir: &Path, hac_home: &Path, user_home: &Path) -> Self {
         Self::discover_in_opt(work_dir, hac_home, Some(user_home))
     }

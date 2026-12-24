@@ -1,5 +1,4 @@
 //! 编排层：多子代理 DAG 波次并行调度、双轨隔离、过程轨迹外置与结构化汇报。
-#![allow(dead_code)]
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
