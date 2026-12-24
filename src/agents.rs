@@ -534,10 +534,36 @@ fn starts_with_unknown_auth_cred(tail: &str) -> bool {
     if !is_cred_byte {
         return false;
     }
-    // 遇到紧接的 key[:=] 赋值（如 `password="pw"`）时留给外层循环单独脱敏，不吞并键名
-    !INLINE_KEY_SEP_RE
-        .find(tail)
-        .is_some_and(|m| m.start() == 0)
+    if let Some(caps) = INLINE_KEY_SEP_RE.captures(tail)
+        && let Some(m) = caps.get(0)
+        && m.start() == 0
+    {
+        let key = &caps["key"];
+        let sep = &caps["sep"];
+        // 敏感键（如 password="pw"）留给外层循环独立脱敏；带空白的 `key: val` 视为普通字段；
+        // 无空白的 `Zm9v==` / `user:pass` / `foo=bar` 仍视为第二段凭据并遮蔽
+        if looks_like_sensitive_key(key) || sep.chars().any(char::is_whitespace) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mask_unknown_auth_second_token(tail: &str) -> Option<(usize, bool)> {
+    if let Some(caps) = INLINE_KEY_SEP_RE.captures(tail)
+        && let Some(m) = caps.get(0)
+        && m.start() == 0
+        && !caps["sep"].chars().any(char::is_whitespace)
+        && !looks_like_sensitive_key(&caps["key"])
+    {
+        let rhs = &tail[m.end()..];
+        if rhs.starts_with("\\\"") || rhs.starts_with('"') || rhs.starts_with('\'') {
+            let (_, consumed, stop_line) = mask_sensitive_atom(rhs)?;
+            return Some((m.end() + consumed, stop_line));
+        }
+    }
+    let (_, consumed, stop_line) = mask_sensitive_atom(tail)?;
+    Some((consumed, stop_line))
 }
 
 fn redact_inline_sensitive_kv(line: &str) -> String {
@@ -598,17 +624,18 @@ fn redact_inline_sensitive_kv(line: &str) -> String {
             continue;
         }
 
-        // 若认证头未使用已知方案名，且紧跟第二段疑似凭据（非 `#` 注释、非 `key[:=]`、非中文叙述），一并保守遮蔽
+        // 若认证头未使用已知方案名，且紧跟第二段疑似凭据（非 `#` 注释、非敏感 `key[:=]`、非普通 `key: val`、非中文叙述），一并保守遮蔽
         if is_auth && !known_scheme {
             let after_first = &line[val_cursor..];
             let ws_len = after_first.len() - after_first.trim_start().len();
             if ws_len > 0 {
                 let second_tail = &after_first[ws_len..];
                 if starts_with_unknown_auth_cred(second_tail)
-                    && let Some((masked, consumed, stop_line)) = mask_sensitive_atom(second_tail)
+                    && let Some((consumed, stop_line)) =
+                        mask_unknown_auth_second_token(second_tail)
                 {
                     out.push_str(&after_first[..ws_len]);
-                    out.push_str(masked);
+                    out.push_str("***");
                     val_cursor += ws_len + consumed;
                     if stop_line {
                         break;
@@ -1978,11 +2005,54 @@ mod tests {
             "带引号认证凭据泄漏: {auth_preview}"
         );
 
-        // 另行验证转义 JSON 与 Bearer 认证
+        // 另行验证转义 JSON、Bearer 认证及无方案第二段凭据边界（base64 填充/冒号/等号/引号/普通字段）
         let escaped = sanitize_preview_line(
             r#"description: "cfg={\"token\":\"esc-tok-1\"} Authorization: Bearer bearer-jwt-999""#,
         );
         assert!(!escaped.contains("esc-tok-1"), "转义 JSON 敏感键泄漏: {escaped}");
         assert!(!escaped.contains("bearer-jwt-999"), "Bearer 令牌泄漏: {escaped}");
+
+        for (raw, expected_contains, forbidden) in [
+            (
+                "Authorization: CustomScheme Zm9v==",
+                "Authorization: *** ***",
+                "Zm9v",
+            ),
+            (
+                "Authorization: CustomScheme user:pass",
+                "Authorization: *** ***",
+                "user:pass",
+            ),
+            (
+                "Authorization: CustomScheme foo=bar",
+                "Authorization: *** ***",
+                "foo=bar",
+            ),
+            (
+                "Authorization: CustomScheme a=\"quoted-param\"",
+                "Authorization: *** ***",
+                "quoted-param",
+            ),
+            (
+                "Authorization: demo-token model: fast",
+                "Authorization: *** model: fast",
+                "demo-token",
+            ),
+            (
+                "Authorization: demo-token password=\"pw-99\"",
+                "Authorization: *** password=\"***\"",
+                "pw-99",
+            ),
+        ] {
+            let sanitized = sanitize_preview_line(raw);
+            assert!(
+                sanitized.contains(expected_contains),
+                "脱敏结果不符合预期：raw={raw:?}, actual={sanitized:?}, expected={expected_contains:?}"
+            );
+            assert!(
+                !sanitized.contains(forbidden),
+                "脱敏泄漏 {forbidden:?}：raw={raw:?}, actual={sanitized:?}"
+            );
+        }
     }
 }
