@@ -50,8 +50,9 @@ const MAX_DISPATCH_REPORT_BYTES: usize = 8 * 1024;
 const MAX_SUBAGENT_HOOK_FEEDBACK_BYTES: usize = 1024;
 /// 钩子反馈事件预览文本最大字节数（UTF-8 安全截断）
 const MAX_HOOK_PREVIEW_BYTES: usize = 120;
-/// 持久化有效对话快照边界的文件名（存于 `CheckpointStore::store_dir()` 下）
+/// 持久化有效对话快照边界的文件名与锁文件（存于 `CheckpointStore::store_dir()` 下）
 const CHAT_BINDINGS_FILE: &str = "chat_bindings.json";
+const CHAT_BINDINGS_LOCK_FILE: &str = "chat_bindings.lock";
 
 static BINDINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -582,9 +583,9 @@ impl<C: LlmClient> Agent<C> {
         if let Some(keep_settled) = message_index {
             self.history
                 .rewind_to(keep_settled, Some(checkpoint_id.to_string()))?;
-            self.chat_checkpoint_indices
-                .retain(|_, &mut idx| idx <= keep_settled);
-            self.persist_chat_bindings();
+            self.update_chat_bindings(|bindings| {
+                bindings.retain(|_, &mut idx| idx <= keep_settled);
+            });
             self.last_usage = None;
             if self.history.settled_len() == 0 {
                 self.last_sent_mode = None;
@@ -1633,21 +1634,32 @@ impl<C: LlmClient> Agent<C> {
         effective != AgentIsolation::ReadOnly
     }
 
-    fn persist_chat_bindings(&self) {
-        let Some(store_dir) = &self.checkpoints_store_dir else {
+    fn update_chat_bindings(&mut self, mut op: impl FnMut(&mut HashMap<String, usize>)) {
+        let Some(store_dir) = self.checkpoints_store_dir.clone() else {
+            op(&mut self.chat_checkpoint_indices);
             return;
         };
-        if let Err(err) =
-            write_chat_bindings_atomic(store_dir, &self.session_id, &self.chat_checkpoint_indices)
-        {
-            let path = store_dir.join(CHAT_BINDINGS_FILE);
-            let _ = fs::remove_file(&path);
-            tracing::warn!(
-                session_id = %self.session_id,
-                path = %path.display(),
-                error = %err,
-                "持久化对话快照绑定失败，已清理旧绑定文件以防恢复错位"
-            );
+        let res = with_bindings_lock(&store_dir, || {
+            let mut latest = load_chat_bindings_raw(&store_dir, &self.session_id)?;
+            op(&mut latest);
+            write_chat_bindings_atomic_unlocked(&store_dir, &self.session_id, &latest)?;
+            Ok(latest)
+        });
+        match res {
+            Ok(merged) => {
+                self.chat_checkpoint_indices = merged;
+            }
+            Err(err) => {
+                op(&mut self.chat_checkpoint_indices);
+                let path = store_dir.join(CHAT_BINDINGS_FILE);
+                let _ = fs::remove_file(&path);
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    path = %path.display(),
+                    error = %err,
+                    "跨进程锁内更新对话快照绑定失败，已清理旧绑定文件以防恢复错位"
+                );
+            }
         }
     }
 
@@ -1673,9 +1685,10 @@ impl<C: LlmClient> Agent<C> {
         match capture_res {
             Ok(summary) => {
                 if let Some(chat_idx) = turn_settled_len {
-                    self.chat_checkpoint_indices
-                        .insert(summary.id.clone(), chat_idx);
-                    self.persist_chat_bindings();
+                    let cp_id = summary.id.clone();
+                    self.update_chat_bindings(|bindings| {
+                        bindings.insert(cp_id.clone(), chat_idx);
+                    });
                 }
                 *turn_pre_edit_captured = true;
                 tracing::debug!(
@@ -2864,26 +2877,16 @@ impl<C: LlmClient> Agent<C> {
         turn_settled_len: Option<&mut Option<usize>>,
         max_cut_index: Option<usize>,
     ) -> Result<Option<CompactionResult>> {
-        let Some(plan) = compact::prepare_compaction(
+        let Some(plan) = compact::prepare_compaction_up_to(
             self.history.messages(),
             compact::KEEP_RECENT_TOKENS,
             manual,
             focus,
             self.history.paste_refs(),
+            max_cut_index,
         ) else {
             return Ok(None);
         };
-        if let Some(limit) = max_cut_index
-            && plan.cut_index > limit
-        {
-            tracing::warn!(
-                session_id = %self.session_id,
-                cut_index = plan.cut_index,
-                max_cut_index = limit,
-                "压缩切点将越过当前未完成首步的起始边界，跳过压缩以保持可回退性"
-            );
-            return Ok(None);
-        }
 
         let outcome = self
             .client
@@ -2905,15 +2908,17 @@ impl<C: LlmClient> Agent<C> {
         );
         self.last_usage = None;
 
-        // 同步重映射跨压缩边界的快照与当前轮次起始位置；已被摘要吸收的绑定立即失效并落盘
-        let mut remapped_checkpoints = HashMap::new();
-        for (cp_id, old_idx) in self.chat_checkpoint_indices.drain() {
-            if let Some(new_idx) = remap_settled_index(old_idx, plan.cut_index) {
-                remapped_checkpoints.insert(cp_id, new_idx);
-            }
-        }
-        self.chat_checkpoint_indices = remapped_checkpoints;
-        self.persist_chat_bindings();
+        // 在跨进程文件锁内基于最新绑定表重映射并落盘，避免并发实例整表覆盖丢失绑定
+        let cut_index = plan.cut_index;
+        self.update_chat_bindings(|bindings| {
+            let remapped: HashMap<String, usize> = bindings
+                .drain()
+                .filter_map(|(cp_id, old_idx)| {
+                    remap_settled_index(old_idx, cut_index).map(|new_idx| (cp_id, new_idx))
+                })
+                .collect();
+            *bindings = remapped;
+        });
         if let Some(slot) = turn_settled_len {
             *slot = slot.and_then(|old| remap_settled_index(old, plan.cut_index));
         }
@@ -2954,9 +2959,9 @@ impl<C: LlmClient> Agent<C> {
                 );
                 self.history.truncate_to(turn_checkpoint);
             }
-            self.chat_checkpoint_indices
-                .retain(|_, &mut idx| idx <= keep_settled);
-            self.persist_chat_bindings();
+            self.update_chat_bindings(|bindings| {
+                bindings.retain(|_, &mut idx| idx <= keep_settled);
+            });
         } else {
             self.history.truncate_to(turn_checkpoint);
         }
@@ -3068,42 +3073,68 @@ fn is_chat_checkpoint_trigger(trigger: CheckpointTrigger) -> bool {
     matches!(trigger, CheckpointTrigger::TurnPreEdit | CheckpointTrigger::Manual)
 }
 
+fn with_bindings_lock<T>(store_dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let lock_path = store_dir.join(CHAT_BINDINGS_LOCK_FILE);
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts.open(&lock_path)?;
+    lock_file.lock()?;
+    let res = f();
+    let _ = lock_file.unlock();
+    res
+}
+
+fn load_chat_bindings_raw(store_dir: &Path, session_id: &str) -> Result<HashMap<String, usize>> {
+    let path = store_dir.join(CHAT_BINDINGS_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let parsed: PersistedChatBindings = serde_json::from_str(&raw)?;
+    if parsed.session_id != session_id {
+        bail!(
+            "对话快照绑定会话 ID 不匹配（期望 `{session_id}`，实际 `{}`）",
+            parsed.session_id
+        );
+    }
+    Ok(parsed.bindings.into_iter().collect())
+}
+
 fn load_chat_bindings(
     store_dir: &Path,
     session_id: &str,
     cp: &CheckpointStore,
     settled_len: usize,
 ) -> HashMap<String, usize> {
-    let path = store_dir.join(CHAT_BINDINGS_FILE);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return HashMap::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<PersistedChatBindings>(&raw) else {
-        tracing::warn!(path = %path.display(), "解析对话快照绑定文件失败，已忽略");
-        return HashMap::new();
-    };
-    if parsed.session_id != session_id {
-        tracing::warn!(
-            path = %path.display(),
-            expected = %session_id,
-            found = %parsed.session_id,
-            "对话快照绑定会话 ID 不匹配，已忽略"
-        );
-        return HashMap::new();
+    let bindings = with_bindings_lock(store_dir, || load_chat_bindings_raw(store_dir, session_id));
+    match bindings {
+        Ok(map) => map
+            .into_iter()
+            .filter(|(id, idx)| {
+                *idx <= settled_len
+                    && cp
+                        .get(id)
+                        .is_some_and(|record| is_chat_checkpoint_trigger(record.trigger))
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(
+                store_dir = %store_dir.display(),
+                error = %err,
+                "读取对话快照绑定文件失败，已忽略"
+            );
+            HashMap::new()
+        }
     }
-    parsed
-        .bindings
-        .into_iter()
-        .filter(|(id, idx)| {
-            *idx <= settled_len
-                && cp
-                    .get(id)
-                    .is_some_and(|record| is_chat_checkpoint_trigger(record.trigger))
-        })
-        .collect()
 }
 
-fn write_chat_bindings_atomic(
+fn write_chat_bindings_atomic_unlocked(
     store_dir: &Path,
     session_id: &str,
     bindings: &HashMap<String, usize>,
@@ -6414,6 +6445,257 @@ for line in sys.stdin:
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(archive_files.len(), 1, "只允许落盘 1 份归档: {archive_files:?}");
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_step_large_paste_with_followup_compacts_prior_history_and_rolls_back_on_second_failure()
+    {
+        let base = make_temp_dir("ctx_large_paste_fu");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&base).unwrap();
+        let large_paste = format!("LARGE_PASTE_START\n{}", "x".repeat(70_000));
+
+        struct LargePasteMock {
+            calls: AtomicUsize,
+            once_calls: AtomicUsize,
+            fail_twice: bool,
+        }
+        impl LlmClient for LargePasteMock {
+            async fn chat_stream(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+            async fn chat_stream_for(
+                &self,
+                _session_id: &str,
+                _target: Option<&LlmTarget>,
+                messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+                _on_retry: &mut (impl FnMut(RetryNotice<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Err(ContextLengthExceeded("overflow".into()).into());
+                }
+                // 第二次请求必须完整保留大粘贴与短追加消息
+                assert!(messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("LARGE_PASTE_START"))
+                }));
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m.content.as_deref() == Some("短追加"))
+                );
+                if self.fail_twice {
+                    return Err(ContextLengthExceeded("still overflow".into()).into());
+                }
+                text_reply("压缩旧历史后重试成功")
+            }
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                self.once_calls.fetch_add(1, Ordering::SeqCst);
+                text_reply("旧历史摘要")
+            }
+        }
+
+        // 1) 成功重试：压缩 [u0, a0]，完整保留超过 16k token 的 u1 和短追加 u2
+        let store1 =
+            SessionStore::create(sessions_dir.clone(), "sess_lp_ok".into(), &base, "mock").unwrap();
+        let restored1 = vec![Message::user("旧问题"), Message::assistant("旧回答")];
+        for m in &restored1 {
+            store1.append_message(m).unwrap();
+        }
+        let inbox1 = Inbox::default();
+        inbox1.push("短追加".into(), Some("短追加".into()));
+        let mut agent1 = Agent::new(
+            LargePasteMock {
+                calls: AtomicUsize::new(0),
+                once_calls: AtomicUsize::new(0),
+                fail_twice: false,
+            },
+            ToolBox::new(base.clone()).unwrap(),
+            AgentOptions::default(),
+            Some(store1),
+            restored1,
+        );
+        agent1.set_inbox(inbox1);
+        agent1
+            .run_turn(
+                &large_paste,
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent1.client.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(agent1.client.once_calls.load(Ordering::SeqCst), 1);
+
+        // 2) 二次超限：必须撤销 u1 和 u2，重放仅保留 [summary, ack]
+        let store2 =
+            SessionStore::create(sessions_dir.clone(), "sess_lp_fail".into(), &base, "mock")
+                .unwrap();
+        let restored2 = vec![Message::user("旧问题"), Message::assistant("旧回答")];
+        for m in &restored2 {
+            store2.append_message(m).unwrap();
+        }
+        let inbox2 = Inbox::default();
+        inbox2.push("短追加".into(), Some("短追加".into()));
+        let mut agent2 = Agent::new(
+            LargePasteMock {
+                calls: AtomicUsize::new(0),
+                once_calls: AtomicUsize::new(0),
+                fail_twice: true,
+            },
+            ToolBox::new(base.clone()).unwrap(),
+            AgentOptions::default(),
+            Some(store2),
+            restored2,
+        );
+        agent2.set_inbox(inbox2);
+        let err = agent2
+            .run_turn(
+                &large_paste,
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_context_length_exceeded(&err));
+        assert_eq!(agent2.client.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(agent2.client.once_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(agent2.settled_len(), 2);
+        let (_, _, replayed2) =
+            SessionStore::open_existing(sessions_dir, "sess_lp_fail").unwrap();
+        assert_eq!(replayed2.len(), 2);
+        assert!(compact::is_compaction_summary(&replayed2[0]));
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_resumed_instances_preserve_all_chat_checkpoint_bindings() {
+        let base = make_temp_dir("cp_concurrent_bindings");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a.txt"), "init\n").unwrap();
+
+        let seed_store =
+            SessionStore::create(sessions_dir.clone(), "sess_shared".into(), &work, "mock").unwrap();
+        let seed_msgs = vec![Message::user("u0"), Message::assistant("a0")];
+        for m in &seed_msgs {
+            seed_store.append_message(m).unwrap();
+        }
+        drop(seed_store);
+
+        let (store_a, _, restored_a) =
+            SessionStore::open_existing(sessions_dir.clone(), "sess_shared").unwrap();
+        let cp_a = CheckpointStore::open(work.clone(), store_a.checkpoints_dir()).unwrap();
+        let mut agent_a = Agent::new(
+            MockLlm::with_stream(vec![
+                tool_calls_reply(vec![(
+                    "wa",
+                    "write_file",
+                    r#"{"path":"a.txt","content":"from_a\n"}"#,
+                )]),
+                text_reply("a done"),
+            ]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_a),
+                ..AgentOptions::default()
+            },
+            Some(store_a),
+            restored_a,
+        );
+
+        let (store_b, _, restored_b) =
+            SessionStore::open_existing(sessions_dir.clone(), "sess_shared").unwrap();
+        let cp_b = CheckpointStore::open(work.clone(), store_b.checkpoints_dir()).unwrap();
+        let mut agent_b = Agent::new(
+            MockLlm::with_stream(vec![
+                tool_calls_reply(vec![(
+                    "wb",
+                    "write_file",
+                    r#"{"path":"b.txt","content":"from_b\n"}"#,
+                )]),
+                text_reply("b done"),
+            ]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_b),
+                ..AgentOptions::default()
+            },
+            Some(store_b),
+            restored_b,
+        );
+
+        let mut cp_id_a = String::new();
+        agent_a
+            .run_turn(
+                "instance A edit",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        cp_id_a = id.to_string();
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+
+        let mut cp_id_b = String::new();
+        agent_b
+            .run_turn(
+                "instance B edit",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        cp_id_b = id.to_string();
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert_ne!(cp_id_a, cp_id_b);
+
+        // 第三个恢复实例必须同时看到 A 和 B 创建的两个快照绑定（不得被整表覆盖丢失）
+        let (store_c, _, restored_c) =
+            SessionStore::open_existing(sessions_dir, "sess_shared").unwrap();
+        let cp_c = CheckpointStore::open(work.clone(), store_c.checkpoints_dir()).unwrap();
+        let agent_c = Agent::new(
+            MockLlm::with_stream(vec![]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_c),
+                ..AgentOptions::default()
+            },
+            Some(store_c),
+            restored_c,
+        );
+        let listed: Vec<String> = agent_c.list_checkpoints().into_iter().map(|c| c.id).collect();
+        assert!(listed.contains(&cp_id_a), "丢失了实例 A 的快照绑定: {listed:?}");
+        assert!(listed.contains(&cp_id_b), "丢失了实例 B 的快照绑定: {listed:?}");
 
         fs::remove_dir_all(base).unwrap();
     }

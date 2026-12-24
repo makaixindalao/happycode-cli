@@ -185,50 +185,12 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             config.reasoning_effort = None;
         }
     }
-    let (store, restored_messages, resumed_notice, reuse_checkpoints) = match cli.resume.as_deref() {
-        Some("latest") => {
-            match SessionStore::find_latest_session_id(&sessions_dir, Some(tools.root()))? {
-                Some(id) => {
-                    let (store, meta, msgs) =
-                        SessionStore::open_existing(sessions_dir.clone(), &id)?;
-                    let same_dir = same_work_dir(&meta.work_dir, tools.root());
-                    let count = msgs.len();
-                    (
-                        store,
-                        msgs,
-                        Some(format!("已恢复最近会话 {id}（{count} 条活跃消息）")),
-                        same_dir,
-                    )
-                }
-                None => bail!(
-                    "当前目录 {} 下暂无可恢复的历史会话，请先不带 --resume 启动一次会话。",
-                    tools.root().display()
-                ),
-            }
-        }
-        Some(target_id) => {
-            let (store, meta, msgs) =
-                SessionStore::open_existing(sessions_dir.clone(), target_id)?;
-            let same_dir = same_work_dir(&meta.work_dir, tools.root());
-            let count = msgs.len();
-            let notice = if same_dir {
-                format!("已恢复会话 {target_id}（{count} 条活跃消息）")
-            } else {
-                format!(
-                    "已恢复会话 {target_id}（{count} 条活跃消息）；原工作目录 {} 与当前 {} 不一致，已禁用复用旧文件快照",
-                    meta.work_dir,
-                    tools.root().display()
-                )
-            };
-            (store, msgs, Some(notice), same_dir)
-        }
-        None => {
-            let id = generate_session_id();
-            let store =
-                SessionStore::create(sessions_dir.clone(), id, tools.root(), &config.model)?;
-            (store, Vec::new(), None, true)
-        }
-    };
+    let (store, restored_messages, resumed_notice) = resolve_resume_session(
+        cli.resume.as_deref(),
+        &sessions_dir,
+        tools.root(),
+        &config.model,
+    )?;
 
     let work_dir = tools.root().to_path_buf();
     tracing::info!(
@@ -239,14 +201,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         mode = initial_mode.as_str(),
         "hac 会话已就绪"
     );
-    let options = build_agent_options(
-        &config,
-        tools.root(),
-        &store,
-        model_limits,
-        initial_mode,
-        reuse_checkpoints,
-    );
+    let options = build_agent_options(&config, tools.root(), &store, model_limits, initial_mode);
 
     let active_model_label = config.model.clone();
 
@@ -988,13 +943,65 @@ fn same_work_dir(stored: &str, current: &Path) -> bool {
     }
 }
 
+fn resolve_resume_session(
+    resume: Option<&str>,
+    sessions_dir: &Path,
+    work_dir: &Path,
+    model: &str,
+) -> Result<(SessionStore, Vec<crate::llm::Message>, Option<String>)> {
+    match resume {
+        Some("latest") => match SessionStore::find_latest_session_id(sessions_dir, Some(work_dir))?
+        {
+            Some(id) => open_or_fork_session(sessions_dir, &id, work_dir, model),
+            None => bail!(
+                "当前目录 {} 下暂无可恢复的历史会话，请先不带 --resume 启动一次会话。",
+                work_dir.display()
+            ),
+        },
+        Some(target_id) => open_or_fork_session(sessions_dir, target_id, work_dir, model),
+        None => {
+            let id = generate_session_id();
+            let store = SessionStore::create(sessions_dir.to_path_buf(), id, work_dir, model)?;
+            Ok((store, Vec::new(), None))
+        }
+    }
+}
+
+fn open_or_fork_session(
+    sessions_dir: &Path,
+    target_id: &str,
+    work_dir: &Path,
+    model: &str,
+) -> Result<(SessionStore, Vec<crate::llm::Message>, Option<String>)> {
+    let (store, meta, msgs) = SessionStore::open_existing(sessions_dir.to_path_buf(), target_id)?;
+    let count = msgs.len();
+    if same_work_dir(&meta.work_dir, work_dir) {
+        return Ok((
+            store,
+            msgs,
+            Some(format!("已恢复会话 {target_id}（{count} 条活跃消息）")),
+        ));
+    }
+
+    // 跨目录恢复时隔离会话日志与快照：fork 到当前工作区的新会话，保护原会话历史与绑定表不被污染，
+    // 同时保持当前会话及后续 /clear 的自动快照保护能力。
+    let new_id = generate_session_id();
+    let forked =
+        SessionStore::fork(sessions_dir.to_path_buf(), new_id.clone(), work_dir, model, &msgs)?;
+    let notice = format!(
+        "原会话 {target_id} 属于 {}，与当前目录 {} 不一致；已 fork 为新会话 {new_id}（{count} 条活跃消息），并启用独立文件快照",
+        meta.work_dir,
+        work_dir.display()
+    );
+    Ok((forked, msgs, Some(notice)))
+}
+
 fn build_agent_options(
     config: &Config,
     work_dir: &Path,
     store: &SessionStore,
     model_limits: ModelLimits,
     mode: AgentMode,
-    reuse_checkpoints: bool,
 ) -> AgentOptions {
     let skills = SkillRegistry::discover(work_dir);
     for notice in &skills.notices {
@@ -1003,25 +1010,16 @@ fn build_agent_options(
     let mcp = McpManager::new(config.mcp.clone(), work_dir.to_path_buf());
     let hooks = HookRunner::new(&config.hooks, work_dir);
     let roles = AgentRoleRegistry::load(work_dir);
-    let checkpoints = if reuse_checkpoints {
-        match CheckpointStore::open(work_dir.to_path_buf(), store.checkpoints_dir()) {
-            Ok(cp) => Some(cp),
-            Err(err) => {
-                tracing::warn!(
-                    session_id = %store.session_id(),
-                    error = %err,
-                    "初始化会话 Checkpoint 存储失败，将禁用自动快照"
-                );
-                None
-            }
+    let checkpoints = match CheckpointStore::open(work_dir.to_path_buf(), store.checkpoints_dir()) {
+        Ok(cp) => Some(cp),
+        Err(err) => {
+            tracing::warn!(
+                session_id = %store.session_id(),
+                error = %err,
+                "初始化会话 Checkpoint 存储失败，将禁用自动快照"
+            );
+            None
         }
-    } else {
-        tracing::warn!(
-            session_id = %store.session_id(),
-            current_dir = %work_dir.display(),
-            "会话工作目录与当前目录不一致，拒绝复用原会话文件快照存储"
-        );
-        None
     };
     let worktrees_dir = default_home_dir()
         .join("worktrees")
@@ -1259,5 +1257,58 @@ mod tests {
             assert_eq!(now(local), None, "{local}");
         }
         assert_eq!(deliverable_prompt("顺便", SendMode::Queue, &commands), None);
+    }
+
+    #[test]
+    fn cross_dir_resume_forks_with_isolated_checkpoints_and_preserves_origin() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_resume_fork_{nanos}"));
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        let sessions_dir = base.join("sessions");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let store_a =
+            SessionStore::create(sessions_dir.clone(), "sess_a".into(), &dir_a, "mock").unwrap();
+        store_a
+            .append_message(&crate::llm::Message::user("hello from A"))
+            .unwrap();
+        store_a
+            .append_message(&crate::llm::Message::assistant("reply in A"))
+            .unwrap();
+        let raw_a_before = std::fs::read_to_string(store_a.file_path()).unwrap();
+
+        // 从 dir_b 恢复 dir_a 的会话应 fork 为独立新会话，并启用 dir_b 独立 CheckpointStore
+        let (store_b, msgs_b, notice) =
+            resolve_resume_session(Some("sess_a"), &sessions_dir, &dir_b, "mock").unwrap();
+        assert_ne!(store_b.session_id(), "sess_a");
+        assert_eq!(msgs_b.len(), 2);
+        assert!(notice.unwrap().contains("fork"));
+
+        let opts_b = build_agent_options(
+            &Config::default(),
+            &dir_b,
+            &store_b,
+            DEFAULT_LIMITS,
+            AgentMode::Build,
+        );
+        assert!(opts_b.checkpoints.is_some());
+        store_b
+            .append_message(&crate::llm::Message::user("only in B"))
+            .unwrap();
+
+        // 原会话 A 完全未被 B 改动，再次从 dir_a 恢复仍打开原会话
+        let raw_a_after = std::fs::read_to_string(store_a.file_path()).unwrap();
+        assert_eq!(raw_a_before, raw_a_after);
+        let (store_a_again, msgs_a_again, _) =
+            resolve_resume_session(Some("sess_a"), &sessions_dir, &dir_a, "mock").unwrap();
+        assert_eq!(store_a_again.session_id(), "sess_a");
+        assert_eq!(msgs_a_again.len(), 2);
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
