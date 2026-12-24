@@ -205,6 +205,7 @@ impl ToolBox {
     }
 
     /// 返回严格只读的工具清单（供 `research` 子代理使用，绝不暴露写入或命令工具）
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn read_only_definitions(&self, permissions: &PermissionEngine) -> Vec<ToolDefinition> {
         self.read_only_tool_defs()
             .into_iter()
@@ -599,6 +600,27 @@ impl ToolBox {
         }
     }
 
+    /// 同步执行纯只读无副作用本地工具（供 `tokio::task::spawn_blocking` 并发调用，不阻塞异步运行时）
+    pub fn execute_sync_read(
+        &self,
+        name: &str,
+        arguments_json: &str,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let result = match name {
+            "list_dir" => self.exec_list_dir(arguments_json),
+            "read_file" => self.exec_read_file(arguments_json),
+            "find_files" => self.exec_find_files(arguments_json, cancel),
+            "grep" => self.exec_grep(arguments_json, cancel),
+            "bg_status" => self.exec_bg_status(arguments_json),
+            _ => return None,
+        };
+        Some(match result {
+            Ok(output) => output,
+            Err(err) => format!("Error: {err}"),
+        })
+    }
+
     /// 执行工具。失败时返回可读的 "Error: ..." 字符串给模型，让模型自我纠错，而不直接崩溃。
     pub async fn execute(
         &self,
@@ -606,12 +628,10 @@ impl ToolBox {
         arguments_json: &str,
         cancel: &CancellationToken,
     ) -> String {
+        if let Some(output) = self.execute_sync_read(name, arguments_json, cancel) {
+            return output;
+        }
         let result = match name {
-            "list_dir" => self.exec_list_dir(arguments_json),
-            "read_file" => self.exec_read_file(arguments_json),
-            "find_files" => self.exec_find_files(arguments_json, cancel),
-            "grep" => self.exec_grep(arguments_json, cancel),
-            "bg_status" => self.exec_bg_status(arguments_json),
             "write_file" => self.exec_write_file(arguments_json),
             "edit_file" => self.exec_edit_file(arguments_json),
             "bash" => self.exec_bash(arguments_json, cancel).await,
@@ -627,6 +647,7 @@ impl ToolBox {
     }
 
     /// 按权限策略执行非交互工具调用（用于子代理与单元测试）：`Allow` 执行，`Ask` / `Deny` 均拦截
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn execute_with_policy(
         &self,
         name: &str,
@@ -762,6 +783,7 @@ impl ToolBox {
 }
 
 /// 返回子代理派发工具（`spawn_subagent`）的 Schema，按当前模式与权限规则动态收敛角色枚举
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn subagent_tool_definition(
     mode: AgentMode,
     permissions: &PermissionEngine,
