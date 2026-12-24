@@ -885,6 +885,16 @@ impl<C: LlmClient> Agent<C> {
         self.client.set_reasoning_effort(effort);
     }
 
+    /// 运行时调整指定模型别名/预设的思考等级：
+    /// 同步更新 `Agent` 持有的 `config` 副本中对应预设（或通用默认）、`active_connection` 与客户端目标，
+    /// 保证后续 `subagent_env()` 解析同一显式预设时立即生效，且不影响其他显式预设。
+    pub fn set_reasoning_effort_for(&mut self, model_name: &str, effort: Option<String>) {
+        let mut updated = (*self.config).clone();
+        updated.set_effort(model_name, effort.clone());
+        self.config = Arc::new(updated);
+        self.set_reasoning_effort(effort);
+    }
+
     pub fn estimated_context_tokens(&self) -> u64 {
         let estimated = compact::estimate_messages_tokens(self.history.messages());
         self.last_usage
@@ -5862,6 +5872,123 @@ for line in sys.stdin:
 
         let _ = fs::remove_dir_all(agent.subagents_dir());
         let _ = fs::remove_dir_all(agent2.subagents_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_effort_update_syncs_explicit_preset_in_subagent_env_without_affecting_others() {
+        let dir = make_temp_dir("effort_sync");
+        let mut cfg = Config {
+            base_url: "https://api.example/v1".to_string(),
+            api_key: "sk-top".to_string(),
+            model: "pro-model".to_string(),
+            model_name: "pro".to_string(),
+            preferred_effort: Some("medium".to_string()),
+            reasoning_effort: Some("high".to_string()),
+            work_dir: dir.clone(),
+            ..Config::default()
+        };
+        cfg.models.insert(
+            "pro".to_string(),
+            crate::config::ModelProfile {
+                alias: "pro".to_string(),
+                model: "pro-model".to_string(),
+                base_url: "https://pro.example/v1".to_string(),
+                api_key: "sk-pro".to_string(),
+                context_window: 128_000,
+                reasoning_effort: Some("high".to_string()),
+            },
+        );
+        cfg.presets_with_effort.insert("pro".to_string());
+        cfg.models.insert(
+            "reviewer".to_string(),
+            crate::config::ModelProfile {
+                alias: "reviewer".to_string(),
+                model: "reviewer-model".to_string(),
+                base_url: "https://rev.example/v1".to_string(),
+                api_key: "sk-rev".to_string(),
+                context_window: 128_000,
+                reasoning_effort: Some("max".to_string()),
+            },
+        );
+        cfg.presets_with_effort.insert("reviewer".to_string());
+        cfg.models.insert(
+            "inherit".to_string(),
+            crate::config::ModelProfile {
+                alias: "inherit".to_string(),
+                model: "inherit-model".to_string(),
+                base_url: "https://inherit.example/v1".to_string(),
+                api_key: "sk-inherit".to_string(),
+                context_window: 128_000,
+                reasoning_effort: Some("medium".to_string()),
+            },
+        );
+
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let opts = AgentOptions {
+            mode: AgentMode::Build,
+            config: Arc::new(cfg),
+            active_connection: Connection {
+                base_url: "https://pro.example/v1".to_string(),
+                api_key: "sk-pro".to_string(),
+                model: "pro-model".to_string(),
+                reasoning_effort: Some("high".to_string()),
+            },
+            ..AgentOptions::default()
+        };
+        let mut agent = Agent::new(MockLlm::with_stream(vec![]), tools, opts, None, Vec::new());
+
+        // 运行期 /effort 将当前显式预设 pro 从 high 改为 low
+        agent.set_reasoning_effort_for("pro", Some("low".to_string()));
+        let env = agent.subagent_env();
+        assert_eq!(env.active_connection.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(
+            env.config
+                .resolve_model_target("pro", &env.active_connection)
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("low")
+        );
+        // 其他显式预设不受影响
+        assert_eq!(
+            env.config
+                .resolve_model_target("reviewer", &env.active_connection)
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("max")
+        );
+        // 未显式指定思考等级的预设承接 active_connection.reasoning_effort
+        assert_eq!(
+            env.config
+                .resolve_model_target("inherit", &env.active_connection)
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("low")
+        );
+
+        // 将显式预设设为 default (None) 时，不会回退到 preferred_effort，且 reviewer 仍为 max
+        agent.set_reasoning_effort_for("pro", None);
+        let env2 = agent.subagent_env();
+        assert_eq!(
+            env2.config
+                .resolve_model_target("pro", &env2.active_connection)
+                .unwrap()
+                .reasoning_effort,
+            None
+        );
+        assert_eq!(
+            env2.config
+                .resolve_model_target("reviewer", &env2.active_connection)
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("max")
+        );
+
+        let _ = fs::remove_dir_all(agent.subagents_dir());
         fs::remove_dir_all(dir).unwrap();
     }
 
