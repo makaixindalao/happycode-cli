@@ -74,7 +74,7 @@ impl TrustStore {
             return Ok(TrustStatus::Trusted);
         }
         let fingerprint = sha256_hex(raw.as_bytes());
-        let key = config_scope_key(work_dir, config_path);
+        let key = config_scope_key(work_dir, config_path)?;
         Ok(self.check_entry(key, &fingerprint, || hide_keys(raw)))
     }
 
@@ -85,12 +85,13 @@ impl TrustStore {
         config_path: &Path,
         raw: &str,
     ) -> Result<()> {
-        let key = config_scope_key(work_dir, config_path);
+        let key = config_scope_key(work_dir, config_path)?;
         let fingerprint = sha256_hex(raw.as_bytes());
         self.approve_entry(key, fingerprint)
     }
 
-    /// 按 `(canonical_work_dir, resource_kind)` 复合键检查通用项目资源（如 `.happycode/agents/*.md`）信任状态
+    /// 按 `(canonical_work_dir, resource_kind)` 复合键检查通用项目资源（如 `.happycode/agents/*.md`）信任状态。
+    /// 若 `work_dir` 无法规范化则 fail-closed 返回 `NeedsApproval`，绝不回退或复用其他记录。
     #[allow(dead_code)]
     pub fn check_scoped_resource(
         &self,
@@ -99,7 +100,13 @@ impl TrustStore {
         fingerprint: &str,
         preview: &str,
     ) -> TrustStatus {
-        let key = scoped_resource_key(work_dir, resource_kind);
+        let Ok(key) = scoped_resource_key(work_dir, resource_kind) else {
+            return TrustStatus::NeedsApproval {
+                changed: false,
+                preview: preview.to_string(),
+                fingerprint: fingerprint.to_string(),
+            };
+        };
         self.check_entry(key, fingerprint, || preview.to_string())
     }
 
@@ -111,7 +118,7 @@ impl TrustStore {
         resource_kind: &str,
         fingerprint: &str,
     ) -> Result<()> {
-        let key = scoped_resource_key(work_dir, resource_kind);
+        let key = scoped_resource_key(work_dir, resource_kind)?;
         self.approve_entry(key, fingerprint.to_string())
     }
 
@@ -422,21 +429,70 @@ fn looks_like_secret_key(name: &str) -> bool {
         .any(|seg| matches!(seg, "key" | "pass" | "pwd" | "auth" | "authorization" | "bearer" | "cookie" | "jwt" | "pat" | "dsn" | "sig" | "signature"))
 }
 
-fn config_scope_key(work_dir: &Path, config_path: &Path) -> String {
-    serde_json::to_string(&("config", canonical_key(work_dir), canonical_key(config_path)))
-        .expect("序列化配置信任作用域键不应失败")
+fn config_scope_key(work_dir: &Path, config_path: &Path) -> Result<String> {
+    let work_key = canonical_key(work_dir)?;
+    let cfg_key = canonical_key(config_path)?;
+    serde_json::to_string(&("config", work_key, cfg_key)).context("序列化配置信任作用域键失败")
 }
 
-fn scoped_resource_key(work_dir: &Path, resource_kind: &str) -> String {
-    serde_json::to_string(&("resource", canonical_key(work_dir), resource_kind))
-        .expect("序列化资源信任作用域键不应失败")
+fn scoped_resource_key(work_dir: &Path, resource_kind: &str) -> Result<String> {
+    let work_key = canonical_key(work_dir)?;
+    serde_json::to_string(&("resource", work_key, resource_kind))
+        .context("序列化资源信任作用域键失败")
 }
 
-fn canonical_key(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+fn canonical_key(path: &Path) -> Result<String> {
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("无法解析路径规范位置，拒绝生成信任键: {}", path.display()))?;
+    encode_canonical_path_key(&canonical)
+}
+
+fn encode_canonical_path_key(canonical: &Path) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = canonical.as_os_str().as_bytes();
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Ok(format!("u:{text}")),
+            Err(_) => Ok(format!("x:{}", hex_encode(bytes))),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        match canonical.to_str() {
+            Some(text) => Ok(format!("u:{text}")),
+            None => {
+                let units: Vec<u16> = canonical.as_os_str().encode_wide().collect();
+                let mut bytes = Vec::with_capacity(units.len() * 2);
+                for unit in units {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+                Ok(format!("w:{}", hex_encode(&bytes)))
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let text = canonical.to_str().with_context(|| {
+            format!(
+                "路径包含非 UTF-8 字符，无法生成无损信任键: {}",
+                canonical.display()
+            )
+        })?;
+        Ok(format!("u:{text}"))
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 /// 纯 Rust 安全实现 FIPS 180-4 SHA-256（避免引入额外依赖）
@@ -862,6 +918,58 @@ env = { SLACK_BOT_TOKEN = "xoxb-secret", PORT = "3000" }
             let secret_link = shared_dir.join("env_link.md");
             std::os::unix::fs::symlink(&env_file, &secret_link).unwrap();
             assert!(read_shared_file(&work_dir, &secret_link).is_err());
+        }
+    }
+
+    #[test]
+    fn trust_store_rejects_uncanonicalizable_paths_and_encodes_path_keys_losslessly() {
+        let dir = TestDir::new("lossless_key");
+        let missing_dir = dir.path().join("does_not_exist");
+        let cfg_file = project_config_path(dir.path());
+        fs::create_dir_all(cfg_file.parent().unwrap()).unwrap();
+        let raw = "[sandbox]\nmode = \"read-only\"\n";
+        fs::write(&cfg_file, raw).unwrap();
+        let missing_cfg = dir.path().join("missing.toml");
+
+        let store_path = dir.path().join("trust.json");
+        let mut store = TrustStore::load(store_path).unwrap();
+
+        // 无法规范化的工作目录或配置文件：拒绝复用或持久化信任记录
+        assert!(store.approve_for_work_dir(&missing_dir, &cfg_file, raw).is_err());
+        assert!(store.approve_for_work_dir(dir.path(), &missing_cfg, raw).is_err());
+        assert!(store.check_for_work_dir(&missing_dir, &cfg_file, raw).is_err());
+        assert!(store.check_for_work_dir(dir.path(), &missing_cfg, raw).is_err());
+        assert!(store.approve_scoped_resource(&missing_dir, "agents", "fp-1").is_err());
+        assert!(matches!(
+            store.check_scoped_resource(&missing_dir, "agents", "fp-1", "preview"),
+            TrustStatus::NeedsApproval {
+                changed: false,
+                preview,
+                fingerprint,
+            } if preview == "preview" && fingerprint == "fp-1"
+        ));
+        assert!(store.entries.is_empty());
+
+        // 非 UTF-8 路径与包含 U+FFFD 的合法 UTF-8 路径编码必须严格无碰撞
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let raw_80 = Path::new(OsStr::from_bytes(b"/tmp/repo_\x80"));
+            let raw_81 = Path::new(OsStr::from_bytes(b"/tmp/repo_\x81"));
+            let utf8_fffd = Path::new("/tmp/repo_\u{FFFD}");
+
+            let k_80 = encode_canonical_path_key(raw_80).unwrap();
+            let k_81 = encode_canonical_path_key(raw_81).unwrap();
+            let k_fffd = encode_canonical_path_key(utf8_fffd).unwrap();
+
+            assert_ne!(k_80, k_81);
+            assert_ne!(k_80, k_fffd);
+            assert_ne!(k_81, k_fffd);
+            assert!(k_80.starts_with("x:"));
+            assert!(k_81.starts_with("x:"));
+            assert!(k_fffd.starts_with("u:"));
         }
     }
 }

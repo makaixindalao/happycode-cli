@@ -211,22 +211,33 @@ impl Config {
         }
     }
 
-    /// 记住思考等级并保存，返回写入的路径。预设单独指定了等级时改预设，否则改通用等级
-    pub fn save_effort(&mut self, name: &str, effort: Option<String>) -> Result<PathBuf> {
-        let value = effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.to_string());
-        if self.presets_with_effort.contains(name)
-            && let Some(profile) = self.models.get_mut(name)
+    /// 仅在内存中更新指定模型别名（或通用默认）的思考等级，不写盘。
+    /// 若 `name` 为 `presets_with_effort` 中的显式预设，则仅更新该预设；否则仅更新 `preferred_effort`。
+    pub fn set_effort(&mut self, name: &str, effort: Option<String>) {
+        let key = name.trim();
+        if self.presets_with_effort.contains(key)
+            && let Some(profile) = self.models.get_mut(key)
         {
             profile.reasoning_effort = effort;
+        } else {
+            self.preferred_effort = effort;
+        }
+    }
+
+    /// 记住思考等级并保存，返回写入的路径。预设单独指定了等级时改预设，否则改通用等级
+    pub fn save_effort(&mut self, name: &str, effort: Option<String>) -> Result<PathBuf> {
+        let key = name.trim();
+        let value = effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.to_string());
+        self.set_effort(key, effort);
+        if self.presets_with_effort.contains(key) && self.models.contains_key(key) {
             let path = self
                 .preset_sources
-                .get(name)
+                .get(key)
                 .cloned()
                 .map_or_else(|| self.active_path(), Ok)?;
-            write_setting(&path, &["models", name, "reasoning_effort"], &value)?;
+            write_setting(&path, &["models", key, "reasoning_effort"], &value)?;
             return Ok(path);
         }
-        self.preferred_effort = effort;
         let path = self.preference_path("reasoning_effort")?;
         write_setting(&path, &["reasoning_effort"], &value)?;
         Ok(path)
