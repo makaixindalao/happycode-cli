@@ -313,7 +313,12 @@ impl Config {
         if key.is_empty() {
             bail!("模型名称或预设别名不能为空");
         }
-        let reasoning_effort = self.effort_for(key);
+        let reasoning_effort = match self.models.get(key) {
+            Some(profile) if self.presets_with_effort.contains(key) => {
+                profile.reasoning_effort.clone()
+            }
+            _ => current.reasoning_effort.clone(),
+        };
         if let Some(profile) = self.models.get(key) {
             if profile.base_url.trim().is_empty() {
                 bail!("模型预设 `{key}` 缺少 base_url");
@@ -426,6 +431,7 @@ fn load_config_inner(
             let approved = verify_project_trust(
                 &mut trust_store,
                 trust_path,
+                &work_dir,
                 &path,
                 &raw,
                 approve_fn,
@@ -445,12 +451,44 @@ fn load_config_inner(
             project_config_path(&work_dir),
             work_dir.join(DEFAULT_CONFIG_FILE),
         ];
+        let canonical_work_dir = work_dir.canonicalize().ok();
         let mut selected = None;
         for candidate in candidates {
-            if !candidate.is_file() {
+            if fs::symlink_metadata(&candidate).is_err() {
                 continue;
             }
-            let raw = fs::read_to_string(&candidate)
+            let Some(canonical_root) = canonical_work_dir.as_deref() else {
+                tracing::warn!(
+                    work_dir = %work_dir.display(),
+                    path = %candidate.display(),
+                    "无法解析工作目录规范路径，已拒绝自动发现的项目配置"
+                );
+                continue;
+            };
+            let canonical_candidate = match candidate.canonicalize() {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %candidate.display(),
+                        error = %err,
+                        "无法解析项目候选配置规范路径，已跳过"
+                    );
+                    continue;
+                }
+            };
+            if !canonical_candidate.starts_with(canonical_root) {
+                tracing::warn!(
+                    path = %candidate.display(),
+                    target = %canonical_candidate.display(),
+                    root = %canonical_root.display(),
+                    "安全拦截：拒绝自动发现指向工作目录之外的项目配置文件"
+                );
+                continue;
+            }
+            if !canonical_candidate.is_file() {
+                continue;
+            }
+            let raw = fs::read_to_string(&canonical_candidate)
                 .with_context(|| format!("读取配置文件失败: {}", candidate.display()))?;
             let Some((cfg, keys)) = FileConfig::parse_with_keys(&raw)
                 .with_context(|| format!("解析 TOML 配置文件失败: {}", candidate.display()))?
@@ -458,12 +496,13 @@ fn load_config_inner(
                 tracing::debug!(path = %candidate.display(), "忽略非 hac 的 config.toml");
                 continue;
             };
-            let is_user_cfg = user_path.is_some_and(|u| is_same_file(&candidate, u));
+            let is_user_cfg = user_path.is_some_and(|u| is_same_file(&canonical_candidate, u));
             if !is_user_cfg {
                 let approved = verify_project_trust(
                     &mut trust_store,
                     trust_path,
-                    &candidate,
+                    &work_dir,
+                    &canonical_candidate,
                     &raw,
                     approve_fn,
                 )?;
@@ -525,6 +564,7 @@ fn load_config_inner(
 fn verify_project_trust(
     trust_store: &mut Option<TrustStore>,
     trust_path: &Path,
+    work_dir: &Path,
     config_path: &Path,
     raw: &str,
     approve_fn: &mut dyn FnMut(TrustPrompt<'_>) -> bool,
@@ -533,7 +573,7 @@ fn verify_project_trust(
         *trust_store = Some(TrustStore::load(trust_path.to_path_buf())?);
     }
     let store = trust_store.as_mut().expect("已初始化 TrustStore");
-    match store.check(config_path, raw)? {
+    match store.check_for_work_dir(work_dir, config_path, raw)? {
         TrustStatus::Trusted => Ok(true),
         TrustStatus::NeedsApproval {
             changed, preview, ..
@@ -543,7 +583,7 @@ fn verify_project_trust(
                 changed,
                 preview: &preview,
             }) {
-                store.approve(config_path, raw)?;
+                store.approve_for_work_dir(work_dir, config_path, raw)?;
                 Ok(true)
             } else {
                 Ok(false)
@@ -782,33 +822,58 @@ fn global_config_path() -> Option<PathBuf> {
     Some(default_home_dir().join(DEFAULT_CONFIG_FILE))
 }
 
-/// 从当前目录向上查找项目规范文件（优先 AGENTS.md，其次 CLAUDE.md），最多回溯到 Git 根目录
+/// 从当前目录向上查找项目规范文件（优先 AGENTS.md，其次 CLAUDE.md），最多回溯到 Git 根目录。
+/// 无 `.git` 目录/文件时仅检查规范化后的 `start_dir`，所有读取统一经过 `project::read_shared_file_prefix` 边界校验。
 pub fn discover_project_guide(start_dir: &Path) -> Option<(PathBuf, String)> {
-    let mut cursor = start_dir.canonicalize().ok()?;
+    let canonical_start = start_dir.canonicalize().ok()?;
+    let mut probe = canonical_start.clone();
+    let mut repo_root = None;
+    loop {
+        if probe.join(".git").exists() {
+            repo_root = Some(probe);
+            break;
+        }
+        if !probe.pop() {
+            break;
+        }
+    }
+    let boundary = repo_root.unwrap_or_else(|| canonical_start.clone());
+
+    let mut cursor = canonical_start;
     loop {
         for name in ["AGENTS.md", "CLAUDE.md"] {
             let candidate = cursor.join(name);
-            if candidate.is_file()
-                && let Ok(raw) = fs::read_to_string(&candidate)
-            {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    let content = if trimmed.len() > MAX_PROJECT_GUIDE_BYTES {
-                        let cut = trimmed.floor_char_boundary(MAX_PROJECT_GUIDE_BYTES);
-                        format!("{}\n... (规范文件已截断)", &trimmed[..cut])
-                    } else {
-                        trimmed.to_string()
-                    };
-                    return Some((candidate, content));
+            if fs::symlink_metadata(&candidate).is_err() {
+                continue;
+            }
+            let (raw, file_truncated) = match crate::project::read_shared_file_prefix(
+                &boundary,
+                &candidate,
+                MAX_PROJECT_GUIDE_BYTES as u64,
+            ) {
+                Ok(result) => result,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %candidate.display(),
+                        error = %err,
+                        "跳过不安全或不可读的项目规范文件"
+                    );
+                    continue;
                 }
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let content = if file_truncated || trimmed.len() > MAX_PROJECT_GUIDE_BYTES {
+                    let cut = trimmed.floor_char_boundary(MAX_PROJECT_GUIDE_BYTES);
+                    format!("{}\n... (规范文件已截断)", &trimmed[..cut])
+                } else {
+                    trimmed.to_string()
+                };
+                return Some((candidate, content));
             }
         }
 
-        // 到 Git 仓库根目录就停止向上查找，避免误读系统上级无关文件
-        if cursor.join(".git").exists() {
-            break;
-        }
-        if !cursor.pop() {
+        if cursor == boundary || !cursor.pop() {
             break;
         }
     }
@@ -1330,6 +1395,17 @@ model = "deepseek-v4.1-flash"
             base_url = "https://fast.example/v1/"
             api_key = "sk-fast"
             reasoning_effort = "low"
+
+            [models.inherit]
+            model = "deepseek-inherit"
+            base_url = "https://inherit.example/v1"
+            api_key = "sk-inherit"
+
+            [models.explicit_default]
+            model = "deepseek-default"
+            base_url = "https://default.example/v1"
+            api_key = "sk-default"
+            reasoning_effort = "default"
             "#,
             None,
         );
@@ -1340,17 +1416,37 @@ model = "deepseek-v4.1-flash"
             reasoning_effort: Some("medium".to_string()),
         };
 
+        // 显式指定思考等级的预设保留自身等级
         let preset = cfg.resolve_model_target(" fast ", &current).unwrap();
         assert_eq!(preset.endpoint, "https://fast.example/v1/chat/completions");
         assert_eq!(preset.api_key, "sk-fast");
         assert_eq!(preset.model, "deepseek-v4.1-flash");
         assert_eq!(preset.reasoning_effort.as_deref(), Some("low"));
 
+        // 显式指定 reasoning_effort = "default" 的预设保留 None，不被 current 覆盖
+        let explicit_default = cfg.resolve_model_target("explicit_default", &current).unwrap();
+        assert_eq!(explicit_default.reasoning_effort, None);
+
+        // 未单独指定思考等级的预设承接 current.reasoning_effort（含启动期降级为 None）
+        let inherited = cfg.resolve_model_target("inherit", &current).unwrap();
+        assert_eq!(inherited.reasoning_effort.as_deref(), Some("medium"));
+        let downgraded = Connection {
+            reasoning_effort: None,
+            ..current.clone()
+        };
+        assert_eq!(
+            cfg.resolve_model_target("inherit", &downgraded)
+                .unwrap()
+                .reasoning_effort,
+            None
+        );
+
+        // 裸模型 ID 同样承接 current.reasoning_effort
         let bare = cfg.resolve_model_target("gpt-4o-mini", &current).unwrap();
         assert_eq!(bare.endpoint, "https://current.example/v1/chat/completions");
         assert_eq!(bare.api_key, "sk-cur");
         assert_eq!(bare.model, "gpt-4o-mini");
-        assert_eq!(bare.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(bare.reasoning_effort.as_deref(), Some("medium"));
 
         assert!(cfg.resolve_model_target("   ", &current).is_err());
         let empty_conn = Connection {
@@ -1655,6 +1751,193 @@ model = "deepseek-v4.1-flash"
         assert_eq!(reloaded.effort_for("pro").as_deref(), Some("low"));
         assert_eq!(reloaded.sandbox.mode, Some(SandboxMode::ReadOnly));
         assert_eq!(reloaded.mode, AgentMode::Plan);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discover_project_guide_blocks_escape_secrets_and_stops_at_boundary() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            env::temp_dir().join(format!("happycode_guide_sec_{nanos}_{}", std::process::id()));
+        let outside = root.join("outside");
+        let parent_no_git = root.join("parent_no_git");
+        let child_no_git = parent_no_git.join("child");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&child_no_git).unwrap();
+
+        // 无 .git 时不得向上读取父目录的 AGENTS.md
+        fs::write(parent_no_git.join("AGENTS.md"), "parent secret guide\n").unwrap();
+        assert!(discover_project_guide(&child_no_git).is_none());
+
+        // 超大文件经 read_shared_file_prefix 截断并附带提示
+        let huge = child_no_git.join("AGENTS.md");
+        let huge_text = "a".repeat(MAX_PROJECT_GUIDE_BYTES + 128);
+        fs::write(&huge, &huge_text).unwrap();
+        let (_, truncated_guide) = discover_project_guide(&child_no_git).unwrap();
+        assert!(truncated_guide.ends_with("\n... (规范文件已截断)"));
+        assert!(truncated_guide.len() < huge_text.len());
+
+        // 仓内敏感文件与仓外软链接均须被拦截且不泄露内容
+        #[cfg(unix)]
+        {
+            let repo = root.join("repo");
+            let sub = repo.join("sub");
+            fs::create_dir_all(repo.join(".git")).unwrap();
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(repo.join(".git/config"), "[core]\nsecret=git\n").unwrap();
+            fs::write(repo.join(".env"), "TOKEN=env_secret\n").unwrap();
+            fs::write(repo.join("config.toml"), "api_key = \"cfg_secret\"\n").unwrap();
+            let ext_secret = outside.join("id_rsa");
+            fs::write(&ext_secret, "PRIVATE KEY MATERIAL").unwrap();
+
+            // AGENTS.md 指向仓外凭据、CLAUDE.md 指向仓内 .env，均须跳过
+            std::os::unix::fs::symlink(&ext_secret, sub.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(repo.join(".env"), sub.join("CLAUDE.md")).unwrap();
+            std::os::unix::fs::symlink(repo.join("config.toml"), repo.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(repo.join(".git/config"), repo.join("CLAUDE.md")).unwrap();
+            assert!(discover_project_guide(&sub).is_none());
+
+            // 移除仓内拦截文件后，若子目录 AGENTS.md 仍越界，跳过并回退到仓内合法 CLAUDE.md
+            fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+            fs::write(repo.join("CLAUDE.md"), "# 合法指南\n保留此内容\n").unwrap();
+            let (found_path, found_body) = discover_project_guide(&sub).unwrap();
+            assert!(found_path.ends_with("repo/CLAUDE.md"));
+            assert!(found_body.contains("保留此内容"));
+            assert!(!found_body.contains("PRIVATE KEY"));
+            assert!(!found_body.contains("env_secret"));
+            assert!(!found_body.contains("cfg_secret"));
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_mode_requires_trust_and_blocks_symlink_or_cross_repo_inheritance() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            env::temp_dir().join(format!("happycode_cfg_scope_{nanos}_{}", std::process::id()));
+        let home_dir = root.join("home");
+        let trusted_repo = root.join("trusted_repo");
+        let stranger_repo = root.join("stranger_repo");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(trusted_repo.join(".happycode")).unwrap();
+        fs::create_dir_all(stranger_repo.join(".happycode")).unwrap();
+
+        let user_cfg = home_dir.join("config.toml");
+        let trust_file = home_dir.join("trust.json");
+        fs::write(
+            &user_cfg,
+            r#"
+            base_url = "https://user.example/v1"
+            api_key = "sk-user-global"
+            model = "user-model"
+            mode = "plan"
+            "#,
+        )
+        .unwrap();
+
+        // 1) 陌生仓库 mode = "build" 必触发审批，拒绝时不得降级用户全局 Plan
+        let stranger_cfg = project_config_path(&stranger_repo);
+        fs::write(&stranger_cfg, "mode = \"build\"\n").unwrap();
+        let mut mode_prompts = 0usize;
+        let denied = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            stranger_repo.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| {
+                mode_prompts += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(mode_prompts, 1);
+        assert_eq!(denied.mode, AgentMode::Plan);
+        assert_eq!(denied.config_path.as_deref(), Some(user_cfg.as_path()));
+
+        // 2) 先在 trusted_repo 批准其项目配置
+        let trusted_cfg = project_config_path(&trusted_repo);
+        fs::write(&trusted_cfg, "mode = \"build\"\n").unwrap();
+        let approved = load_config_inner(
+            &CliOverrides::default(),
+            EnvOverrides::default(),
+            trusted_repo.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(approved.mode, AgentMode::Build);
+
+        // 3) stranger_repo 通过 -c 引用 trusted_repo 配置不得零提示继承信任
+        let mut cross_prompts = 0usize;
+        let cross_denied = load_config_inner(
+            &CliOverrides {
+                config: Some(trusted_cfg.clone()),
+                ..CliOverrides::default()
+            },
+            EnvOverrides::default(),
+            stranger_repo.clone(),
+            Some(&user_cfg),
+            &trust_file,
+            &mut |_| {
+                cross_prompts += 1;
+                false
+            },
+        );
+        assert_eq!(cross_prompts, 1);
+        assert!(cross_denied.is_err());
+
+        // 4) stranger_repo 自动发现候选配置软链到已信任仓库或用户配置时均须被拒绝且不触发审批
+        #[cfg(unix)]
+        {
+            fs::remove_file(&stranger_cfg).unwrap();
+            std::os::unix::fs::symlink(&trusted_cfg, &stranger_cfg).unwrap();
+            let mut symlink_prompts = 0usize;
+            let from_trusted_link = load_config_inner(
+                &CliOverrides::default(),
+                EnvOverrides::default(),
+                stranger_repo.clone(),
+                Some(&user_cfg),
+                &trust_file,
+                &mut |_| {
+                    symlink_prompts += 1;
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(symlink_prompts, 0);
+            assert_eq!(from_trusted_link.mode, AgentMode::Plan);
+            assert_eq!(from_trusted_link.config_path.as_deref(), Some(user_cfg.as_path()));
+
+            // ./config.toml 软链到用户配置同样被拒绝自动发现（回退后正常加载用户配置路径）
+            let root_link = stranger_repo.join(DEFAULT_CONFIG_FILE);
+            std::os::unix::fs::symlink(&user_cfg, &root_link).unwrap();
+            fs::remove_file(&stranger_cfg).unwrap();
+            std::os::unix::fs::symlink(&user_cfg, &stranger_cfg).unwrap();
+            let from_user_link = load_config_inner(
+                &CliOverrides::default(),
+                EnvOverrides::default(),
+                stranger_repo,
+                Some(&user_cfg),
+                &trust_file,
+                &mut |_| {
+                    symlink_prompts += 1;
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(symlink_prompts, 0);
+            assert_eq!(from_user_link.config_path.as_deref(), Some(user_cfg.as_path()));
+        }
 
         fs::remove_dir_all(root).unwrap();
     }
