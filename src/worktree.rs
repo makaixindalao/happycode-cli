@@ -45,6 +45,13 @@ enum PidState {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathRepoOwnership {
+    Missing,
+    SameRepo,
+    ForeignOrUnknown(String),
+}
+
 /// 单个并行 worker 的 Git Worktree 句柄
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeHandle {
@@ -200,8 +207,8 @@ impl WorktreeManager {
     }
 
     /// 在 `base_dir/<unit_id>` 下创建分离头指针（`--detach`）的独立 worktree。
-    /// 若目标路径已存在但归属记录确认属于本仓库且所属 PID 已明确退出，则在单元锁内自动回收后重建；
-    /// 否则维持 fail-closed 拒绝覆盖。
+    /// 若目标路径或归属记录已存在，但归属记录确认属于本仓库且所属 PID 已明确退出（且现存目录
+    /// 未被其他仓库复用或属无法确认归属状态），则在单元锁内自动回收后重建；否则 fail-closed 拒绝覆盖。
     pub fn create_worktree(&self, unit_id: &str, base_commit: &str) -> Result<WorktreeHandle> {
         self.create_worktree_with(unit_id, base_commit, probe_pid_state)
     }
@@ -226,9 +233,11 @@ impl WorktreeManager {
             fs::canonicalize(&self.base_dir).unwrap_or_else(|_| self.base_dir.clone());
         let _unit_lock = acquire_unit_lock(&base_dir_canon, unit_id)?;
         let wt_path = base_dir_canon.join(unit_id);
-        if wt_path.exists() {
-            let owner_path = owner_record_path(&base_dir_canon, unit_id);
-            let reclaimed = owner_path.is_file()
+        let owner_path = owner_record_path(&base_dir_canon, unit_id);
+        let wt_exists = fs::symlink_metadata(&wt_path).is_ok();
+        let owner_exists = fs::symlink_metadata(&owner_path).is_ok();
+        if wt_exists || owner_exists {
+            let reclaimed = owner_exists
                 && self
                     .reclaim_locked_orphan(
                         &base_dir_canon,
@@ -242,12 +251,15 @@ impl WorktreeManager {
                 tracing::info!(
                     unit_id = %unit_id,
                     path = %wt_path.display(),
-                    "检测到已退出进程的孤儿 worktree，已在锁内回收并重建"
+                    "检测到已退出进程的孤儿 worktree 或残留归属记录，已在锁内回收并重建"
                 );
                 let _ = self.run_prune();
             }
-            if !reclaimed || wt_path.exists() {
+            if fs::symlink_metadata(&wt_path).is_ok() {
                 bail!("worktree 目标路径已存在，拒绝覆盖: {}", wt_path.display());
+            }
+            if fs::symlink_metadata(&owner_path).is_ok() {
+                bail!("worktree 归属记录已存在，拒绝覆盖: {}", owner_path.display());
             }
         }
 
@@ -690,8 +702,8 @@ impl WorktreeManager {
         )
     }
 
-    /// 在调用方已持有对应 `unit_id` 单元锁的前提下，重新读取并核验归属记录确属本仓库且
-    /// 所属进程已明确退出；满足条件时删除 worktree 与归属记录。
+    /// 在调用方已持有对应 `unit_id` 单元锁的前提下，重新读取并核验归属记录确属本仓库、
+    /// 所属进程已明确退出，且现存工作副本的实际 Git 归属亦属于本仓库；满足条件时删除 worktree 与归属记录。
     fn reclaim_locked_orphan(
         &self,
         base_dir_canon: &Path,
@@ -700,6 +712,9 @@ impl WorktreeManager {
         already_removed: &BTreeSet<PathBuf>,
         pid_probe: &impl Fn(u32) -> PidState,
     ) -> Option<PathBuf> {
+        if !fs::symlink_metadata(owner_path).is_ok_and(|meta| meta.is_file()) {
+            return None;
+        }
         let repo_root_canon = resolve_path(&self.repo_root);
         let current = read_owner_record(owner_path)?;
         if let Some(snapshot) = expected
@@ -742,11 +757,63 @@ impl WorktreeManager {
                 return None;
             }
         }
-        if already_removed.contains(&owner_wt_canon) || self.remove_worktree_path(&owner_wt_canon) {
+        if already_removed.contains(&owner_wt_canon) {
+            let _ = fs::remove_file(owner_path);
+            return Some(owner_wt_canon);
+        }
+        match self.check_worktree_dir_ownership(&expected_path) {
+            PathRepoOwnership::Missing | PathRepoOwnership::SameRepo => {}
+            PathRepoOwnership::ForeignOrUnknown(reason) => {
+                tracing::warn!(
+                    unit_id = %current.unit_id,
+                    path = %expected_path.display(),
+                    reason = %reason,
+                    "目标路径实际 Git 归属与归属记录不一致或无法确认，拒绝回收"
+                );
+                return None;
+            }
+        }
+        if self.remove_worktree_path(&owner_wt_canon) {
             let _ = fs::remove_file(owner_path);
             return Some(owner_wt_canon);
         }
         None
+    }
+
+    fn check_worktree_dir_ownership(&self, path: &Path) -> PathRepoOwnership {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return PathRepoOwnership::Missing;
+            }
+            Err(err) => {
+                return PathRepoOwnership::ForeignOrUnknown(format!("读取路径元数据失败: {err}"));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return PathRepoOwnership::ForeignOrUnknown("目标路径不是普通目录".to_string());
+        }
+        if fs::symlink_metadata(path.join(".git")).is_err() {
+            return PathRepoOwnership::ForeignOrUnknown(
+                "目标目录缺少 .git 元数据，无法确认归属".to_string(),
+            );
+        }
+        let Some(expected_common_dir) = resolve_git_common_dir(&self.repo_root) else {
+            return PathRepoOwnership::ForeignOrUnknown("无法解析当前仓库 git common dir".to_string());
+        };
+        let Some(target_toplevel) = resolve_git_toplevel(path) else {
+            return PathRepoOwnership::ForeignOrUnknown("无法解析目标目录 Git 顶层路径".to_string());
+        };
+        if target_toplevel != resolve_path(path) {
+            return PathRepoOwnership::ForeignOrUnknown("目标目录并非独立 Git 工作副本根".to_string());
+        }
+        let Some(target_common_dir) = resolve_git_common_dir(path) else {
+            return PathRepoOwnership::ForeignOrUnknown("无法解析目标目录 git common dir".to_string());
+        };
+        if target_common_dir != expected_common_dir {
+            return PathRepoOwnership::ForeignOrUnknown("目标目录实际归属于其他 Git 仓库".to_string());
+        }
+        PathRepoOwnership::SameRepo
     }
 
     fn resolve_git_index_path(&self) -> Result<PathBuf> {
@@ -874,15 +941,27 @@ impl WorktreeManager {
             return false;
         }
 
-        if path.exists()
-            && let Err(err) = fs::remove_dir_all(path)
-        {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "清理未注册残留 worktree 目录失败"
-            );
-            return false;
+        if fs::symlink_metadata(path).is_ok() {
+            match self.check_worktree_dir_ownership(path) {
+                PathRepoOwnership::SameRepo => {}
+                PathRepoOwnership::Missing => return true,
+                PathRepoOwnership::ForeignOrUnknown(reason) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        reason = %reason,
+                        "目标路径实际 Git 归属与当前仓库不一致或无法确认，拒绝递归删除目录"
+                    );
+                    return false;
+                }
+            }
+            if let Err(err) = fs::remove_dir_all(path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "清理未注册残留 worktree 目录失败"
+                );
+                return false;
+            }
         }
         true
     }
@@ -1804,6 +1883,44 @@ fn base_git_command(cwd: &Path) -> Command {
         .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null());
     cmd
+}
+
+fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let output = base_git_command(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(output.stdout).ok()?;
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(resolve_path(Path::new(trimmed)))
+}
+
+fn resolve_git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let output = base_git_command(dir)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(output.stdout).ok()?;
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        dir.join(path)
+    };
+    Some(resolve_path(&abs))
 }
 
 fn run_git_output(mut cmd: Command, label: &str) -> Result<Output> {
@@ -3227,21 +3344,14 @@ mod tests {
         assert!(!archive.exists());
     }
 
+    #[cfg(unix)]
     struct ChildGuard(Option<std::process::Child>);
 
+    #[cfg(unix)]
     impl ChildGuard {
         fn spawn_sleeper() -> Self {
-            #[cfg(unix)]
             let child = Command::new("sh")
                 .args(["-c", "sleep 60"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn live child");
-            #[cfg(not(unix))]
-            let child = Command::new("cmd")
-                .args(["/C", "timeout /T 60 /NOBREAK >NUL"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -3255,6 +3365,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for ChildGuard {
         fn drop(&mut self) {
             if let Some(mut child) = self.0.take() {
@@ -3264,6 +3375,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn spawn_dead_pid() -> u32 {
         let mut child = Command::new("sh")
             .args(["-c", "exit 0"])
@@ -3304,6 +3416,25 @@ mod tests {
         (wt_path, owner_path)
     }
 
+    fn write_stale_owner_only(
+        repo: &Path,
+        base_dir: &Path,
+        unit_id: &str,
+        pid: u32,
+        instance_id: &str,
+    ) -> (PathBuf, PathBuf) {
+        let wt_path = base_dir.join(unit_id);
+        let owner = WorktreeOwnerRecord {
+            pid,
+            unit_id: unit_id.to_string(),
+            repo_root: repo.to_path_buf(),
+            worktree_path: wt_path.clone(),
+            instance_id: instance_id.to_string(),
+        };
+        let owner_path = write_owner_record(base_dir, &owner).expect("write stale owner record");
+        (wt_path, owner_path)
+    }
+
     #[test]
     fn reclaim_orphans_reclaims_dead_pid_and_preserves_active_live_unknown_and_foreign() {
         let root = TestDir::new("reclaim_orphans");
@@ -3317,13 +3448,20 @@ mod tests {
         let base = git(&repo, &["rev-parse", "HEAD"]);
         let other_base = git(&other_repo, &["rev-parse", "HEAD"]);
 
-        let dead_pid = spawn_dead_pid();
-        assert_eq!(probe_pid_state(dead_pid), PidState::Dead);
-        let live_child = ChildGuard::spawn_sleeper();
-        let live_pid = live_child.id();
-        let unknown_pid = 888_888_001u32;
+        let dead_pid = 888_888_001u32;
+        let live_pid = 888_888_002u32;
+        let unknown_pid = 888_888_003u32;
+        let probe = |pid: u32| {
+            if pid == dead_pid {
+                PidState::Dead
+            } else if pid == live_pid {
+                PidState::Alive
+            } else {
+                PidState::Unknown
+            }
+        };
 
-        // 场景 1：混合场景下仅回收本仓库死 PID 孤儿与无归属未持有锁文件
+        // 混合场景：仅回收本仓库死 PID 孤儿与无归属未持有锁文件，保留活跃/存活/未知/他仓库及实际归属冲突目录
         let mgr = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect");
         let active_wt = mgr.create_worktree("active_u", &base).expect("active wt");
         let (dead_wt, dead_owner) =
@@ -3346,16 +3484,30 @@ mod tests {
             dead_pid,
             "foreign-gen",
         );
+        // 旧 JSON 声称属于本仓库且 PID 已退出，但目录实际已被 other_repo 的 worktree 复用
+        let (reused_wt, reused_owner) =
+            write_stale_owner_only(&repo, &base_dir, "reused_other_wt", dead_pid, "stale-gen");
+        git(
+            &other_repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                reused_wt.to_str().unwrap(),
+                &other_base,
+            ],
+        );
+        fs::write(reused_wt.join("other_wip.txt"), "must-survive\n").unwrap();
+
+        let (plain_dir, plain_owner) =
+            write_stale_owner_only(&repo, &base_dir, "reused_plain", dead_pid, "plain-gen");
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(plain_dir.join("user_file.txt"), "keep-plain\n").unwrap();
+
         let stale_lock = unit_lock_path(&base_dir, "stale-no-owner");
         fs::write(&stale_lock, b"").unwrap();
 
-        mgr.reclaim_orphans_with(|pid| {
-            if pid == unknown_pid {
-                PidState::Unknown
-            } else {
-                probe_pid_state(pid)
-            }
-        });
+        mgr.reclaim_orphans_with(probe);
 
         assert!(!dead_wt.exists());
         assert!(!dead_owner.exists());
@@ -3369,24 +3521,293 @@ mod tests {
         assert!(unknown_owner.is_file());
         assert!(foreign_wt.is_dir());
         assert!(foreign_owner.is_file());
+        assert!(reused_wt.is_dir());
+        assert_eq!(
+            fs::read_to_string(reused_wt.join("other_wip.txt")).unwrap(),
+            "must-survive\n"
+        );
+        assert!(reused_owner.is_file());
+        assert!(plain_dir.is_dir());
+        assert_eq!(
+            fs::read_to_string(plain_dir.join("user_file.txt")).unwrap(),
+            "keep-plain\n"
+        );
+        assert!(plain_owner.is_file());
         assert!(base_dir.is_dir());
 
         // 清理混合场景现场
-        drop(live_child);
         mgr.remove_worktree(&active_wt);
         for (r, wt, owner) in [
             (&repo, &live_wt, &live_owner),
             (&repo, &unknown_wt, &unknown_owner),
             (&other_repo, &foreign_wt, &foreign_owner),
+            (&other_repo, &reused_wt, &reused_owner),
         ] {
             let _ = fs::remove_file(owner);
             git(r, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
         }
+        let _ = fs::remove_file(&plain_owner);
+        let _ = fs::remove_dir_all(&plain_dir);
         remove_empty_owners_dir(&base_dir);
         let _ = fs::remove_dir(&base_dir);
         assert_eq!(worktree_count(&repo), 1);
+    }
 
-        // 场景 2：公开 reclaim_orphans() 独立回收仅含死 PID 孤儿的目录并清空 base_dir
+    #[test]
+    fn create_worktree_reclaims_dead_orphan_and_rejects_live_unknown_or_mismatched_paths() {
+        let root = TestDir::new("create_reclaim");
+        let repo = root.path().join("repo");
+        let other_repo = root.path().join("other_repo");
+        let base_dir = root.path().join("wts");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&other_repo).unwrap();
+        init_repo_with_commit(&repo);
+        init_repo_with_commit(&other_repo);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        let other_base = git(&other_repo, &["rev-parse", "HEAD"]);
+
+        let dead_pid = 888_888_101u32;
+        let live_pid = 888_888_102u32;
+        let unknown_pid = 888_888_103u32;
+        let probe = |pid: u32| {
+            if pid == dead_pid {
+                PidState::Dead
+            } else if pid == live_pid {
+                PidState::Alive
+            } else {
+                PidState::Unknown
+            }
+        };
+
+        let mgr = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect");
+
+        // 1. 死 PID 孤儿（归属本仓库且目录确属本仓库）：在锁内回收并重建
+        let (dead_wt, dead_owner) =
+            create_owned_worktree(&repo, &base_dir, "u_recover", &base, dead_pid, "old-dead-gen");
+        fs::write(dead_wt.join("crash_wip.txt"), "stale\n").unwrap();
+
+        let rebuilt = mgr
+            .create_worktree_with("u_recover", &base, probe)
+            .expect("dead orphan should be reclaimed and rebuilt");
+        assert!(rebuilt.path.is_dir());
+        assert!(!rebuilt.path.join("crash_wip.txt").exists());
+        let rebuilt_owner = read_owner_record(&dead_owner).expect("rebuilt owner record");
+        assert_eq!(rebuilt_owner.pid, std::process::id());
+        assert_ne!(rebuilt_owner.instance_id, "old-dead-gen");
+        mgr.remove_worktree(&rebuilt);
+
+        // 2. 仅残留死 PID 归属记录、目录尚未创建（模拟 write_owner_record 与 git worktree add 之间崩溃）
+        let (only_json_wt, only_json_owner) =
+            write_stale_owner_only(&repo, &base_dir, "u_only_json_dead", dead_pid, "json-only-gen");
+        assert!(!only_json_wt.exists());
+        assert!(only_json_owner.is_file());
+        let rebuilt_json = mgr
+            .create_worktree_with("u_only_json_dead", &base, probe)
+            .expect("dead owner-only record should self-heal and create worktree");
+        assert!(rebuilt_json.path.is_dir());
+        let rebuilt_json_owner =
+            read_owner_record(&only_json_owner).expect("rebuilt json-only owner");
+        assert_eq!(rebuilt_json_owner.pid, std::process::id());
+        assert_ne!(rebuilt_json_owner.instance_id, "json-only-gen");
+        mgr.remove_worktree(&rebuilt_json);
+
+        // 3. 仅残留存活/未知/他仓库/损坏的归属记录：严格拒绝覆盖
+        let (_lj_wt, live_json_owner) =
+            write_stale_owner_only(&repo, &base_dir, "u_only_json_live", live_pid, "lj");
+        assert!(
+            mgr.create_worktree_with("u_only_json_live", &base, probe)
+                .is_err()
+        );
+        assert!(live_json_owner.is_file());
+
+        let (_uj_wt, unknown_json_owner) =
+            write_stale_owner_only(&repo, &base_dir, "u_only_json_unknown", unknown_pid, "uj");
+        assert!(
+            mgr.create_worktree_with("u_only_json_unknown", &base, probe)
+                .is_err()
+        );
+        assert!(unknown_json_owner.is_file());
+
+        let (_fj_wt, foreign_json_owner) =
+            write_stale_owner_only(&other_repo, &base_dir, "u_only_json_foreign", dead_pid, "fj");
+        assert!(
+            mgr.create_worktree_with("u_only_json_foreign", &base, probe)
+                .is_err()
+        );
+        assert!(foreign_json_owner.is_file());
+
+        let corrupt_json_owner = owner_record_path(&base_dir, "u_only_json_corrupt");
+        fs::write(&corrupt_json_owner, b"{not json").unwrap();
+        assert!(
+            mgr.create_worktree_with("u_only_json_corrupt", &base, probe)
+                .is_err()
+        );
+        assert!(corrupt_json_owner.is_file());
+
+        // 4. 旧 JSON 归属本仓库且 PID 已死，但同路径已被 other_repo 工作副本或独立仓库复用：必须拒绝删除
+        let (reused_wt, reused_owner) =
+            write_stale_owner_only(&repo, &base_dir, "u_reused_other_wt", dead_pid, "reused-wt");
+        git(
+            &other_repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                reused_wt.to_str().unwrap(),
+                &other_base,
+            ],
+        );
+        fs::write(reused_wt.join("other_wip.txt"), "keep-other-wt\n").unwrap();
+        let reused_err = mgr
+            .create_worktree_with("u_reused_other_wt", &base, probe)
+            .expect_err("reused path owned by another repo must fail closed");
+        assert!(reused_err.to_string().contains("拒绝覆盖"), "got: {reused_err}");
+        assert_eq!(
+            fs::read_to_string(reused_wt.join("other_wip.txt")).unwrap(),
+            "keep-other-wt\n"
+        );
+        assert!(reused_owner.is_file());
+
+        let (standalone_repo, standalone_owner) =
+            write_stale_owner_only(&repo, &base_dir, "u_reused_standalone", dead_pid, "standalone");
+        fs::create_dir_all(&standalone_repo).unwrap();
+        init_repo_with_commit(&standalone_repo);
+        fs::write(standalone_repo.join("solo_wip.txt"), "keep-solo\n").unwrap();
+        let standalone_err = mgr
+            .create_worktree_with("u_reused_standalone", &base, probe)
+            .expect_err("reused standalone repo must fail closed");
+        assert!(
+            standalone_err.to_string().contains("拒绝覆盖"),
+            "got: {standalone_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(standalone_repo.join("solo_wip.txt")).unwrap(),
+            "keep-solo\n"
+        );
+        assert!(standalone_owner.is_file());
+
+        // 5. 存活 PID / Unknown PID / 同进程 PID / 无归属目录 / 他仓库记录：严格拒绝覆盖
+        let (live_wt, live_owner) =
+            create_owned_worktree(&repo, &base_dir, "u_live", &base, live_pid, "live-gen");
+        fs::write(live_wt.join("live_wip.txt"), "keep-live\n").unwrap();
+        let live_err = mgr
+            .create_worktree_with("u_live", &base, probe)
+            .expect_err("live PID worktree must not be overwritten");
+        assert!(live_err.to_string().contains("拒绝覆盖"), "got: {live_err}");
+        assert_eq!(
+            fs::read_to_string(live_wt.join("live_wip.txt")).unwrap(),
+            "keep-live\n"
+        );
+        assert!(live_owner.is_file());
+
+        let (unknown_wt, unknown_owner) = create_owned_worktree(
+            &repo,
+            &base_dir,
+            "u_unknown",
+            &base,
+            unknown_pid,
+            "unknown-gen",
+        );
+        fs::write(unknown_wt.join("unknown_wip.txt"), "keep-unknown\n").unwrap();
+        let unknown_err = mgr
+            .create_worktree_with("u_unknown", &base, probe)
+            .expect_err("unknown PID worktree must not be overwritten");
+        assert!(
+            unknown_err.to_string().contains("拒绝覆盖"),
+            "got: {unknown_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(unknown_wt.join("unknown_wip.txt")).unwrap(),
+            "keep-unknown\n"
+        );
+        assert!(unknown_owner.is_file());
+
+        let mgr_other = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect other");
+        let same_wt = mgr_other
+            .create_worktree("u_same_pid", &base)
+            .expect("create same pid wt");
+        let same_err = mgr
+            .create_worktree_with("u_same_pid", &base, probe)
+            .expect_err("same-process worktree must not be overwritten");
+        assert!(same_err.to_string().contains("拒绝覆盖"), "got: {same_err}");
+        assert!(same_wt.path.is_dir());
+
+        let unowned_dir = base_dir.join("u_unowned");
+        fs::create_dir_all(&unowned_dir).unwrap();
+        fs::write(unowned_dir.join("keep.txt"), "keep-unowned\n").unwrap();
+        let unowned_err = mgr
+            .create_worktree_with("u_unowned", &base, probe)
+            .expect_err("unowned path must not be overwritten");
+        assert!(
+            unowned_err.to_string().contains("拒绝覆盖"),
+            "got: {unowned_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(unowned_dir.join("keep.txt")).unwrap(),
+            "keep-unowned\n"
+        );
+
+        let (foreign_wt, foreign_owner) = create_owned_worktree(
+            &other_repo,
+            &base_dir,
+            "u_foreign",
+            &other_base,
+            dead_pid,
+            "foreign-gen",
+        );
+        let foreign_err = mgr
+            .create_worktree_with("u_foreign", &base, probe)
+            .expect_err("foreign repo orphan must not be overwritten");
+        assert!(
+            foreign_err.to_string().contains("拒绝覆盖"),
+            "got: {foreign_err}"
+        );
+        assert!(foreign_wt.is_dir());
+        assert!(foreign_owner.is_file());
+
+        // 清理测试现场
+        mgr_other.remove_worktree(&same_wt);
+        for (r, wt, owner) in [
+            (&repo, &live_wt, &live_owner),
+            (&repo, &unknown_wt, &unknown_owner),
+            (&other_repo, &foreign_wt, &foreign_owner),
+            (&other_repo, &reused_wt, &reused_owner),
+        ] {
+            let _ = fs::remove_file(owner);
+            git(r, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+        }
+        for owner in [
+            live_json_owner,
+            unknown_json_owner,
+            foreign_json_owner,
+            corrupt_json_owner,
+            standalone_owner,
+        ] {
+            let _ = fs::remove_file(owner);
+        }
+        let _ = fs::remove_dir_all(&standalone_repo);
+        let _ = fs::remove_dir_all(&unowned_dir);
+        remove_empty_owners_dir(&base_dir);
+        let _ = fs::remove_dir(&base_dir);
+        assert_eq!(worktree_count(&repo), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_reclaim_orphans_and_create_worktree_use_real_unix_pid_probe() {
+        let root = TestDir::new("unix_real_pid_reclaim");
+        let repo = root.path().join("repo");
+        let base_dir = root.path().join("wts");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+
+        let dead_pid = spawn_dead_pid();
+        assert_eq!(probe_pid_state(dead_pid), PidState::Dead);
+        let live_child = ChildGuard::spawn_sleeper();
+        let live_pid = live_child.id();
+
+        // 1. 公开 reclaim_orphans() 独立回收仅含死 PID 孤儿与无归属残留锁的目录
         let (solo_dead_wt, solo_dead_owner) =
             create_owned_worktree(&repo, &base_dir, "solo_dead", &base, dead_pid, "solo-gen");
         let solo_stale_lock = unit_lock_path(&base_dir, "solo-stale");
@@ -3401,138 +3822,37 @@ mod tests {
         assert!(!owners_dir(&base_dir).exists());
         assert!(!base_dir.exists());
         assert_eq!(worktree_count(&repo), 1);
-    }
 
-    #[test]
-    fn create_worktree_reclaims_dead_orphan_and_rejects_live_unknown_or_unowned_paths() {
-        let root = TestDir::new("create_reclaim");
-        let repo = root.path().join("repo");
-        let other_repo = root.path().join("other_repo");
-        let base_dir = root.path().join("wts");
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&other_repo).unwrap();
-        init_repo_with_commit(&repo);
-        init_repo_with_commit(&other_repo);
-        let base = git(&repo, &["rev-parse", "HEAD"]);
-        let other_base = git(&other_repo, &["rev-parse", "HEAD"]);
-
-        let dead_pid = spawn_dead_pid();
-        assert_eq!(probe_pid_state(dead_pid), PidState::Dead);
-        let live_child = ChildGuard::spawn_sleeper();
-        let live_pid = live_child.id();
-
+        // 2. 公开 create_worktree() 对真实死 PID 孤儿自愈重建，对真实存活 PID 严格拒绝覆盖
         let mgr = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect");
-
-        // 1. 死 PID 孤儿（归属本仓库）：create_worktree 在锁内回收并重建
         let (dead_wt, dead_owner) =
-            create_owned_worktree(&repo, &base_dir, "u_recover", &base, dead_pid, "old-dead-gen");
-        fs::write(dead_wt.join("crash_wip.txt"), "stale\n").unwrap();
-
+            create_owned_worktree(&repo, &base_dir, "u_dead", &base, dead_pid, "dead-gen");
+        fs::write(dead_wt.join("stale.txt"), "stale\n").unwrap();
         let rebuilt = mgr
-            .create_worktree("u_recover", &base)
-            .expect("dead orphan should be reclaimed and rebuilt");
-        assert!(rebuilt.path.is_dir());
-        assert!(!rebuilt.path.join("crash_wip.txt").exists());
-        let rebuilt_owner = read_owner_record(&dead_owner).expect("rebuilt owner record");
-        assert_eq!(rebuilt_owner.pid, std::process::id());
-        assert_ne!(rebuilt_owner.instance_id, "old-dead-gen");
+            .create_worktree("u_dead", &base)
+            .expect("dead orphan should rebuild");
+        assert!(!rebuilt.path.join("stale.txt").exists());
+        assert_ne!(
+            read_owner_record(&dead_owner).unwrap().instance_id,
+            "dead-gen"
+        );
         mgr.remove_worktree(&rebuilt);
 
-        // 2. 存活 PID：严格 fail-closed 拒绝覆盖
         let (live_wt, live_owner) =
             create_owned_worktree(&repo, &base_dir, "u_live", &base, live_pid, "live-gen");
-        fs::write(live_wt.join("live_wip.txt"), "keep-live\n").unwrap();
-        let live_err = mgr
+        let err = mgr
             .create_worktree("u_live", &base)
-            .expect_err("live PID worktree must not be overwritten");
-        assert!(live_err.to_string().contains("拒绝覆盖"), "got: {live_err}");
-        assert_eq!(
-            fs::read_to_string(live_wt.join("live_wip.txt")).unwrap(),
-            "keep-live\n"
-        );
+            .expect_err("live child worktree must be rejected");
+        assert!(err.to_string().contains("拒绝覆盖"), "got: {err}");
+        assert!(live_wt.is_dir());
         assert!(live_owner.is_file());
 
-        // 3. Unknown PID：严格 fail-closed 拒绝覆盖
-        let (unknown_wt, unknown_owner) = create_owned_worktree(
-            &repo,
-            &base_dir,
-            "u_unknown",
-            &base,
-            888_888_002,
-            "unknown-gen",
-        );
-        fs::write(unknown_wt.join("unknown_wip.txt"), "keep-unknown\n").unwrap();
-        let unknown_err = mgr
-            .create_worktree_with("u_unknown", &base, |_| PidState::Unknown)
-            .expect_err("unknown PID worktree must not be overwritten");
-        assert!(
-            unknown_err.to_string().contains("拒绝覆盖"),
-            "got: {unknown_err}"
-        );
-        assert_eq!(
-            fs::read_to_string(unknown_wt.join("unknown_wip.txt")).unwrap(),
-            "keep-unknown\n"
-        );
-        assert!(unknown_owner.is_file());
-
-        // 4. 当前进程 PID（另一管理器持有）：严格 fail-closed 拒绝覆盖
-        let mgr_other = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect other");
-        let same_wt = mgr_other
-            .create_worktree("u_same_pid", &base)
-            .expect("create same pid wt");
-        let same_err = mgr
-            .create_worktree("u_same_pid", &base)
-            .expect_err("same-process worktree must not be overwritten");
-        assert!(same_err.to_string().contains("拒绝覆盖"), "got: {same_err}");
-        assert!(same_wt.path.is_dir());
-
-        // 5. 无归属记录的既有目录：严格 fail-closed 拒绝覆盖
-        let unowned_dir = base_dir.join("u_unowned");
-        fs::create_dir_all(&unowned_dir).unwrap();
-        fs::write(unowned_dir.join("keep.txt"), "keep-unowned\n").unwrap();
-        let unowned_err = mgr
-            .create_worktree("u_unowned", &base)
-            .expect_err("unowned path must not be overwritten");
-        assert!(
-            unowned_err.to_string().contains("拒绝覆盖"),
-            "got: {unowned_err}"
-        );
-        assert_eq!(
-            fs::read_to_string(unowned_dir.join("keep.txt")).unwrap(),
-            "keep-unowned\n"
-        );
-
-        // 6. 他仓库的死 PID 孤儿：严格 fail-closed 拒绝覆盖
-        let (foreign_wt, foreign_owner) = create_owned_worktree(
-            &other_repo,
-            &base_dir,
-            "u_foreign",
-            &other_base,
-            dead_pid,
-            "foreign-gen",
-        );
-        let foreign_err = mgr
-            .create_worktree("u_foreign", &base)
-            .expect_err("foreign repo orphan must not be overwritten");
-        assert!(
-            foreign_err.to_string().contains("拒绝覆盖"),
-            "got: {foreign_err}"
-        );
-        assert!(foreign_wt.is_dir());
-        assert!(foreign_owner.is_file());
-
-        // 清理测试现场（先移除同一管理器句柄，再终止 live_child 并清理其余测试 worktree）
-        mgr_other.remove_worktree(&same_wt);
         drop(live_child);
-        for (r, wt, owner) in [
-            (&repo, &live_wt, &live_owner),
-            (&repo, &unknown_wt, &unknown_owner),
-            (&other_repo, &foreign_wt, &foreign_owner),
-        ] {
-            let _ = fs::remove_file(owner);
-            git(r, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
-        }
-        let _ = fs::remove_dir_all(&unowned_dir);
+        let _ = fs::remove_file(&live_owner);
+        git(
+            &repo,
+            &["worktree", "remove", "--force", live_wt.to_str().unwrap()],
+        );
         remove_empty_owners_dir(&base_dir);
         let _ = fs::remove_dir(&base_dir);
         assert_eq!(worktree_count(&repo), 1);
