@@ -4,6 +4,8 @@ mod fs;
 mod output;
 mod search;
 
+pub use output::format_large_output;
+
 use anyhow::{Context, Result, bail};
 use bg::BgManager;
 use fs::FileReadTracker;
@@ -150,6 +152,18 @@ impl ToolBox {
     /// 设置超大工具输出落盘目录，并自动放行其只读访问（供模型按需用 `read_file` 分段查阅）
     pub fn set_outputs_dir(&mut self, dir: Option<PathBuf>) {
         self.outputs_dir = dir.map(|d| d.canonicalize().unwrap_or(d));
+    }
+
+    /// 返回当前配置的超大输出落盘目录（若已设置）
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn outputs_dir(&self) -> Option<&Path> {
+        self.outputs_dir.as_deref()
+    }
+
+    /// 清空全部已记录的文件读取摘要（供 `/clear` 或文件回滚后重置跟踪器，避免误报外部修改）
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn clear_read_tracker(&self) {
+        self.read_tracker.clear();
     }
 
     /// 将超长工具/报告文本落盘至当前 `outputs_dir`（若已配置），返回归档绝对路径
@@ -2777,5 +2791,56 @@ mod tests {
         assert!(!work.join("ro_blocked.txt").exists());
 
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_read_tracker_resets_digests_and_exposes_outputs_dir() {
+        let dir = make_temp_dir("clear_tracker");
+        let outputs_dir = make_temp_dir("clear_tracker_out");
+        let target = dir.join("note.txt");
+        std::fs::write(&target, "alpha\nbeta\n").unwrap();
+
+        let mut tools = ToolBox::new(dir.clone()).unwrap();
+        assert!(tools.outputs_dir().is_none());
+        tools.set_outputs_dir(Some(outputs_dir.clone()));
+        assert_eq!(
+            tools.outputs_dir(),
+            Some(outputs_dir.canonicalize().unwrap().as_path())
+        );
+
+        let cancel = CancellationToken::new();
+        let read_out = tools
+            .execute("read_file", r#"{"path":"note.txt"}"#, &cancel)
+            .await;
+        assert!(read_out.contains("alpha"), "{read_out}");
+
+        // 模拟外部变更或回滚：未清理时 edit_file 应拦截误覆写
+        std::fs::write(&target, "alpha\ngamma\n").unwrap();
+        let blocked = tools
+            .execute(
+                "edit_file",
+                r#"{"path":"note.txt","old_string":"gamma","new_string":"delta"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(blocked.contains("已被外部修改"), "{blocked}");
+
+        // 清理读取跟踪器后，不再因历史摘要误判，可正常编辑
+        tools.clear_read_tracker();
+        let canonical = target.canonicalize().unwrap();
+        assert!(tools.read_tracker.get(&canonical).is_none());
+
+        let edited = tools
+            .execute(
+                "edit_file",
+                r#"{"path":"note.txt","old_string":"gamma","new_string":"delta"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(edited.contains("已修改 note.txt"), "{edited}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "alpha\ndelta\n");
+
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(outputs_dir).unwrap();
     }
 }
