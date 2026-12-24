@@ -2104,7 +2104,10 @@ fn build_subagent_tool_definitions(
     let mut defs = tools.definitions_for_policy(parent_mode, permissions);
 
     if let Some(skill_def) = skills.tool_definition()
-        && !permissions.is_tool_totally_denied(parent_mode, &skill_def.function.name)
+        && skills.list().iter().any(|skill| {
+            permissions.evaluate(parent_mode, &skill_def.function.name, &skill.name)
+                == PermissionAction::Allow
+        })
     {
         defs.push(skill_def);
     }
@@ -5224,6 +5227,96 @@ for raw in sys.stdin:
         .unwrap();
         assert_eq!(r3.status, SubagentStatus::Completed);
         assert_eq!(llm_perm.recorded().len(), 1);
+
+        // 4. Plan 模式下 load_skill = "ask" 且无会话放行时，非交互子代理不得暴露 load_skill 或注入技能索引
+        let llm_ask = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+            assert!(tools.iter().all(|t| t.function.name != "load_skill"));
+            let sys = msgs[0].content.as_deref().unwrap_or("");
+            assert!(!sys.contains("demo-skill"));
+            assert!(!sys.contains("可用技能"));
+            Ok(final_json_outcome("ok", &[], "", &[]))
+        });
+        let mut plan_ask_rules = PermissionRuleset::default();
+        plan_ask_rules.insert("load_skill", "*", PermissionAction::Ask);
+        let plan_ask_cfg = PermissionConfig {
+            plan: plan_ask_rules,
+            ..PermissionConfig::default()
+        };
+        let mut env_ask =
+            make_env(root.path(), &work, llm_ask.clone(), false, FileHooksConfig::default());
+        env_ask.mode = AgentMode::Plan;
+        env_ask.skills = Arc::clone(&skills);
+        env_ask.permissions = PermissionEngine::new(plan_ask_cfg.clone());
+        let r4 = run_subagent(
+            &env_ask,
+            SubagentSpec {
+                task_id: "plan_ask_no_grant".to_string(),
+                role: "research".to_string(),
+                prompt: "noop".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4.status, SubagentStatus::Completed);
+        assert_eq!(llm_ask.recorded().len(), 1);
+
+        // 5. 同配置下若已有会话级放行覆盖到已发现技能，则仍暴露 load_skill、注入索引并允许实际调用
+        let llm_ask_granted = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+            assert!(tools.iter().any(|t| t.function.name == "load_skill"));
+            let sys = msgs[0].content.as_deref().unwrap_or("");
+            assert!(sys.contains("demo-skill"));
+            let tool_replies: Vec<&str> = msgs
+                .iter()
+                .filter(|m| m.role == "tool")
+                .filter_map(|m| m.content.as_deref())
+                .collect();
+            if tool_replies.is_empty() {
+                Ok(tool_call_outcome(
+                    "c1",
+                    "load_skill",
+                    json!({"name": "demo-skill"}),
+                ))
+            } else {
+                assert!(tool_replies[0].contains("SKILL_BODY_SENTINEL"));
+                Ok(final_json_outcome("ok", &[], "", &[]))
+            }
+        });
+        let mut granted_perms = PermissionEngine::new(plan_ask_cfg);
+        granted_perms.grant_session(AgentMode::Plan, "load_skill", "demo-skill");
+        let mut env_ask_granted = make_env(
+            root.path(),
+            &work,
+            llm_ask_granted.clone(),
+            false,
+            FileHooksConfig::default(),
+        );
+        env_ask_granted.mode = AgentMode::Plan;
+        env_ask_granted.skills = Arc::clone(&skills);
+        env_ask_granted.permissions = granted_perms;
+        let r5 = run_subagent(
+            &env_ask_granted,
+            SubagentSpec {
+                task_id: "plan_ask_granted".to_string(),
+                role: "research".to_string(),
+                prompt: "load demo-skill".to_string(),
+                max_steps: Some(3),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r5.status, SubagentStatus::Completed);
+        assert_eq!(llm_ask_granted.recorded().len(), 2);
     }
 
     #[tokio::test]
