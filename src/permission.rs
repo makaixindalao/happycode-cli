@@ -202,7 +202,6 @@ impl PermissionEngine {
 
     /// 派生带逻辑写隔离的权限引擎：不匹配 `paths` 的 `write_file`/`edit_file`
     /// 一律硬性返回 `PermissionAction::Deny`，不受会话放行或 Build 模式绕过
-    #[allow(dead_code)]
     pub fn with_owned_paths(&self, paths: Vec<String>) -> Self {
         let mut next = self.clone();
         next.owned_paths = Some(

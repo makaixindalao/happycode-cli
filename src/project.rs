@@ -92,7 +92,6 @@ impl TrustStore {
 
     /// 按 `(canonical_work_dir, resource_kind)` 复合键检查通用项目资源（如 `.happycode/agents/*.md`）信任状态。
     /// 若 `work_dir` 无法规范化则 fail-closed 返回 `NeedsApproval`，绝不回退或复用其他记录。
-    #[allow(dead_code)]
     pub fn check_scoped_resource(
         &self,
         work_dir: &Path,
@@ -111,7 +110,6 @@ impl TrustStore {
     }
 
     /// 按 `(canonical_work_dir, resource_kind)` 复合键记录通用项目资源信任指纹并原子落盘
-    #[allow(dead_code)]
     pub fn approve_scoped_resource(
         &mut self,
         work_dir: &Path,
@@ -193,7 +191,6 @@ pub fn read_shared_file(work_dir: &Path, path: &Path) -> Result<String> {
 ///
 /// 返回 `(content, truncated)`：当文件超过 `max_bytes` 时不会继续读入剩余内容，
 /// 并安全回退被截断边界处的半个多字节 UTF-8 字符。
-#[allow(dead_code)]
 pub fn read_shared_file_prefix(
     work_dir: &Path,
     path: &Path,
