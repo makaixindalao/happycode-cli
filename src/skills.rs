@@ -732,6 +732,7 @@ fn is_yaml_unindented_seq_item(line: &str) -> bool {
 }
 
 /// 优先识别未加引号的 `key: value` / `key:` 序列内映射项并校验其值，避免普通标量分支短路放行非法映射。
+/// 序列内映射键允许合法的 Unicode 普通键（顶层键仍保持 ASCII 标识符限制以防误吞中文正文）。
 fn classify_yaml_seq_item(
     item: &str,
     lines: &[&str],
@@ -743,12 +744,26 @@ fn classify_yaml_seq_item(
         && strip_yaml_comment(raw_key) == raw_key.trim_end()
         && (rest.is_empty() || rest.starts_with([' ', '\t']))
     {
-        if !is_yaml_mapping_key(raw_key) {
+        if !is_yaml_seq_mapping_key(raw_key) {
             return None;
         }
         return classify_yaml_value_spanning(rest.trim_start(), lines, next_idx);
     }
     classify_yaml_value_spanning(item, lines, next_idx)
+}
+
+fn is_yaml_seq_mapping_key(raw_key: &str) -> bool {
+    let key = raw_key.trim_end();
+    if key.is_empty() || key == "-" || key.starts_with("- ") || key.starts_with("-\t") {
+        return false;
+    }
+    let Some(first) = key.chars().next() else {
+        return false;
+    };
+    !matches!(
+        first,
+        '`' | '@' | '%' | ',' | ']' | '}' | '[' | '{' | '|' | '>' | '*' | '&' | '!' | '\'' | '"' | '#' | '?'
+    ) && !key.chars().any(char::is_control)
 }
 
 fn classify_yaml_value_spanning(
@@ -1649,6 +1664,16 @@ mod tests {
         );
         write_skill(
             &repo.path().join(".happycode/skills"),
+            "unicode-seq-key-dir",
+            "---\nname: review-zh\ndescription: Review code\nexamples:\n- 构建: make build\n- 测试: make test\n---\nUnicode seq body\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "unicode-seq-backtick",
+            "---\n# Setup\nSteps:\n- 构建: `make build`\n---\nKeep unicode body\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
             "review-dir",
             "---\nname: review\ndescription: Review code\nallowed-tools:\n- Read\n- Grep\n---\nReview body\n",
         );
@@ -1693,6 +1718,22 @@ mod tests {
 
         let md_quote = reg.load_body("md-quote").unwrap();
         assert!(md_quote.contains("remember this"), "引用正文丢失: {md_quote}");
+
+        // 零缩进 YAML 块序列中的合法中文映射键应正常解析，不丢失声明名称与描述也不泄露元数据
+        assert!(!reg.skills.contains_key("unicode-seq-key-dir"));
+        let review_zh = reg
+            .skills
+            .get("review-zh")
+            .expect("应按 frontmatter 声明名称注册中文映射键样例");
+        assert_eq!(review_zh.description, "Review code");
+        let review_zh_body = reg.load_body("review-zh").unwrap();
+        assert!(review_zh_body.contains("Unicode seq body"));
+        assert!(!review_zh_body.contains("examples:"));
+
+        // 中文映射键后接反引号 Markdown 命令仍应被拒绝，完整保留正文
+        let unicode_backtick = reg.load_body("unicode-seq-backtick").unwrap();
+        assert!(unicode_backtick.contains("`make build`"));
+        assert!(unicode_backtick.contains("Keep unicode body"));
 
         // 零缩进 YAML 块序列应被正常解析为 frontmatter，不回退目录名也不泄露元数据进正文
         assert!(!reg.skills.contains_key("review-dir"));
