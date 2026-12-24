@@ -527,13 +527,26 @@ impl ToolBox {
                         "Error: read_file 缺少必填字段 path".to_string(),
                     );
                 };
-                let target = self
-                    .resolve_safe_read_path(raw_path)
-                    .map(|p| normalize_rel_path(&self.display_relative(&p)))
-                    .unwrap_or_else(|_| normalize_rel_path(raw_path));
-                TargetResolution::Target(target)
+                match self.resolve_read_permission_target(raw_path) {
+                    Ok(target) => TargetResolution::Target(target),
+                    Err(err) => TargetResolution::ImmediateError(format!("Error: {err}")),
+                }
             }
-            "list_dir" | "find_files" | "grep" => {
+            "grep" => {
+                let raw_path = serde_json::from_str::<serde_json::Value>(arguments_json)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| ".".to_string());
+                match self.resolve_read_permission_target(&raw_path) {
+                    Ok(target) => TargetResolution::Target(target),
+                    Err(err) => TargetResolution::ImmediateError(format!("Error: {err}")),
+                }
+            }
+            "list_dir" | "find_files" => {
                 let raw_path = serde_json::from_str::<serde_json::Value>(arguments_json)
                     .ok()
                     .and_then(|v| {
@@ -759,14 +772,34 @@ impl ToolBox {
             bail!("安全限制：禁止访问工作目录之外的路径: {raw_path}");
         }
 
-        if canonical.is_file()
-            && (is_sensitive_secret_file(&canonical)
-                || is_sensitive_secret_file(Path::new(raw_path.trim())))
-        {
-            bail!("安全限制：禁止读取可能包含密钥的本地配置文件: {raw_path}");
-        }
-
+        ensure_readable_target(&canonical, raw_path)?;
         Ok(canonical)
+    }
+
+    /// 只读工具（read_file / grep）权限预检：复用敏感文件校验直接拦截凭据访问，
+    /// 同时保留合法目录搜索、额外只读目录及非敏感缺失/越界路径回退的既有语义。
+    fn resolve_read_permission_target(&self, raw_path: &str) -> Result<String> {
+        let raw_is_secret = is_sensitive_secret_file(Path::new(raw_path.trim()));
+        match self.resolve_canonical_candidate(raw_path) {
+            Ok(canonical) => {
+                let in_allowed_root =
+                    canonical.starts_with(&self.root) || self.is_in_extra_read_dirs(&canonical);
+                if in_allowed_root {
+                    ensure_readable_target(&canonical, raw_path)?;
+                    return Ok(normalize_rel_path(&self.display_relative(&canonical)));
+                }
+                if raw_is_secret {
+                    bail!("安全限制：禁止读取可能包含密钥的本地配置文件: {raw_path}");
+                }
+                Ok(normalize_rel_path(raw_path))
+            }
+            Err(_) => {
+                if raw_is_secret {
+                    bail!("安全限制：禁止读取可能包含密钥的本地配置文件: {raw_path}");
+                }
+                Ok(normalize_rel_path(raw_path))
+            }
+        }
     }
 
     /// 写入路径的安全校验：支持文件或父目录尚未存在的情况，同样防 ../ 与符号链接越界
@@ -947,6 +980,16 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn ensure_readable_target(canonical: &Path, raw_path: &str) -> Result<()> {
+    if canonical.is_file()
+        && (is_sensitive_secret_file(canonical)
+            || is_sensitive_secret_file(Path::new(raw_path.trim())))
+    {
+        bail!("安全限制：禁止读取可能包含密钥的本地配置文件: {raw_path}");
+    }
+    Ok(())
 }
 
 fn ensure_writable_target(path: &Path, display_path: &str) -> Result<()> {
@@ -2890,6 +2933,13 @@ mod tests {
             std::fs::write(sub.join(name), "SECRET_TOKEN_VALUE=sk-test\n").unwrap();
 
             let read_args = json!({ "path": rel }).to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("read_file", &read_args),
+                    TargetResolution::ImmediateError(_)
+                ),
+                "resolve_permission_target(read_file) 应拦截 {rel}"
+            );
             let read_res = tools.execute("read_file", &read_args, &cancel).await;
             assert!(read_res.starts_with("Error:"), "read_file 应拦截 {rel}: {read_res}");
 
@@ -2927,6 +2977,13 @@ mod tests {
             );
 
             let grep_single_args = json!({ "pattern": "SECRET_TOKEN_VALUE", "path": rel }).to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("grep", &grep_single_args),
+                    TargetResolution::ImmediateError(_)
+                ),
+                "resolve_permission_target(grep) 应拦截单文件 {rel}"
+            );
             let grep_single = tools.execute("grep", &grep_single_args, &cancel).await;
             assert!(grep_single.starts_with("Error:"), "grep 单文件应拦截 {rel}: {grep_single}");
 
@@ -2935,6 +2992,13 @@ mod tests {
                 "path": format!("s{idx}")
             })
             .to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("grep", &grep_dir_args),
+                    TargetResolution::Target(_)
+                ),
+                "resolve_permission_target(grep) 应放行目录 s{idx}"
+            );
             let grep_dir = tools.execute("grep", &grep_dir_args, &cancel).await;
             assert!(
                 !grep_dir.contains("sk-test") && !grep_dir.contains(name),
@@ -2988,9 +3052,15 @@ mod tests {
             let written = tools.execute("write_file", &write_args, &cancel).await;
             assert!(written.contains("已新建"), "{rel}: {written}");
 
-            let read_out = tools
-                .execute("read_file", &json!({ "path": rel }).to_string(), &cancel)
-                .await;
+            let read_args = json!({ "path": rel }).to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("read_file", &read_args),
+                    TargetResolution::Target(_)
+                ),
+                "resolve_permission_target(read_file) 应放行示例文件 {rel}"
+            );
+            let read_out = tools.execute("read_file", &read_args, &cancel).await;
             assert!(read_out.contains("SAMPLE_KEY=placeholder"), "{rel}: {read_out}");
 
             let edit_args = json!({
@@ -3006,13 +3076,15 @@ mod tests {
             let edited = tools.execute("edit_file", &edit_args, &cancel).await;
             assert!(edited.contains("已修改"), "{rel}: {edited}");
 
-            let grep_single = tools
-                .execute(
-                    "grep",
-                    &json!({ "pattern": "SAMPLE_KEY", "path": rel }).to_string(),
-                    &cancel,
-                )
-                .await;
+            let grep_single_args = json!({ "pattern": "SAMPLE_KEY", "path": rel }).to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("grep", &grep_single_args),
+                    TargetResolution::Target(_)
+                ),
+                "resolve_permission_target(grep) 应放行示例文件 {rel}"
+            );
+            let grep_single = tools.execute("grep", &grep_single_args, &cancel).await;
             assert!(grep_single.contains("SAMPLE_KEY=updated"), "{rel}: {grep_single}");
 
             if *name == "config.example.toml" {
@@ -3048,6 +3120,17 @@ mod tests {
 
             let alias_sensitive = dir.join("CONFIG.TOML");
             std::os::unix::fs::symlink(&normal, &alias_sensitive).unwrap();
+            assert!(matches!(
+                tools.resolve_permission_target("read_file", r#"{"path":"CONFIG.TOML"}"#),
+                TargetResolution::ImmediateError(_)
+            ));
+            assert!(matches!(
+                tools.resolve_permission_target(
+                    "grep",
+                    r#"{"pattern":"plain","path":"CONFIG.TOML"}"#
+                ),
+                TargetResolution::ImmediateError(_)
+            ));
             assert!(
                 tools
                     .execute("read_file", r#"{"path":"CONFIG.TOML"}"#, &cancel)
@@ -3064,6 +3147,17 @@ mod tests {
 
             let alias_to_secret = dir.join("innocent_link.txt");
             std::os::unix::fs::symlink(&real_secret_file, &alias_to_secret).unwrap();
+            assert!(matches!(
+                tools.resolve_permission_target("read_file", r#"{"path":"innocent_link.txt"}"#),
+                TargetResolution::ImmediateError(_)
+            ));
+            assert!(matches!(
+                tools.resolve_permission_target(
+                    "grep",
+                    r#"{"pattern":"SECRET","path":"innocent_link.txt"}"#
+                ),
+                TargetResolution::ImmediateError(_)
+            ));
             assert!(
                 tools
                     .execute("read_file", r#"{"path":"innocent_link.txt"}"#, &cancel)
@@ -3078,6 +3172,40 @@ mod tests {
                 TargetResolution::ImmediateError(_)
             ));
         }
+
+        // extra_read_dirs 中：普通文件保留 Target 放行，敏感文件在 read_file / grep 预检直接拒绝
+        let extra = make_temp_dir("secret_case_extra");
+        let extra_ok = extra.join("note.txt");
+        let extra_secret = extra.join("Config.toml");
+        std::fs::write(&extra_ok, "hello\n").unwrap();
+        std::fs::write(&extra_secret, "SECRET=1\n").unwrap();
+        let mut extra_tools = ToolBox::new(dir.clone()).unwrap();
+        extra_tools.add_extra_read_dir(extra.clone());
+        let ok_path = extra_ok.to_string_lossy();
+        let sec_path = extra_secret.to_string_lossy();
+        assert!(matches!(
+            extra_tools.resolve_permission_target("read_file", &json!({ "path": ok_path }).to_string()),
+            TargetResolution::Target(_)
+        ));
+        assert!(matches!(
+            extra_tools.resolve_permission_target(
+                "grep",
+                &json!({ "pattern": "hello", "path": ok_path }).to_string()
+            ),
+            TargetResolution::Target(_)
+        ));
+        assert!(matches!(
+            extra_tools.resolve_permission_target("read_file", &json!({ "path": sec_path }).to_string()),
+            TargetResolution::ImmediateError(_)
+        ));
+        assert!(matches!(
+            extra_tools.resolve_permission_target(
+                "grep",
+                &json!({ "pattern": "SECRET", "path": sec_path }).to_string()
+            ),
+            TargetResolution::ImmediateError(_)
+        ));
+        std::fs::remove_dir_all(extra).unwrap();
 
         std::fs::remove_dir_all(dir).unwrap();
     }
