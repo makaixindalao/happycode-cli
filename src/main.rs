@@ -7,6 +7,7 @@ mod composer;
 mod config;
 mod config_file;
 mod headless;
+mod history;
 mod hooks;
 mod inbox;
 mod input;
@@ -227,6 +228,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         sandbox: config.sandbox.clone(),
         project_guide: config.project_guide.clone(),
         session_id: Some(store.session_id().to_string()),
+        ..AgentOptions::default()
     };
 
     let active_model_label = config.model.clone();
@@ -984,6 +986,15 @@ fn dispatch_event(renderer: &mut StreamRenderer, event: AgentEvent<'_>) {
             usage,
             context_window,
         } => renderer.on_usage(usage, context_window),
+        AgentEvent::LlmRetry(notice) => {
+            tracing::warn!(
+                attempt = notice.attempt,
+                max_attempts = notice.max_attempts,
+                delay_ms = notice.delay_ms,
+                reason = notice.reason,
+                "LLM 请求重试中"
+            );
+        }
         AgentEvent::AutoPruned {
             pruned_count,
             saved_chars,
@@ -994,6 +1005,21 @@ fn dispatch_event(renderer: &mut StreamRenderer, event: AgentEvent<'_>) {
             summarized_count,
             kept_count,
         } => renderer.on_auto_compacted(before_tokens, after_tokens, summarized_count, kept_count),
+        AgentEvent::CheckpointCreated { id, label } => {
+            tracing::debug!(checkpoint_id = id, label, "已创建自动快照");
+        }
+        AgentEvent::HookBlocked { event, reason } => {
+            tracing::warn!(hook_event = event.as_str(), reason, "生命周期钩子阻断");
+        }
+        AgentEvent::HookFeedback { event, preview } => {
+            tracing::debug!(hook_event = event.as_str(), preview, "生命周期钩子反馈");
+        }
+        AgentEvent::ParallelProgress { label } => {
+            tracing::debug!(label, "并行执行进度");
+        }
+        AgentEvent::WorkflowStage { stage, detail } => {
+            tracing::debug!(stage, detail, "工作流阶段变化");
+        }
         AgentEvent::PasteArchived {
             path,
             line_count,
