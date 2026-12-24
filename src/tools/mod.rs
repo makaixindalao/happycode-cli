@@ -759,7 +759,10 @@ impl ToolBox {
             bail!("安全限制：禁止访问工作目录之外的路径: {raw_path}");
         }
 
-        if canonical.is_file() && is_sensitive_secret_file(&canonical) {
+        if canonical.is_file()
+            && (is_sensitive_secret_file(&canonical)
+                || is_sensitive_secret_file(Path::new(raw_path.trim())))
+        {
             bail!("安全限制：禁止读取可能包含密钥的本地配置文件: {raw_path}");
         }
 
@@ -947,10 +950,14 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn ensure_writable_target(path: &Path, display_path: &str) -> Result<()> {
-    if is_sensitive_secret_file(path) {
+    if is_sensitive_secret_file(path) || is_sensitive_secret_file(Path::new(display_path.trim())) {
         bail!("安全限制：禁止修改包含密钥的本地配置文件: {display_path}");
     }
-    if path.components().any(|c| c.as_os_str() == ".git") {
+    if path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+    }) {
         bail!("安全限制：禁止直接修改 .git 内部文件: {display_path}");
     }
     Ok(())
@@ -960,7 +967,11 @@ fn is_inside_git_dir(path: &Path, base: &Path) -> bool {
     path.strip_prefix(base)
         .unwrap_or(path)
         .components()
-        .any(|c| c.as_os_str() == ".git")
+        .any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        })
 }
 
 /// 防止模型把包含真实 API Key 的本地配置文件读进对话或误覆盖
@@ -968,9 +979,10 @@ fn is_sensitive_secret_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    name == "config.toml"
-        || name == ".env"
-        || (name.starts_with(".env.") && !name.ends_with(".example"))
+    let lower = name.to_ascii_lowercase();
+    lower == "config.toml"
+        || lower == ".env"
+        || (lower.starts_with(".env.") && !lower.ends_with(".example"))
 }
 
 #[cfg(test)]
@@ -2840,5 +2852,233 @@ mod tests {
 
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(outputs_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocks_secret_and_git_variants_case_insensitively_across_tools() {
+        let dir = make_temp_dir("secret_case");
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        // 敏感变体各自放入独立子目录，避免在大小写不敏感文件系统（如 APFS）下发生文件名冲突
+        let secret_variants = [
+            "Config.toml",
+            "CONFIG.TOML",
+            ".ENV",
+            ".env.Local",
+            ".ENV.PRODUCTION",
+        ];
+        for (idx, name) in secret_variants.iter().enumerate() {
+            let sub = dir.join(format!("s{idx}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let rel = format!("s{idx}/{name}");
+
+            // write_file 新建敏感文件必须在执行与权限预检均被拦截
+            let full_new_args = json!({ "path": rel, "content": "secret=1\n" }).to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("write_file", &full_new_args),
+                    TargetResolution::ImmediateError(_)
+                ),
+                "resolve_permission_target 应拦截新建 {rel}"
+            );
+            let write_create_res = tools.execute("write_file", &full_new_args, &cancel).await;
+            assert!(write_create_res.starts_with("Error:"), "write_file 新建应拦截 {rel}: {write_create_res}");
+            assert!(!dir.join(&rel).exists());
+
+            // 预置敏感文件，验证读取、覆盖写入、编辑、grep（单文件与目录遍历）、find_files 与权限预检全部拦截
+            std::fs::write(sub.join(name), "SECRET_TOKEN_VALUE=sk-test\n").unwrap();
+
+            let read_args = json!({ "path": rel }).to_string();
+            let read_res = tools.execute("read_file", &read_args, &cancel).await;
+            assert!(read_res.starts_with("Error:"), "read_file 应拦截 {rel}: {read_res}");
+
+            let write_overwrite_args = json!({ "path": rel, "content": "overwritten\n" }).to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("write_file", &write_overwrite_args),
+                    TargetResolution::ImmediateError(_)
+                ),
+                "resolve_permission_target 应拦截覆盖 {rel}"
+            );
+            let overwrite_res = tools
+                .execute("write_file", &write_overwrite_args, &cancel)
+                .await;
+            assert!(overwrite_res.starts_with("Error:"), "write_file 覆盖应拦截 {rel}: {overwrite_res}");
+
+            let edit_args = json!({
+                "path": rel,
+                "old_string": "sk-test",
+                "new_string": "sk-evil"
+            })
+            .to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("edit_file", &edit_args),
+                    TargetResolution::ImmediateError(_)
+                ),
+                "resolve_permission_target 应拦截编辑 {rel}"
+            );
+            let edit_res = tools.execute("edit_file", &edit_args, &cancel).await;
+            assert!(edit_res.starts_with("Error:"), "edit_file 应拦截 {rel}: {edit_res}");
+            assert_eq!(
+                std::fs::read_to_string(sub.join(name)).unwrap(),
+                "SECRET_TOKEN_VALUE=sk-test\n"
+            );
+
+            let grep_single_args = json!({ "pattern": "SECRET_TOKEN_VALUE", "path": rel }).to_string();
+            let grep_single = tools.execute("grep", &grep_single_args, &cancel).await;
+            assert!(grep_single.starts_with("Error:"), "grep 单文件应拦截 {rel}: {grep_single}");
+
+            let grep_dir_args = json!({
+                "pattern": "SECRET_TOKEN_VALUE",
+                "path": format!("s{idx}")
+            })
+            .to_string();
+            let grep_dir = tools.execute("grep", &grep_dir_args, &cancel).await;
+            assert!(
+                !grep_dir.contains("sk-test") && !grep_dir.contains(name),
+                "grep 目录遍历不应泄露 {rel}: {grep_dir}"
+            );
+
+            let find_args = json!({
+                "pattern": "*",
+                "path": format!("s{idx}")
+            })
+            .to_string();
+            let found = tools.execute("find_files", &find_args, &cancel).await;
+            assert!(
+                !found.contains(name),
+                "find_files 不应列出 {rel}: {found}"
+            );
+        }
+
+        // .git 大小写变体防护
+        for git_dir in [".git", ".GIT", ".Git"] {
+            let candidate = dir.join(git_dir).join("config");
+            assert!(is_inside_git_dir(&candidate, &dir), "应识别 {git_dir}");
+            assert!(
+                ensure_writable_target(&candidate, &format!("{git_dir}/config")).is_err(),
+                "应阻止写入 {git_dir}/config"
+            );
+            let write_git_args =
+                json!({ "path": format!("{git_dir}/config"), "content": "bad" }).to_string();
+            assert!(
+                matches!(
+                    tools.resolve_permission_target("write_file", &write_git_args),
+                    TargetResolution::ImmediateError(_)
+                ),
+                "resolve_permission_target 应拦截写入 {git_dir}/config"
+            );
+        }
+
+        // 示例模板文件（.env.example / .env.EXAMPLE / config.example.toml）仍可正常访问
+        let allowed_variants = [".env.example", ".env.EXAMPLE", "config.example.toml"];
+        for (idx, name) in allowed_variants.iter().enumerate() {
+            let sub = dir.join(format!("a{idx}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let rel = format!("a{idx}/{name}");
+            assert!(!is_sensitive_secret_file(Path::new(&rel)));
+
+            let write_args = json!({ "path": rel, "content": "SAMPLE_KEY=placeholder\n" }).to_string();
+            assert!(matches!(
+                tools.resolve_permission_target("write_file", &write_args),
+                TargetResolution::Target(_)
+            ));
+            let written = tools.execute("write_file", &write_args, &cancel).await;
+            assert!(written.contains("已新建"), "{rel}: {written}");
+
+            let read_out = tools
+                .execute("read_file", &json!({ "path": rel }).to_string(), &cancel)
+                .await;
+            assert!(read_out.contains("SAMPLE_KEY=placeholder"), "{rel}: {read_out}");
+
+            let edit_args = json!({
+                "path": rel,
+                "old_string": "placeholder",
+                "new_string": "updated"
+            })
+            .to_string();
+            assert!(matches!(
+                tools.resolve_permission_target("edit_file", &edit_args),
+                TargetResolution::Target(_)
+            ));
+            let edited = tools.execute("edit_file", &edit_args, &cancel).await;
+            assert!(edited.contains("已修改"), "{rel}: {edited}");
+
+            let grep_single = tools
+                .execute(
+                    "grep",
+                    &json!({ "pattern": "SAMPLE_KEY", "path": rel }).to_string(),
+                    &cancel,
+                )
+                .await;
+            assert!(grep_single.contains("SAMPLE_KEY=updated"), "{rel}: {grep_single}");
+
+            if *name == "config.example.toml" {
+                let find_res = tools
+                    .execute(
+                        "find_files",
+                        &json!({ "pattern": "*.toml", "path": format!("a{idx}") }).to_string(),
+                        &cancel,
+                    )
+                    .await;
+                assert!(find_res.contains("config.example.toml"), "{find_res}");
+
+                let grep_dir = tools
+                    .execute(
+                        "grep",
+                        &json!({ "pattern": "SAMPLE_KEY", "path": format!("a{idx}") }).to_string(),
+                        &cancel,
+                    )
+                    .await;
+                assert!(grep_dir.contains("SAMPLE_KEY=updated"), "{grep_dir}");
+            }
+        }
+
+        // 符号链接别名（原始名为敏感名指向普通文件，以及普通名指向敏感文件）均应被拦截
+        #[cfg(unix)]
+        {
+            let normal = dir.join("harmless.txt");
+            let real_secret = dir.join("real_cfg");
+            std::fs::create_dir_all(&real_secret).unwrap();
+            let real_secret_file = real_secret.join("Config.toml");
+            std::fs::write(&normal, "plain\n").unwrap();
+            std::fs::write(&real_secret_file, "SECRET=1\n").unwrap();
+
+            let alias_sensitive = dir.join("CONFIG.TOML");
+            std::os::unix::fs::symlink(&normal, &alias_sensitive).unwrap();
+            assert!(
+                tools
+                    .execute("read_file", r#"{"path":"CONFIG.TOML"}"#, &cancel)
+                    .await
+                    .starts_with("Error:")
+            );
+            assert!(matches!(
+                tools.resolve_permission_target(
+                    "write_file",
+                    r#"{"path":"CONFIG.TOML","content":"x"}"#
+                ),
+                TargetResolution::ImmediateError(_)
+            ));
+
+            let alias_to_secret = dir.join("innocent_link.txt");
+            std::os::unix::fs::symlink(&real_secret_file, &alias_to_secret).unwrap();
+            assert!(
+                tools
+                    .execute("read_file", r#"{"path":"innocent_link.txt"}"#, &cancel)
+                    .await
+                    .starts_with("Error:")
+            );
+            assert!(matches!(
+                tools.resolve_permission_target(
+                    "write_file",
+                    r#"{"path":"innocent_link.txt","content":"x"}"#
+                ),
+                TargetResolution::ImmediateError(_)
+            ));
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
