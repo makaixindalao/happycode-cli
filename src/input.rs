@@ -237,13 +237,11 @@ impl InputBox {
     }
 
     /// 设置 `@path` 补全使用的文件索引（供调用方显式绑定工作目录）
-    #[allow(dead_code)] // 由后续交互层单元接入
     pub fn set_file_index(&mut self, index: FileIndex) {
         self.file_index.set(index);
     }
 
     /// 刷新 `@path` 文件索引缓存
-    #[allow(dead_code)] // 由后续交互层单元接入
     pub fn refresh_file_index(&mut self) {
         self.file_index.refresh();
     }
@@ -1839,7 +1837,6 @@ impl Helper for InputHelper {}
 /// 通用终端交互选择器（供 `/sessions`、`/rewind` 等复用）。
 /// TTY 下支持 `↑↓` / `j` / `k` 移动、`Enter` 确认、`Esc` / `q` / `Ctrl+C` 取消；
 /// 非 TTY、哑终端或空列表时返回 `Ok(None)`，由调用方回退静态展示。
-#[allow(dead_code)] // 由后续交互层单元接入
 pub fn select_interactive(
     title: &str,
     items: &[(String, String)],

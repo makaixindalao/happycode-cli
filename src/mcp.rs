@@ -1,5 +1,4 @@
 //! 能力层：基于 stdio 的按需 MCP 客户端与元工具。
-#![allow(dead_code)]
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};

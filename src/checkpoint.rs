@@ -1,7 +1,5 @@
 //! 基础设施层：兼容 Git 与非 Git 目录的内容寻址自动快照与文件回滚引擎。
 
-#![allow(dead_code)]
-
 use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -192,7 +190,9 @@ struct ScanOutput {
     protected_paths: ProtectedPaths,
     next_cache: HashMap<PathBuf, StatCacheEntry>,
     ignore_rules: IgnoreRules,
+    #[cfg_attr(not(test), allow(dead_code))]
     cache_hits: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     hashed_files: usize,
 }
 

@@ -53,3 +53,36 @@ model = "deepseek-chat"
 # [models.pro]
 # model = "deepseek-v4-pro"
 # reasoning_effort = "max"
+
+# 可选：OS 级进程沙箱（macOS 使用 sandbox-exec，Linux 优先使用 bwrap，不可用时显式降级告警）
+# 项目级 .happycode/config.toml 包含 [sandbox] / [mcp] / [hooks] 时会强制经 TrustStore 确认
+# [sandbox]
+# mode = "workspace-write" # workspace-write（默认）| read-only | off
+# allow_network = false
+# extra_writable = []
+
+# 可选：按需 stdio MCP 服务器（零启动预热；仅配置 >= 1 个可信服务时暴露 mcp_list_tools / mcp_tool_schema / mcp_call）
+# [mcp.servers.example]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# description = "只读示例 MCP 服务"
+# idle_timeout_secs = 300
+# [mcp.servers.example.env]
+# API_TOKEN = ""
+
+# 可选：确定性生命周期命令钩子（stdin 传入标准 JSON 上下文；退出码 0 放行/回注反馈，退出码 2 阻断）
+# [[hooks.pre_tool_use]]
+# matcher = "bash"
+# command = "./scripts/check-command.sh"
+# timeout_secs = 10
+# strict = false
+#
+# [[hooks.post_tool_use]]
+# matcher = "edit_file|write_file"
+# command = "cargo fmt --check"
+# timeout_secs = 30
+#
+# [[hooks.stop]]
+# matcher = "*"
+# command = "./scripts/verify-before-stop.sh"
+# timeout_secs = 60

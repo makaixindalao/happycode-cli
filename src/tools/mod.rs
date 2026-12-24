@@ -139,7 +139,6 @@ impl ToolBox {
     }
 
     /// 返回当前工具箱的沙箱可用状态（策略显式为 `Off` 时返回 `Disabled`）
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sandbox_status(&self) -> SandboxStatus {
         if self.sandbox_policy.mode == SandboxMode::Off {
             SandboxStatus::Disabled
@@ -182,7 +181,6 @@ impl ToolBox {
     }
 
     /// 判断工具是否属于可安全并行执行的只读工具（含只读技能与 MCP 元查询工具）
-    #[allow(dead_code)]
     pub fn is_parallel_safe_read_tool(name: &str) -> bool {
         matches!(
             name,

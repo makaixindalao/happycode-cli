@@ -1,5 +1,4 @@
 //! 基础设施层：工具调用与结束阶段的确定性本地命令生命周期钩子引擎。
-#![allow(dead_code)]
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -683,12 +682,14 @@ fn build_shell_command(command: &str) -> Command {
     cmd
 }
 
+#[cfg(any(windows, test))]
 fn escape_ps_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
 }
 
 /// 构造带 UTF-8 BOM 与末尾执行哨兵的 PowerShell 钩子脚本（跨平台纯函数以便在 Unix 下编译测试）。
 /// 保留用户命令直接位于文件开头，避免破坏 `using namespace` / `using module` / `#Requires` / `param(...)` 等脚本头。
+#[cfg(any(windows, test))]
 fn build_windows_hook_script(command: &str) -> String {
     let separator = if command.ends_with('\n') { "" } else { "\n" };
     format!(
@@ -701,6 +702,7 @@ fn build_windows_hook_script(command: &str) -> String {
 /// 构造 Windows 保活包装脚本：统一无 BOM UTF-8 流编码、避免 Out-Default 80 列折行，
 /// 并结合末尾哨兵与 PowerShell 引擎调用 `& hook.ps1` 后的原生 `$?` / `$LASTEXITCODE`
 /// 准确区分正常结束、提前 `return`、无参/`exit 0` 与任意静态/动态路径触发的非零 `exit`。
+#[cfg(any(windows, test))]
 fn build_windows_wrapper_script(hook_ps1: &str, exit_tmp: &str, exit_file: &str) -> String {
     let hook_esc = escape_ps_single_quoted(hook_ps1);
     let tmp_esc = escape_ps_single_quoted(exit_tmp);

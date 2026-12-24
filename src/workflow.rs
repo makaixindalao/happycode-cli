@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! 基础设施层：声明式工作流解析、路由与状态持久化。
 
 use anyhow::{Context, Result, bail};
@@ -673,10 +672,6 @@ impl WorkflowStore {
         Self { workflows_dir }
     }
 
-    pub fn workflows_dir(&self) -> &Path {
-        &self.workflows_dir
-    }
-
     pub fn run_dir(&self, run_id: &str) -> Result<PathBuf> {
         validate_run_id(run_id)?;
         Ok(self.workflows_dir.join(run_id))
@@ -797,6 +792,7 @@ impl WorkflowStore {
     }
 
     /// 加载指定运行态并重置其中失败单元为 `Pending`，若状态有变更则原子回写磁盘
+    #[cfg(test)]
     pub fn reset_failed_units(&self, run_id: &str) -> Result<(WorkflowRunState, usize)> {
         let mut state = self.load(run_id)?;
         let before = state.clone();

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! 基础设施层：子代理角色定义与自定义角色加载。
 
 use anyhow::{Context, Result, bail};
@@ -107,6 +106,7 @@ impl AgentRoleRegistry {
     }
 
     /// 生成极简角色索引（仅角色名与一句话用途，按字节上限安全截断且不倾倒 system_prompt 正文）
+    #[cfg(test)]
     pub fn summary_for_prompt(&self) -> String {
         self.roles
             .values()

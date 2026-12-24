@@ -1,5 +1,4 @@
 //! 编排层：自适应 Workflow 状态机编排引擎（fast/standard/parallel 与断点续跑）。
-#![allow(dead_code)]
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;

@@ -461,43 +461,50 @@ impl<C: LlmClient> Agent<C> {
         self.model_limits.context_window
     }
 
-    #[allow(dead_code)]
     pub fn session_usage(&self) -> &SessionUsageStats {
         &self.session_usage
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn settled_len(&self) -> usize {
         self.history.settled_len()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn subagents_dir(&self) -> &Path {
         &self.subagents_dir
     }
 
-    #[allow(dead_code)]
+    /// 将本地命令输出等补充信息作为用户消息写入历史并立即持久化
+    pub fn inject_user_message(&mut self, content: String) {
+        let idx = self.history.len();
+        self.history.push(Message::user(content));
+        self.history.persist_range(idx..idx + 1);
+    }
+
+    /// 读取最近一条 Assistant 消息的正文文本（供工作流 MainTurn 阶段提取产物）
+    pub fn last_assistant_text(&self) -> Option<&str> {
+        self.history
+            .messages()
+            .iter()
+            .rev()
+            .find(|msg| msg.role == "assistant")
+            .and_then(|msg| msg.content.as_deref())
+    }
+
     pub fn skills(&self) -> &SkillRegistry {
         &self.skills
     }
 
-    #[allow(dead_code)]
     pub fn mcp(&self) -> &McpManager {
         &self.mcp
     }
 
-    #[allow(dead_code)]
     pub fn roles(&self) -> &AgentRoleRegistry {
         &self.roles
     }
 
-    #[allow(dead_code)]
-    pub fn hooks(&self) -> &HookRunner {
-        &self.hooks
-    }
-
     /// 构造供 `WorkflowOrchestrator` 复用的多子代理运行时环境快照
-    #[allow(dead_code)]
     pub fn subagent_env(&self) -> SubagentEnv<C> {
         SubagentEnv {
             client: Arc::clone(&self.client),
@@ -519,7 +526,6 @@ impl<C: LlmClient> Agent<C> {
     }
 
     /// 列出当前会话中可安全用于对话回滚/分叉的有效快照摘要（已过滤保护快照与失效边界）
-    #[allow(dead_code)]
     pub fn list_checkpoints(&self) -> Vec<CheckpointSummary> {
         let settled = self.history.settled_len();
         self.checkpoints
@@ -623,7 +629,6 @@ impl<C: LlmClient> Agent<C> {
     /// 回滚对话、工作区文件或两者同步回滚，并确保对话回滚记录 append-only `Rewind` 条目。
     /// `ChatOnly` / `Both` 将版本校验、绑定检查、文件恢复与日志追加合并至同一跨进程互斥区间
     /// （统一锁序：`cp_arc -> chat_bindings.lock -> index.lock`）。
-    #[allow(dead_code)]
     pub async fn rewind(&mut self, checkpoint_id: &str, scope: RewindScope) -> Result<RewindReport> {
         let Some(cp_arc) = self.checkpoints.as_ref().map(Arc::clone) else {
             bail!("当前会话未启用 Checkpoint 存储，无法执行 rewind");
@@ -718,7 +723,6 @@ impl<C: LlmClient> Agent<C> {
     }
 
     /// 按可选 Checkpoint 克隆活跃历史切片（不含 System Prompt），供 `/fork` 创建分支会话
-    #[allow(dead_code)]
     pub fn fork_messages(&self, checkpoint_id: Option<&str>) -> Result<Vec<Message>> {
         let keep_settled = match checkpoint_id {
             None => self.history.settled_len(),

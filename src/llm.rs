@@ -655,7 +655,6 @@ pub struct Usage {
 }
 
 /// 会话级累计 Token 用量与 Prompt Cache 命中统计
-#[allow(dead_code)] // 由后续编排层/交互层单元接入会话统计展示
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionUsageStats {
     pub requests: u64,
@@ -665,7 +664,6 @@ pub struct SessionUsageStats {
     pub cached_tokens: u64,
 }
 
-#[allow(dead_code)] // 由后续编排层/交互层单元接入会话统计展示
 impl SessionUsageStats {
     pub fn record(&mut self, usage: &Usage) {
         self.requests = self.requests.saturating_add(1);

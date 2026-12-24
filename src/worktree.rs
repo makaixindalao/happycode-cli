@@ -1,5 +1,4 @@
 //! 基础设施层：Git Worktree 物理隔离与安全波次合并。
-#![allow(dead_code)]
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};

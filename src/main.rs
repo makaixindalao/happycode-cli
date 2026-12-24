@@ -33,37 +33,51 @@ mod worktree;
 use anyhow::{Result, bail};
 use clap::Parser;
 use rustyline::error::ReadlineError;
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::process::Stdio;
 use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command as TokioCommand;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentEvent, AgentOptions};
 use crate::agents::AgentRoleRegistry;
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CheckpointStore, RewindScope};
 use crate::commands::{BUILTINS, Command, CommandRegistry};
 use crate::composer::Draft;
 use crate::config::{
     CliOverrides, Config, Connection, DEFAULT_CONTEXT_WINDOW, DEFAULT_EFFORT, TrustPrompt,
     default_home_dir,
 };
+use crate::headless::{
+    HeadlessOptions, JsonAccumulator, OutputFormat, StreamJsonEmitter, emit_fatal_error,
+    parse_allowed_tools,
+};
 use crate::hooks::HookRunner;
 use crate::inbox::{Inbox, SendMode};
-use crate::input::{InputBox, MenuItem};
+use crate::input::{FileIndex, InputBox, MenuItem, select_interactive};
 use crate::llm::{LlmClient, LlmTarget, ModelLimits, OpenAiClient, is_cancelled_error};
 use crate::mcp::McpManager;
 use crate::models::{EffortSource, EffortSupport, ModelCatalog, REASONING_EFFORTS};
+use crate::orchestrator::{WorkflowEvent, WorkflowOrchestrator};
 use crate::permission::{AgentMode, ApprovalDecision, PLAN_GLOB_PATTERN};
+use crate::sandbox::SandboxStatus;
 use crate::screen::{KEY_POLL, Screen, TICK};
 use crate::session::{SessionStore, default_sessions_dir, generate_session_id};
 use crate::skills::SkillRegistry;
 use crate::status::StatusInfo;
-use crate::style::{format_tokens, shorten_home};
+use crate::style::{format_tokens, shorten_home, strip_control};
 use crate::tools::ToolBox;
 use crate::ui::{Notice, StreamRenderer, WelcomeInfo};
+use crate::workflow::{UnitStatus, WorkflowRegistry, WorkflowRunState, WorkflowStore, WorkflowTier};
 use crate::worktree::WorktreeManager;
+
+/// `!cmd` 本地直跑捕获并保留在内存中的最大字节数（64 KiB）
+const MAX_LOCAL_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// 接口没有声明容量时的兜底值
 const DEFAULT_LIMITS: ModelLimits = ModelLimits {
@@ -100,6 +114,18 @@ struct Cli {
     /// 恢复历史会话（不带值默认恢复当前目录最近会话；也可传入具体 session_id）
     #[arg(long, num_args = 0..=1, default_missing_value = "latest")]
     resume: Option<String>,
+
+    /// 无头模式输出格式：text（默认）、json、stream-json
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    output_format: OutputFormat,
+
+    /// 单轮最大推理步数上限（需大于 0，常配合 `-p` 无头模式）
+    #[arg(long)]
+    max_turns: Option<usize>,
+
+    /// 限制允许调用的工具名称（支持逗号分隔或重复传入，如 `--allowed-tools read_file,grep`）
+    #[arg(long = "allowed-tools", value_delimiter = ',')]
+    allowed_tools: Vec<String>,
 }
 
 #[tokio::main]
@@ -113,9 +139,30 @@ async fn main() {
 
 async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     let cli = Cli::parse();
+    let is_headless = cli.prompt.is_some();
+    let output_format = cli.output_format;
+    let fatal_if_headless = |err: anyhow::Error| -> anyhow::Error {
+        if is_headless && output_format != OutputFormat::Text {
+            emit_fatal_error(output_format, "", &format!("{err:#}"));
+        }
+        err
+    };
+
+    if matches!(cli.max_turns, Some(0)) {
+        return Err(fatal_if_headless(anyhow::anyhow!("`--max-turns` 必须大于 0")));
+    }
+    let allowed_tools = parse_allowed_tools(&cli.allowed_tools).map_err(fatal_if_headless)?;
+    let headless_opts = HeadlessOptions {
+        format: output_format,
+        max_turns: cli.max_turns,
+        allowed_tools: allowed_tools.clone(),
+    };
+
     let cli_mode = match cli.mode.as_deref() {
         Some(raw) => Some(AgentMode::parse(raw).ok_or_else(|| {
-            anyhow::anyhow!("无效的权限模式 `{raw}`，可选值：build、plan")
+            fatal_if_headless(anyhow::anyhow!(
+                "无效的权限模式 `{raw}`，可选值：build、plan"
+            ))
         })?),
         None => None,
     };
@@ -129,7 +176,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
 
     let use_color = ui::should_use_color();
     let interactive_trust =
-        cli.prompt.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
+        !is_headless && io::stdin().is_terminal() && io::stdout().is_terminal();
     let mut config = Config::load_with_trust(&overrides, |prompt| {
         if !interactive_trust {
             eprintln!(
@@ -146,17 +193,21 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             return false;
         }
         prompt_project_trust(use_color, prompt)
-    })?;
+    })
+    .map_err(fatal_if_headless)?;
     let initial_mode = config.mode;
-    let client = OpenAiClient::new(&config)?;
+    let client = OpenAiClient::new(&config).map_err(fatal_if_headless)?;
     let initial_sandbox_policy = crate::sandbox::SandboxPolicy::from_config(
         &config.sandbox,
         initial_mode,
         config.work_dir.clone(),
         None,
     );
-    let tools = ToolBox::with_sandbox_policy(config.work_dir.clone(), initial_sandbox_policy)?;
+    let tools = ToolBox::with_sandbox_policy(config.work_dir.clone(), initial_sandbox_policy)
+        .map_err(fatal_if_headless)?;
+    let sandbox_status = tools.sandbox_status();
     let commands = CommandRegistry::load(tools.root());
+    let workflows = WorkflowRegistry::load(tools.root());
     let sessions_dir = default_sessions_dir();
 
     // 优先使用显式配置窗口，否则从接口 `/models` 自动探测（含最大输出预留），失败退回默认 128k
@@ -190,36 +241,78 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         &sessions_dir,
         tools.root(),
         &config.model,
-    )?;
+    )
+    .map_err(fatal_if_headless)?;
 
     let work_dir = tools.root().to_path_buf();
+    let mut current_workflows_dir = store.workflows_dir();
     tracing::info!(
         session_id = %store.session_id(),
         session_file = %store.file_path().display(),
         model = %config.model,
         context_window = model_limits.context_window,
         mode = initial_mode.as_str(),
+        sandbox = ?sandbox_status,
         "hac 会话已就绪"
     );
-    let options = build_agent_options(
+    let options = build_agent_options_with(
         &config,
         tools.root(),
         &store,
         model_limits,
         initial_mode,
         history_epoch,
+        cli.max_turns,
+        allowed_tools.clone(),
+        None,
     );
+    let skill_count = options.skills.list().len();
+    let mcp_server_count = options.mcp.server_summaries().len();
+    let role_count = options.roles.list().len();
+    let workflow_count = workflows.list().len();
+    let mcp_handle = options.mcp.clone();
 
     let active_model_label = config.model.clone();
 
-    // 若传入 `-p` 参数，进入无头单次执行模式（支持拼接管道 stdin）
+    // 若传入 `-p` 参数，进入无头单次执行模式（支持拼接管道 stdin 与 text/json/stream-json）
     if let Some(prompt_arg) = cli.prompt {
         let mut agent = Agent::new(client, tools, options, Some(store), restored_messages);
-        let full_prompt = compose_headless_prompt(&prompt_arg, &commands)?;
+        if let SandboxStatus::Degraded { reason } = &sandbox_status {
+            eprintln!(
+                "{}",
+                ui::format_notice(
+                    use_color,
+                    Notice::Warn,
+                    &format!("OS 进程沙箱已降级：{reason}"),
+                )
+            );
+        }
         if let Some(text) = effort_notice {
             eprintln!("{}", ui::format_notice(use_color, Notice::Warn, &text));
         }
-        return run_headless(&mut agent, &full_prompt, use_color).await;
+        let full_prompt = match compose_headless_prompt(&prompt_arg, &commands) {
+            Ok(p) => p,
+            Err(err) => {
+                if headless_opts.format != OutputFormat::Text {
+                    emit_fatal_error(headless_opts.format, agent.session_id(), &format!("{err:#}"));
+                }
+                drop(agent);
+                mcp_handle.shutdown_all().await;
+                return Err(err);
+            }
+        };
+        let res = run_headless(
+            &mut agent,
+            &full_prompt,
+            &work_dir,
+            &active_model_label,
+            &headless_opts,
+            use_color,
+        )
+        .await;
+        drop(agent);
+        mcp_handle.shutdown_all().await;
+        return res;
     }
 
     let screen = Screen::new(use_color);
@@ -234,11 +327,19 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             resumed_notice: resumed_notice.as_deref(),
             custom_command_count: commands.list().len(),
             log_dir: log_dir.as_deref(),
+            sandbox_status: Some(&sandbox_status),
+            skill_count,
+            mcp_server_count,
+            role_count,
+            workflow_count,
         },
         screen.cols(),
         use_color,
     );
 
+    if let SandboxStatus::Degraded { reason } = &sandbox_status {
+        notice(Notice::Warn, &format!("OS 进程沙箱已降级：{reason}"));
+    }
     if let Some(text) = effort_notice {
         notice(Notice::Warn, &text);
     }
@@ -250,13 +351,23 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     let mut agent = Agent::new(client, tools, options, Some(store), restored_messages);
     let mut current_effort = config.reasoning_effort.clone();
     let mut send_mode = config.send_mode;
-    let mut input_box = InputBox::new(Vec::new(), agent.mode(), use_color)?;
+    let mut input_box = match InputBox::new(Vec::new(), agent.mode(), use_color) {
+        Ok(b) => b,
+        Err(err) => {
+            drop(agent);
+            mcp_handle.shutdown_all().await;
+            return Err(err.into());
+        }
+    };
+    input_box.set_file_index(FileIndex::new(work_dir.clone()));
     // 运行期间发出的内容：可立刻送达的由 Agent 取走，其余在两轮之间按顺序处理
     let inbox = screen.inbox();
     agent.set_inbox(inbox.clone());
     let mut draft = Draft::default();
+    let is_tty = is_interactive_tty();
 
-    loop {
+    let repl_res: Result<()> = 'repl: loop {
+        mcp_handle.reap_idle().await;
         let support =
             EffortSupport::resolve(catalog.as_ref().unwrap_or(&NO_CATALOG), &current_model);
         let effort_options = effort_items(&support, current_effort.as_deref());
@@ -267,7 +378,10 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             reasoning_effort: current_effort.clone(),
             used_tokens: agent.estimated_context_tokens(),
             context_window: agent.context_window(),
-            cache_hit_pct: None,
+            cache_hit_pct: agent
+                .session_usage()
+                .cache_hit_rate()
+                .map(|r| (r * 100.0).round() as u64),
             mode: agent.mode(),
             active_progress: None,
             work_dir: work_dir.clone(),
@@ -290,9 +404,9 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             }
             Err(ReadlineError::Eof | ReadlineError::Interrupted) => {
                 println!("再见！");
-                break;
+                break 'repl Ok(());
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => break 'repl Err(err.into()),
         };
 
         let trimmed = input.trim();
@@ -306,42 +420,123 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
 
         if matches!(trimmed, "/exit" | "/quit" | "exit" | "quit") {
             println!("再见！");
-            break;
+            break 'repl Ok(());
+        }
+
+        // `!cmd` / `!+cmd` 本地直跑命令（不经模型审批，可选或直接带入对话上下文）
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            let (auto_inject, raw_cmd) = match rest.strip_prefix('+') {
+                Some(cmd) => (true, cmd.trim()),
+                None => (false, rest.trim()),
+            };
+            if raw_cmd.is_empty() {
+                notice(
+                    Notice::Info,
+                    "用法：!<命令> 本地直接执行（!+<命令> 直接将输出带入对话上下文）",
+                );
+                continue;
+            }
+            let cancel = CancellationToken::new();
+            let sig_task = spawn_ctrl_c_watcher(cancel.clone());
+            let (captured, exit_code, cancelled) =
+                run_local_command(raw_cmd, &work_dir, &cancel, use_color, screen.cols()).await;
+            sig_task.abort();
+            input_box.refresh_file_index();
+            let inject = auto_inject || ui::prompt_inject_local_output(use_color);
+            if inject {
+                let ctx = ui::format_local_command_context(raw_cmd, &captured, exit_code, cancelled);
+                agent.inject_user_message(ctx);
+                notice(Notice::Done, "已将命令输出加入对话上下文");
+            } else {
+                println!();
+            }
+            continue;
         }
 
         if trimmed == "/clear" {
             let new_id = generate_session_id();
-            let new_store =
-                SessionStore::create(sessions_dir.clone(), new_id, &work_dir, &current_model)?;
+            let new_store = match SessionStore::create(
+                sessions_dir.clone(),
+                new_id,
+                &work_dir,
+                &current_model,
+            ) {
+                Ok(s) => s,
+                Err(err) => break 'repl Err(err),
+            };
             let shown_id = new_store.session_id().to_string();
+            current_workflows_dir = new_store.workflows_dir();
             agent.clear_history(Some(new_store));
             notice(Notice::Done, &format!("已开启新会话 {shown_id}"));
             continue;
         }
 
         if trimmed == "/sessions" {
-            let list = SessionStore::list_sessions(&sessions_dir, Some(&work_dir), 10)?;
+            let list = match SessionStore::list_sessions(&sessions_dir, Some(&work_dir), 20) {
+                Ok(l) => l,
+                Err(err) => break 'repl Err(err),
+            };
             if list.is_empty() {
                 notice(Notice::Info, "当前目录还没有历史会话，发送第一条消息后会自动保存");
+                continue;
+            }
+            let rows: Vec<_> = list
+                .iter()
+                .map(|item| {
+                    let current = if item.session_id == agent.session_id() {
+                        "当前 · "
+                    } else {
+                        ""
+                    };
+                    let preview = if item.preview.is_empty() {
+                        "暂无对话"
+                    } else {
+                        &item.preview
+                    };
+                    let desc = format!("{current}{} 条 · {preview}", item.message_count);
+                    (item.session_id.clone(), desc)
+                })
+                .collect();
+            if is_tty {
+                match select_interactive("选择要切换的会话", &rows, use_color) {
+                    Ok(Some(idx)) => {
+                        let target_id = &list[idx].session_id;
+                        if target_id == agent.session_id() {
+                            notice(Notice::Info, "已在当前会话中");
+                            continue;
+                        }
+                        match open_or_fork_session(&sessions_dir, target_id, &work_dir, &current_model)
+                        {
+                            Ok((new_store, msgs, switch_notice, epoch)) => {
+                                current_workflows_dir = new_store.workflows_dir();
+                                if let Err(err) = rebuild_agent_in_place(
+                                    &mut agent,
+                                    &config,
+                                    &work_dir,
+                                    new_store,
+                                    msgs,
+                                    model_limits,
+                                    epoch,
+                                    cli.max_turns,
+                                    allowed_tools.clone(),
+                                    &mcp_handle,
+                                    &inbox,
+                                ) {
+                                    notice(Notice::Fail, &format!("切换会话失败：{err:#}"));
+                                } else {
+                                    let msg = switch_notice
+                                        .unwrap_or_else(|| format!("已切换至会话 {target_id}"));
+                                    notice(Notice::Done, &msg);
+                                }
+                            }
+                            Err(err) => notice(Notice::Fail, &format!("打开会话失败：{err:#}")),
+                        }
+                    }
+                    Ok(None) => notice(Notice::Info, "已取消切换会话"),
+                    Err(err) => notice(Notice::Fail, &format!("会话选择器异常：{err:#}")),
+                }
             } else {
                 ui::print_section(use_color, "最近会话，用 hac --resume <ID> 恢复");
-                let rows: Vec<_> = list
-                    .into_iter()
-                    .map(|item| {
-                        let current = if item.session_id == agent.session_id() {
-                            "当前 · "
-                        } else {
-                            ""
-                        };
-                        let preview = if item.preview.is_empty() {
-                            "暂无对话"
-                        } else {
-                            &item.preview
-                        };
-                        let desc = format!("{current}{} 条 · {preview}", item.message_count);
-                        (item.session_id, desc)
-                    })
-                    .collect();
                 ui::print_rows(use_color, screen.cols(), &rows);
                 println!();
             }
@@ -642,42 +837,474 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         if let Some(cmd) = Command::parse(trimmed) {
             match cmd {
                 Command::Rewind(arg) => {
-                    let msg = if arg.is_empty() {
-                        "/rewind 暂未接入，将在后续模块启用".to_string()
-                    } else {
-                        format!("/rewind {arg} 暂未接入，将在后续模块启用")
+                    let (mut target_id, mut scope) = match parse_rewind_args(&arg) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            notice(Notice::Fail, &format!("{err:#}"));
+                            continue;
+                        }
                     };
-                    notice(Notice::Info, &msg);
+                    if target_id.is_none() {
+                        let cps = agent.list_checkpoints();
+                        if cps.is_empty() {
+                            notice(
+                                Notice::Info,
+                                "当前会话暂无可用的 Checkpoint 快照（修改文件前会自动创建）",
+                            );
+                            continue;
+                        }
+                        let items: Vec<(String, String)> = cps
+                            .iter()
+                            .rev()
+                            .map(|cp| {
+                                (
+                                    cp.id.clone(),
+                                    format!(
+                                        "{} · {} 文件 · 消息 #{}",
+                                        cp.label, cp.file_count, cp.message_index
+                                    ),
+                                )
+                            })
+                            .collect();
+                        if is_tty {
+                            match select_interactive("选择要回滚的 Checkpoint", &items, use_color) {
+                                Ok(Some(idx)) => target_id = Some(items[idx].0.clone()),
+                                Ok(None) => {
+                                    notice(Notice::Info, "已取消回滚");
+                                    continue;
+                                }
+                                Err(err) => {
+                                    notice(Notice::Fail, &format!("快照选择器异常：{err:#}"));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            ui::print_section(
+                                use_color,
+                                "可用 Checkpoint（用法：/rewind <ID> [--chat|--files|--both]）",
+                            );
+                            ui::print_rows(use_color, screen.cols(), &items);
+                            println!();
+                            continue;
+                        }
+                    }
+                    let target_id = target_id.expect("已选择目标 Checkpoint");
+                    if scope.is_none() {
+                        if is_tty {
+                            let scope_items = vec![
+                                ("both".to_string(), "同时回滚对话历史与工作区文件".to_string()),
+                                ("chat".to_string(), "仅回滚对话历史".to_string()),
+                                (
+                                    "files".to_string(),
+                                    "仅回滚工作区文件（保留对话）".to_string(),
+                                ),
+                            ];
+                            match select_interactive("选择回滚范围", &scope_items, use_color) {
+                                Ok(Some(0)) => scope = Some(RewindScope::Both),
+                                Ok(Some(1)) => scope = Some(RewindScope::ChatOnly),
+                                Ok(Some(2)) => scope = Some(RewindScope::FilesOnly),
+                                Ok(_) => {
+                                    notice(Notice::Info, "已取消回滚");
+                                    continue;
+                                }
+                                Err(err) => {
+                                    notice(Notice::Fail, &format!("回滚范围选择器异常：{err:#}"));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            notice(
+                                Notice::Fail,
+                                "非交互模式下请显式指定回滚范围：--chat、--files 或 --both",
+                            );
+                            continue;
+                        }
+                    }
+                    let scope = scope.expect("已选择回滚范围");
+                    match agent.rewind(&target_id, scope).await {
+                        Ok(report) => {
+                            input_box.refresh_file_index();
+                            let scope_label = match scope {
+                                RewindScope::ChatOnly => "对话",
+                                RewindScope::FilesOnly => "文件",
+                                RewindScope::Both => "对话与文件",
+                            };
+                            let mut msg = format!("已回滚{scope_label}至 {target_id}");
+                            if scope != RewindScope::ChatOnly {
+                                msg.push_str(&format!(
+                                    "（恢复 {} 文件 · 删除 {} 文件 · 未变更 {} 文件）",
+                                    report.restored_files.len(),
+                                    report.deleted_files.len(),
+                                    report.unchanged_count
+                                ));
+                            }
+                            if let Some(safety) = report.safety_checkpoint_id {
+                                msg.push_str(&format!("，保护快照 {safety}"));
+                            }
+                            notice(Notice::Done, &msg);
+                        }
+                        Err(err) => notice(Notice::Fail, &format!("回滚失败：{err:#}")),
+                    }
                     continue;
                 }
                 Command::Fork(arg) => {
-                    let msg = if arg.is_empty() {
-                        "/fork 暂未接入，将在后续模块启用".to_string()
-                    } else {
-                        format!("/fork {arg} 暂未接入，将在后续模块启用")
+                    let cp_id = (!arg.trim().is_empty()).then_some(arg.trim());
+                    let forked_msgs = match agent.fork_messages(cp_id) {
+                        Ok(msgs) => msgs,
+                        Err(err) => {
+                            notice(Notice::Fail, &format!("准备分叉历史失败：{err:#}"));
+                            continue;
+                        }
                     };
-                    notice(Notice::Info, &msg);
+                    let origin_id = agent.session_id().to_string();
+                    let count = forked_msgs.len();
+                    match fork_session_with_archives(
+                        &sessions_dir,
+                        &origin_id,
+                        &work_dir,
+                        &current_model,
+                        forked_msgs,
+                    ) {
+                        Ok((new_store, rewritten_msgs)) => {
+                            let new_id = new_store.session_id().to_string();
+                            current_workflows_dir = new_store.workflows_dir();
+                            if let Err(err) = rebuild_agent_in_place(
+                                &mut agent,
+                                &config,
+                                &work_dir,
+                                new_store,
+                                rewritten_msgs,
+                                model_limits,
+                                Some(0),
+                                cli.max_turns,
+                                allowed_tools.clone(),
+                                &mcp_handle,
+                                &inbox,
+                            ) {
+                                notice(Notice::Fail, &format!("切入分叉会话失败：{err:#}"));
+                            } else if let Some(cp) = cp_id {
+                                notice(
+                                    Notice::Done,
+                                    &format!("已从 {origin_id} 的快照 {cp} 分叉为新会话 {new_id}（{count} 条消息）"),
+                                );
+                            } else {
+                                notice(
+                                    Notice::Done,
+                                    &format!("已从 {origin_id} 分叉为新会话 {new_id}（{count} 条消息）"),
+                                );
+                            }
+                        }
+                        Err(err) => notice(Notice::Fail, &format!("分叉会话失败：{err:#}")),
+                    }
                     continue;
                 }
                 Command::Workflow(arg) => {
-                    let msg = if arg.is_empty() {
-                        "/workflow 暂未接入，将在后续模块启用".to_string()
-                    } else {
-                        format!("/workflow {arg} 暂未接入，将在后续模块启用")
+                    let wf_cmd = match parse_workflow_args(&arg) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            notice(Notice::Fail, &format!("{err:#}"));
+                            continue;
+                        }
                     };
-                    notice(Notice::Info, &msg);
+                    let wf_store = WorkflowStore::new(current_workflows_dir.clone());
+                    match wf_cmd {
+                        WorkflowCommand::List => {
+                            let defs = workflows.list();
+                            ui::print_section(use_color, "可用工作流");
+                            let rows: Vec<_> = defs
+                                .into_iter()
+                                .map(|def| {
+                                    let src = def
+                                        .source_path
+                                        .as_deref()
+                                        .map(shorten_home)
+                                        .unwrap_or_else(|| "内置".to_string());
+                                    (
+                                        def.name.clone(),
+                                        format!(
+                                            "{} · {} 阶段 · 默认 {} · {src}",
+                                            def.description,
+                                            def.stages.len(),
+                                            def.default_tier.as_str()
+                                        ),
+                                    )
+                                })
+                                .collect();
+                            ui::print_rows(use_color, screen.cols(), &rows);
+
+                            match wf_store.list_runs() {
+                                Ok(runs) if !runs.is_empty() => {
+                                    ui::print_section(use_color, "当前会话工作流记录");
+                                    let run_rows: Vec<_> = runs
+                                        .into_iter()
+                                        .take(10)
+                                        .map(|r| {
+                                            let done = r
+                                                .stages
+                                                .iter()
+                                                .filter(|s| {
+                                                    matches!(
+                                                        s.status,
+                                                        UnitStatus::Completed | UnitStatus::Skipped
+                                                    ) && s.approved
+                                                })
+                                                .count();
+                                            let preview = crate::style::fit(&r.task, 40);
+                                            (
+                                                r.run_id,
+                                                format!(
+                                                    "{} ({}) · {} · {done}/{} 阶段 · {preview}",
+                                                    r.workflow_name,
+                                                    r.tier.as_str(),
+                                                    unit_status_label(r.status),
+                                                    r.stages.len(),
+                                                ),
+                                            )
+                                        })
+                                        .collect();
+                                    ui::print_rows(use_color, screen.cols(), &run_rows);
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    notice(Notice::Warn, &format!("读取工作流记录失败：{err:#}"));
+                                }
+                            }
+                            ui::print_section(use_color, "用法");
+                            ui::print_rows(
+                                use_color,
+                                screen.cols(),
+                                &[
+                                    (
+                                        "/workflow <名称> [--tier auto|fast|standard|parallel] <任务>"
+                                            .to_string(),
+                                        "启动新工作流".to_string(),
+                                    ),
+                                    (
+                                        "/workflow resume [run_id]".to_string(),
+                                        "从检查点或人工门禁续跑".to_string(),
+                                    ),
+                                    (
+                                        "/workflow retry [run_id] [unit_or_stage] [--force]"
+                                            .to_string(),
+                                        "重试失败阶段或单元".to_string(),
+                                    ),
+                                ],
+                            );
+                            println!();
+                        }
+                        WorkflowCommand::Start { name, tier, goal } => {
+                            let Some(def) = workflows.get(&name) else {
+                                let names: Vec<&str> =
+                                    workflows.list().into_iter().map(|d| d.name.as_str()).collect();
+                                notice(
+                                    Notice::Fail,
+                                    &format!("未知工作流 `{name}`，可选：{}", names.join("、")),
+                                );
+                                continue;
+                            };
+                            let cancel = CancellationToken::new();
+                            let sig_task = spawn_ctrl_c_watcher(cancel.clone());
+                            let live = screen.begin(
+                                status,
+                                &format!("工作流 {name}"),
+                                std::mem::take(&mut draft),
+                            );
+                            let res = with_live(
+                                &screen,
+                                run_workflow_start(
+                                    def,
+                                    &goal,
+                                    tier,
+                                    &mut agent,
+                                    &wf_store,
+                                    &screen,
+                                    use_color,
+                                    cancel.clone(),
+                                ),
+                                |line| {
+                                    accept_line(&mut input_box, &inbox, line, send_mode, &commands);
+                                },
+                            )
+                            .await;
+                            sig_task.abort();
+                            screen.set_progress(None);
+                            draft = live.finish();
+                            input_box.refresh_file_index();
+                            report_workflow_result(use_color, res);
+                        }
+                        WorkflowCommand::Resume { run_id } => {
+                            let target = match resolve_workflow_run(&wf_store, run_id.as_deref(), false, is_tty, use_color) {
+                                Ok(Some(state)) => state,
+                                Ok(None) => continue,
+                                Err(err) => {
+                                    notice(Notice::Fail, &format!("{err:#}"));
+                                    continue;
+                                }
+                            };
+                            let Some(def) = workflows.get(&target.workflow_name) else {
+                                notice(
+                                    Notice::Fail,
+                                    &format!("未找到工作流定义 `{}`，无法续跑 {}", target.workflow_name, target.run_id),
+                                );
+                                continue;
+                            };
+                            let cancel = CancellationToken::new();
+                            let sig_task = spawn_ctrl_c_watcher(cancel.clone());
+                            let live = screen.begin(
+                                status,
+                                &format!("续跑 {}", target.run_id),
+                                std::mem::take(&mut draft),
+                            );
+                            let res = with_live(
+                                &screen,
+                                run_workflow_resume(
+                                    &target.run_id,
+                                    def,
+                                    &mut agent,
+                                    &wf_store,
+                                    &screen,
+                                    use_color,
+                                    cancel.clone(),
+                                ),
+                                |line| {
+                                    accept_line(&mut input_box, &inbox, line, send_mode, &commands);
+                                },
+                            )
+                            .await;
+                            sig_task.abort();
+                            screen.set_progress(None);
+                            draft = live.finish();
+                            input_box.refresh_file_index();
+                            report_workflow_result(use_color, res);
+                        }
+                        WorkflowCommand::Retry {
+                            run_id,
+                            target,
+                            force,
+                        } => {
+                            let state = match resolve_workflow_run(&wf_store, run_id.as_deref(), true, is_tty, use_color) {
+                                Ok(Some(s)) => s,
+                                Ok(None) => continue,
+                                Err(err) => {
+                                    notice(Notice::Fail, &format!("{err:#}"));
+                                    continue;
+                                }
+                            };
+                            let Some(def) = workflows.get(&state.workflow_name) else {
+                                notice(
+                                    Notice::Fail,
+                                    &format!("未找到工作流定义 `{}`，无法重试 {}", state.workflow_name, state.run_id),
+                                );
+                                continue;
+                            };
+                            let cancel = CancellationToken::new();
+                            let sig_task = spawn_ctrl_c_watcher(cancel.clone());
+                            let live = screen.begin(
+                                status,
+                                &format!("重试 {}", state.run_id),
+                                std::mem::take(&mut draft),
+                            );
+                            let res = with_live(
+                                &screen,
+                                run_workflow_retry(
+                                    &state.run_id,
+                                    target.as_deref(),
+                                    force,
+                                    def,
+                                    &mut agent,
+                                    &wf_store,
+                                    &screen,
+                                    use_color,
+                                    cancel.clone(),
+                                ),
+                                |line| {
+                                    accept_line(&mut input_box, &inbox, line, send_mode, &commands);
+                                },
+                            )
+                            .await;
+                            sig_task.abort();
+                            screen.set_progress(None);
+                            draft = live.finish();
+                            input_box.refresh_file_index();
+                            report_workflow_result(use_color, res);
+                        }
+                    }
                     continue;
                 }
                 Command::Skills => {
-                    notice(Notice::Info, "/skills 暂未接入，将在后续模块启用");
+                    let skills = agent.skills().list();
+                    if skills.is_empty() {
+                        notice(
+                            Notice::Info,
+                            "未发现可用技能；可新建 .happycode/skills/<名称>/SKILL.md（兼容 .agents/.claude/.codex）",
+                        );
+                    } else {
+                        ui::print_section(use_color, "已发现技能（按需经 load_skill 加载正文）");
+                        let rows: Vec<_> = skills
+                            .into_iter()
+                            .map(|skill| {
+                                (
+                                    skill.name.clone(),
+                                    format!(
+                                        "{} · {} · {}",
+                                        skill.source.label(),
+                                        skill.description,
+                                        shorten_home(&skill.path)
+                                    ),
+                                )
+                            })
+                            .collect();
+                        ui::print_rows(use_color, screen.cols(), &rows);
+                        println!();
+                    }
+                    for warn in &agent.skills().notices {
+                        notice(Notice::Warn, warn);
+                    }
                     continue;
                 }
                 Command::Mcp => {
-                    notice(Notice::Info, "/mcp 暂未接入，将在后续模块启用");
+                    let servers = agent.mcp().server_summaries();
+                    if servers.is_empty() {
+                        notice(
+                            Notice::Info,
+                            "未配置可信 MCP 服务器；可在 config.toml 添加 [mcp.servers.<名称>]（项目级需 TrustStore 确认）",
+                        );
+                    } else {
+                        ui::print_section(
+                            use_color,
+                            "已配置 MCP 服务器（按需懒启动，仅暴露 3 个元工具）",
+                        );
+                        ui::print_rows(use_color, screen.cols(), &servers);
+                        println!();
+                    }
                     continue;
                 }
                 Command::Agents => {
-                    notice(Notice::Info, "/agents 暂未接入，将在后续模块启用");
+                    let roles = agent.roles().list();
+                    ui::print_section(use_color, "子代理角色（支持 ~/.happycode/agents/*.md 与 .happycode/agents/*.md 覆写）");
+                    let rows: Vec<_> = roles
+                        .into_iter()
+                        .map(|role| {
+                            let access = if role.read_only { "只读" } else { "读写" };
+                            let model = role.model.as_deref().unwrap_or("继承");
+                            let src = role
+                                .source_path
+                                .as_deref()
+                                .map(|p| format!(" · {}", shorten_home(p)))
+                                .unwrap_or_else(|| " · 内置".to_string());
+                            (
+                                role.name.clone(),
+                                format!(
+                                    "{access} · {} · {} 步 · 模型 {model} · {}{src}",
+                                    role.isolation.as_str(),
+                                    role.max_steps,
+                                    role.description
+                                ),
+                            )
+                        })
+                        .collect();
+                    ui::print_rows(use_color, screen.cols(), &rows);
+                    println!();
                     continue;
                 }
                 Command::Help
@@ -709,6 +1336,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         let sig_task = spawn_ctrl_c_watcher(cancel.clone());
         let live = screen.begin(status, "思考中", std::mem::take(&mut draft));
         let mut renderer = StreamRenderer::new(screen.clone(), use_color, false);
+        renderer.seed_session_usage(agent.session_usage());
 
         let turn_res = with_live(
             &screen,
@@ -748,9 +1376,11 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                 notice(Notice::Fail, &format!("本轮失败：{err:#}"));
             }
         }
-    }
+    };
 
-    Ok(())
+    drop(agent);
+    mcp_handle.shutdown_all().await;
+    repl_res
 }
 
 /// 等待任务完成，期间响应键盘输入，并持续推进底栏的转圈与耗时
@@ -828,10 +1458,12 @@ fn effort_items(support: &EffortSupport, current: Option<&str>) -> Vec<MenuItem>
         .collect()
 }
 
-/// 运行期间发出的一行能否直接送达模型：内置命令须在两轮之间执行，其余取决于发送方式
+/// 运行期间发出的一行能否直接送达模型：内置命令与 `!cmd` 须在两轮之间执行，其余取决于发送方式
 fn deliverable_prompt(line: &str, mode: SendMode, commands: &CommandRegistry) -> Option<String> {
-    let first = line.split_whitespace().next().unwrap_or(line);
-    let is_local = matches!(line, "exit" | "quit" | "/quit")
+    let trimmed = line.trim_start();
+    let first = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let is_local = trimmed.starts_with('!')
+        || matches!(trimmed, "exit" | "quit" | "/quit")
         || first
             .strip_prefix('/')
             .is_some_and(|name| BUILTINS.iter().any(|builtin| builtin.name == name));
@@ -908,27 +1540,805 @@ fn compose_headless_prompt(prompt_arg: &str, commands: &CommandRegistry) -> Resu
 async fn run_headless(
     agent: &mut Agent<OpenAiClient>,
     prompt: &str,
+    work_dir: &Path,
+    model: &str,
+    options: &HeadlessOptions,
     use_color: bool,
 ) -> Result<()> {
     let cancel = CancellationToken::new();
     let sig_task = spawn_ctrl_c_watcher(cancel.clone());
-    let mut renderer = StreamRenderer::new(Screen::new(use_color), use_color, true);
+    let mode = agent.mode().as_str().to_string();
+    let session_id = agent.session_id().to_string();
 
-    let res = agent
-        .run_turn(
-            prompt,
-            &cancel,
-            |event| dispatch_event(&mut renderer, event),
-            |_| {
-                // 无头模式无法交互确认：命中 `ask` 权限规则时保守拒绝
-                ApprovalDecision::Deny
-            },
-        )
-        .await;
+    let res = match options.format {
+        OutputFormat::Text => {
+            let mut renderer = StreamRenderer::new(Screen::new(use_color), use_color, true);
+            renderer.seed_session_usage(agent.session_usage());
+            let run_res = agent
+                .run_turn(
+                    prompt,
+                    &cancel,
+                    |event| dispatch_event(&mut renderer, event),
+                    |_| ApprovalDecision::Deny,
+                )
+                .await;
+            renderer.finish_if_open();
+            run_res
+        }
+        OutputFormat::Json => {
+            let mut acc = JsonAccumulator::new(&session_id, model, &mode);
+            let run_res = agent
+                .run_turn(
+                    prompt,
+                    &cancel,
+                    |event| acc.on_event(event),
+                    |_| ApprovalDecision::Deny,
+                )
+                .await;
+            match &run_res {
+                Ok(()) => acc.finish(true, false, agent.session_usage(), None),
+                Err(err) => {
+                    let cancelled = is_cancelled_error(err) || cancel.is_cancelled();
+                    acc.finish(false, cancelled, agent.session_usage(), Some(&format!("{err:#}")));
+                }
+            }
+            let io_res = acc.emit_stdout();
+            run_res.and(io_res.map_err(Into::into))
+        }
+        OutputFormat::StreamJson => {
+            let mut emitter = StreamJsonEmitter::new();
+            emitter.emit_init(&session_id, model, &mode, work_dir, options);
+            let run_res = agent
+                .run_turn(
+                    prompt,
+                    &cancel,
+                    |event| emitter.on_event(event),
+                    |_| ApprovalDecision::Deny,
+                )
+                .await;
+            match &run_res {
+                Ok(()) => emitter.emit_result(true, false, &session_id, agent.session_usage(), None),
+                Err(err) => {
+                    let cancelled = is_cancelled_error(err) || cancel.is_cancelled();
+                    let msg = format!("{err:#}");
+                    emitter.emit_error(&msg, cancelled);
+                    emitter.emit_result(
+                        false,
+                        cancelled,
+                        &session_id,
+                        agent.session_usage(),
+                        Some(&msg),
+                    );
+                }
+            }
+            let io_res = emitter.check_io();
+            run_res.and(io_res.map_err(Into::into))
+        }
+    };
 
     sig_task.abort();
-    renderer.finish_if_open();
     res
+}
+
+fn is_interactive_tty() -> bool {
+    io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
+}
+
+/// `!cmd` / `!+cmd` 本地命令直跑：实时打印输出并捕获有限缓冲供可选注入对话上下文
+async fn run_local_command(
+    command: &str,
+    work_dir: &Path,
+    cancel: &CancellationToken,
+    use_color: bool,
+    cols: usize,
+) -> (String, Option<i32>, bool) {
+    ui::print_local_command_header(use_color, cols, command);
+    let mut cmd = if cfg!(unix) {
+        let mut c = TokioCommand::new("sh");
+        c.arg("-c").arg(command);
+        #[cfg(unix)]
+        c.process_group(0);
+        c
+    } else {
+        let mut c = TokioCommand::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    };
+    cmd.current_dir(work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("启动命令失败: {err}");
+            eprintln!("    {}", strip_control(&msg));
+            ui::print_local_command_status(use_color, None, false);
+            return (msg, None, false);
+        }
+    };
+
+    let mut stdout_lines = child.stdout.take().map(|s| BufReader::new(s).lines());
+    let mut stderr_lines = child.stderr.take().map(|s| BufReader::new(s).lines());
+    let mut captured = String::new();
+    let mut truncated = false;
+    let mut cancelled = false;
+    let mut stdout_done = stdout_lines.is_none();
+    let mut stderr_done = stderr_lines.is_none();
+
+    let mut append_line = |line: &str| {
+        if truncated {
+            return;
+        }
+        let needed = line.len() + 1;
+        if captured.len() + needed > MAX_LOCAL_CAPTURE_BYTES {
+            truncated = true;
+            captured.push_str("... (本地输出超过 64 KiB，后续内容已省略)\n");
+            return;
+        }
+        captured.push_str(line);
+        captured.push('\n');
+    };
+
+    while !stdout_done || !stderr_done {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                let _ = child.kill().await;
+                break;
+            }
+            res = async {
+                match stdout_lines.as_mut() {
+                    Some(lines) => lines.next_line().await,
+                    None => std::future::pending().await,
+                }
+            }, if !stdout_done => {
+                match res {
+                    Ok(Some(line)) => {
+                        let clean = strip_control(&line);
+                        println!("    {clean}");
+                        append_line(&clean);
+                    }
+                    Ok(None) | Err(_) => stdout_done = true,
+                }
+            }
+            res = async {
+                match stderr_lines.as_mut() {
+                    Some(lines) => lines.next_line().await,
+                    None => std::future::pending().await,
+                }
+            }, if !stderr_done => {
+                match res {
+                    Ok(Some(line)) => {
+                        let clean = strip_control(&line);
+                        eprintln!("    {clean}");
+                        append_line(&clean);
+                    }
+                    Ok(None) | Err(_) => stderr_done = true,
+                }
+            }
+        }
+    }
+
+    let exit_code = if cancelled {
+        let _ = child.wait().await;
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
+            status = child.wait() => status.ok().and_then(|s| s.code()),
+        }
+    };
+
+    ui::print_local_command_status(use_color, exit_code, cancelled);
+    (captured, exit_code, cancelled)
+}
+
+fn parse_rewind_args(arg: &str) -> Result<(Option<String>, Option<RewindScope>)> {
+    let mut id: Option<String> = None;
+    let mut scope: Option<RewindScope> = None;
+    for token in arg.split_whitespace() {
+        let parsed_scope = match token {
+            "--chat" => Some(RewindScope::ChatOnly),
+            "--files" => Some(RewindScope::FilesOnly),
+            "--both" => Some(RewindScope::Both),
+            _ => None,
+        };
+        if let Some(next_scope) = parsed_scope {
+            if let Some(prev) = scope
+                && prev != next_scope
+            {
+                bail!("回滚范围参数冲突，只能指定 --chat、--files、--both 之一");
+            }
+            scope = Some(next_scope);
+        } else if token.starts_with('-') {
+            bail!("未知参数 `{token}`，用法：/rewind [ID] [--chat|--files|--both]");
+        } else if id.is_none() {
+            id = Some(token.to_string());
+        } else {
+            bail!("多余的位置参数 `{token}`，用法：/rewind [ID] [--chat|--files|--both]");
+        }
+    }
+    Ok((id, scope))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkflowCommand {
+    List,
+    Start {
+        name: String,
+        tier: WorkflowTier,
+        goal: String,
+    },
+    Resume {
+        run_id: Option<String>,
+    },
+    Retry {
+        run_id: Option<String>,
+        target: Option<String>,
+        force: bool,
+    },
+}
+
+fn parse_workflow_tier(raw: &str) -> Option<WorkflowTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(WorkflowTier::Auto),
+        "fast" => Some(WorkflowTier::Fast),
+        "standard" => Some(WorkflowTier::Standard),
+        "parallel" => Some(WorkflowTier::Parallel),
+        _ => None,
+    }
+}
+
+fn parse_workflow_args(arg: &str) -> Result<WorkflowCommand> {
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+    let Some((&first, rest)) = tokens.split_first() else {
+        return Ok(WorkflowCommand::List);
+    };
+    match first.to_ascii_lowercase().as_str() {
+        "resume" => {
+            if rest.len() > 1 {
+                bail!("用法：/workflow resume [run_id]");
+            }
+            Ok(WorkflowCommand::Resume {
+                run_id: rest.first().map(|s| (*s).to_string()),
+            })
+        }
+        "retry" => {
+            let mut force = false;
+            let mut positionals = Vec::new();
+            for &tok in rest {
+                if tok == "--force" {
+                    force = true;
+                } else if tok.starts_with('-') {
+                    bail!("未知参数 `{tok}`，用法：/workflow retry [run_id] [unit_or_stage] [--force]");
+                } else {
+                    positionals.push(tok.to_string());
+                }
+            }
+            if positionals.len() > 2 {
+                bail!("用法：/workflow retry [run_id] [unit_or_stage] [--force]");
+            }
+            let run_id = positionals.first().cloned();
+            let target = positionals.get(1).cloned();
+            if force && target.is_none() {
+                bail!("`--force` 需要显式指定目标单元或阶段 ID");
+            }
+            Ok(WorkflowCommand::Retry {
+                run_id,
+                target,
+                force,
+            })
+        }
+        _ => {
+            let name = first.to_ascii_lowercase();
+            let mut tier = WorkflowTier::Auto;
+            let mut goal_parts = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--tier" {
+                    let Some(&raw_tier) = rest.get(i + 1) else {
+                        bail!("`--tier` 缺少取值，可选：auto、fast、standard、parallel");
+                    };
+                    tier = parse_workflow_tier(raw_tier).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "无效的工作流档位 `{raw_tier}`，可选：auto、fast、standard、parallel"
+                        )
+                    })?;
+                    i += 2;
+                } else if let Some(raw_tier) = rest[i].strip_prefix("--tier=") {
+                    tier = parse_workflow_tier(raw_tier).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "无效的工作流档位 `{raw_tier}`，可选：auto、fast、standard、parallel"
+                        )
+                    })?;
+                    i += 1;
+                } else {
+                    goal_parts.extend_from_slice(&rest[i..]);
+                    break;
+                }
+            }
+            let goal = goal_parts.join(" ").trim().to_string();
+            if goal.is_empty() {
+                bail!("用法：/workflow {name} [--tier auto|fast|standard|parallel] <任务描述>");
+            }
+            Ok(WorkflowCommand::Start { name, tier, goal })
+        }
+    }
+}
+
+fn unit_status_label(status: UnitStatus) -> &'static str {
+    match status {
+        UnitStatus::Pending => "待执行",
+        UnitStatus::Running => "运行中",
+        UnitStatus::Completed => "已完成",
+        UnitStatus::Failed => "失败",
+        UnitStatus::Skipped => "已跳过",
+    }
+}
+
+fn resolve_workflow_run(
+    store: &WorkflowStore,
+    run_id: Option<&str>,
+    only_failed: bool,
+    is_tty: bool,
+    use_color: bool,
+) -> Result<Option<WorkflowRunState>> {
+    if let Some(id) = run_id {
+        return Ok(Some(store.load(id)?));
+    }
+    let runs: Vec<WorkflowRunState> = store
+        .list_runs()?
+        .into_iter()
+        .filter(|r| {
+            if only_failed {
+                r.status == UnitStatus::Failed
+                    || r.stages.iter().any(|s| s.status == UnitStatus::Failed)
+            } else {
+                r.status != UnitStatus::Completed
+                    || r.stages.iter().any(|s| !s.approved)
+            }
+        })
+        .collect();
+    if runs.is_empty() {
+        let hint = if only_failed {
+            "当前会话没有可重试的失败工作流"
+        } else {
+            "当前会话没有待续跑的工作流"
+        };
+        ui::print_notice(use_color, Notice::Info, hint);
+        return Ok(None);
+    }
+    if runs.len() == 1 || !is_tty {
+        return Ok(runs.into_iter().next());
+    }
+    let items: Vec<(String, String)> = runs
+        .iter()
+        .map(|r| {
+            (
+                r.run_id.clone(),
+                format!(
+                    "{} ({}) · {} · {}",
+                    r.workflow_name,
+                    r.tier.as_str(),
+                    unit_status_label(r.status),
+                    crate::style::fit(&r.task, 40)
+                ),
+            )
+        })
+        .collect();
+    match select_interactive(
+        if only_failed {
+            "选择要重试的工作流"
+        } else {
+            "选择要续跑的工作流"
+        },
+        &items,
+        use_color,
+    )? {
+        Some(idx) => Ok(Some(runs[idx].clone())),
+        None => {
+            ui::print_notice(use_color, Notice::Info, "已取消选择工作流");
+            Ok(None)
+        }
+    }
+}
+
+fn handle_workflow_event(screen: &Screen, use_color: bool, event: WorkflowEvent<'_>) {
+    match event {
+        WorkflowEvent::RunStarted {
+            run_id,
+            workflow,
+            tier,
+        } => {
+            let label = format!("工作流 {workflow} ({})", tier.as_str());
+            screen.set_progress(Some(label.clone()));
+            screen.set_activity(&label);
+            let mut out = screen.clone();
+            let _ = writeln!(
+                out,
+                "\n{}",
+                ui::format_notice(use_color, Notice::Info, &format!("启动 {label} · run_id={run_id}"))
+            );
+            let _ = out.flush();
+        }
+        WorkflowEvent::StageStarted {
+            stage_id,
+            title,
+            index,
+            total,
+        } => {
+            let label = format!("工作流 {}/{total} · {stage_id}", index + 1);
+            screen.set_progress(Some(label));
+            screen.set_activity(&format!("阶段 {}/{total}：{title}", index + 1));
+            let mut out = screen.clone();
+            let _ = writeln!(
+                out,
+                "{}",
+                ui::format_notice(
+                    use_color,
+                    Notice::Info,
+                    &format!("阶段 {}/{total}：{stage_id} · {title}", index + 1)
+                )
+            );
+            let _ = out.flush();
+        }
+        WorkflowEvent::StageGatePrompt {
+            stage_id, title, ..
+        } => {
+            screen.set_progress(Some(format!("等待门禁 {stage_id} · {title}")));
+        }
+        WorkflowEvent::StageCompleted {
+            stage_id,
+            ok,
+            artifact_path,
+        } => {
+            let kind = if ok { Notice::Done } else { Notice::Fail };
+            let mut msg = format!(
+                "阶段 {stage_id} {}",
+                if ok { "已完成" } else { "未完成" }
+            );
+            if let Some(path) = artifact_path {
+                msg.push_str(&format!(" · 产物 {}", shorten_home(path)));
+            }
+            let mut out = screen.clone();
+            let _ = writeln!(out, "{}", ui::format_notice(use_color, kind, &msg));
+            let _ = out.flush();
+        }
+        WorkflowEvent::UnitProgress { stage_id, summary } => {
+            screen.set_progress(Some(format!("工作流 {stage_id} · {summary}")));
+            screen.set_activity(summary);
+        }
+        WorkflowEvent::RunCompleted {
+            run_id,
+            ok,
+            summary,
+        } => {
+            screen.set_progress(None);
+            let kind = if ok { Notice::Done } else { Notice::Warn };
+            let mut out = screen.clone();
+            let _ = writeln!(
+                out,
+                "{}",
+                ui::format_notice(use_color, kind, &format!("{summary}（run_id={run_id}）"))
+            );
+            let _ = out.flush();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_workflow_start(
+    def: &crate::workflow::WorkflowDef,
+    goal: &str,
+    tier: WorkflowTier,
+    agent: &mut Agent<OpenAiClient>,
+    store: &WorkflowStore,
+    screen: &Screen,
+    use_color: bool,
+    cancel: CancellationToken,
+) -> Result<WorkflowRunState> {
+    let env = agent.subagent_env();
+    let event_screen = screen.clone();
+    let gate_screen = screen.clone();
+    let gate_cancel = cancel.clone();
+    let turn_screen = screen.clone();
+    WorkflowOrchestrator::start_run(
+        def,
+        goal,
+        tier,
+        &env,
+        store,
+        cancel,
+        move |event| handle_workflow_event(&event_screen, use_color, event),
+        move |stage, preview| {
+            ui::prompt_workflow_gate(
+                &mut gate_screen.clone(),
+                use_color,
+                &stage.id,
+                &stage.title,
+                preview,
+                || gate_cancel.is_cancelled(),
+            )
+        },
+        async move |_stage, prompt, stage_cancel| {
+            let mut renderer = StreamRenderer::new(turn_screen.clone(), use_color, false);
+            renderer.seed_session_usage(agent.session_usage());
+            let res = agent
+                .run_turn(
+                    prompt,
+                    &stage_cancel,
+                    |event| dispatch_event(&mut renderer, event),
+                    |req| {
+                        ui::prompt_approval(
+                            &mut turn_screen.clone(),
+                            use_color,
+                            req.name,
+                            req.preview,
+                            req.grant_key,
+                            req.grant_pattern,
+                            || stage_cancel.is_cancelled(),
+                        )
+                    },
+                )
+                .await;
+            renderer.finish_if_open();
+            res?;
+            Ok(agent.last_assistant_text().unwrap_or("").to_string())
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_workflow_resume(
+    run_id: &str,
+    def: &crate::workflow::WorkflowDef,
+    agent: &mut Agent<OpenAiClient>,
+    store: &WorkflowStore,
+    screen: &Screen,
+    use_color: bool,
+    cancel: CancellationToken,
+) -> Result<WorkflowRunState> {
+    let env = agent.subagent_env();
+    let event_screen = screen.clone();
+    let gate_screen = screen.clone();
+    let gate_cancel = cancel.clone();
+    let turn_screen = screen.clone();
+    WorkflowOrchestrator::resume_run(
+        run_id,
+        def,
+        &env,
+        store,
+        cancel,
+        move |event| handle_workflow_event(&event_screen, use_color, event),
+        move |stage, preview| {
+            ui::prompt_workflow_gate(
+                &mut gate_screen.clone(),
+                use_color,
+                &stage.id,
+                &stage.title,
+                preview,
+                || gate_cancel.is_cancelled(),
+            )
+        },
+        async move |_stage, prompt, stage_cancel| {
+            let mut renderer = StreamRenderer::new(turn_screen.clone(), use_color, false);
+            renderer.seed_session_usage(agent.session_usage());
+            let res = agent
+                .run_turn(
+                    prompt,
+                    &stage_cancel,
+                    |event| dispatch_event(&mut renderer, event),
+                    |req| {
+                        ui::prompt_approval(
+                            &mut turn_screen.clone(),
+                            use_color,
+                            req.name,
+                            req.preview,
+                            req.grant_key,
+                            req.grant_pattern,
+                            || stage_cancel.is_cancelled(),
+                        )
+                    },
+                )
+                .await;
+            renderer.finish_if_open();
+            res?;
+            Ok(agent.last_assistant_text().unwrap_or("").to_string())
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_workflow_retry(
+    run_id: &str,
+    target: Option<&str>,
+    force: bool,
+    def: &crate::workflow::WorkflowDef,
+    agent: &mut Agent<OpenAiClient>,
+    store: &WorkflowStore,
+    screen: &Screen,
+    use_color: bool,
+    cancel: CancellationToken,
+) -> Result<WorkflowRunState> {
+    let env = agent.subagent_env();
+    let event_screen = screen.clone();
+    let gate_screen = screen.clone();
+    let gate_cancel = cancel.clone();
+    let turn_screen = screen.clone();
+    let on_event = move |event: WorkflowEvent<'_>| handle_workflow_event(&event_screen, use_color, event);
+    let on_gate = move |stage: &crate::workflow::WorkflowStageDef, preview: &str| {
+        ui::prompt_workflow_gate(
+            &mut gate_screen.clone(),
+            use_color,
+            &stage.id,
+            &stage.title,
+            preview,
+            || gate_cancel.is_cancelled(),
+        )
+    };
+    let on_main = async move |_stage: &crate::workflow::WorkflowStageDef,
+                              prompt: &str,
+                              stage_cancel: CancellationToken| {
+        let mut renderer = StreamRenderer::new(turn_screen.clone(), use_color, false);
+        renderer.seed_session_usage(agent.session_usage());
+        let res = agent
+            .run_turn(
+                prompt,
+                &stage_cancel,
+                |event| dispatch_event(&mut renderer, event),
+                |req| {
+                    ui::prompt_approval(
+                        &mut turn_screen.clone(),
+                        use_color,
+                        req.name,
+                        req.preview,
+                        req.grant_key,
+                        req.grant_pattern,
+                        || stage_cancel.is_cancelled(),
+                    )
+                },
+            )
+            .await;
+        renderer.finish_if_open();
+        res?;
+        Ok(agent.last_assistant_text().unwrap_or("").to_string())
+    };
+    if force {
+        WorkflowOrchestrator::retry_run_force(
+            run_id,
+            target.unwrap_or(""),
+            def,
+            &env,
+            store,
+            cancel,
+            on_event,
+            on_gate,
+            on_main,
+        )
+        .await
+    } else {
+        WorkflowOrchestrator::retry_run(
+            run_id, target, def, &env, store, cancel, on_event, on_gate, on_main,
+        )
+        .await
+    }
+}
+
+fn report_workflow_result(use_color: bool, res: Result<WorkflowRunState>) {
+    match res {
+        Ok(_) => {}
+        Err(err) if is_cancelled_error(&err) => {
+            ui::print_notice(use_color, Notice::Warn, "工作流已中断，状态已持久化，可稍后 resume");
+        }
+        Err(err) => {
+            ui::print_notice(use_color, Notice::Fail, &format!("工作流执行失败：{err:#}"));
+        }
+    }
+}
+
+/// 用同一份归档复制/引用改写校验逻辑分叉当前会话（支持同目录 `/fork` 与跨目录恢复）
+fn fork_session_with_archives(
+    sessions_dir: &Path,
+    origin_id: &str,
+    work_dir: &Path,
+    model: &str,
+    msgs: Vec<crate::llm::Message>,
+) -> Result<(SessionStore, Vec<crate::llm::Message>)> {
+    let new_id = generate_session_id();
+    let new_pastes = sessions_dir.join(format!("{new_id}_pastes"));
+    let new_subagents = sessions_dir.join(format!("{new_id}_subagents"));
+    let new_outputs = sessions_dir.join(format!("{new_id}_outputs"));
+    let mut cleanup = ForkCleanupGuard::new(vec![
+        new_pastes.clone(),
+        new_subagents.clone(),
+        new_outputs.clone(),
+    ]);
+
+    let target_dirs = [
+        (sessions_dir.join(format!("{origin_id}_pastes")), new_pastes),
+        (
+            sessions_dir.join(format!("{origin_id}_subagents")),
+            new_subagents,
+        ),
+        (
+            sessions_dir.join(format!("{origin_id}_outputs")),
+            new_outputs,
+        ),
+    ];
+    let replacements = archive_dir_replacements(&target_dirs);
+    for (src, dst) in &target_dirs {
+        copy_dir_rewriting_refs(src, dst, &replacements)?;
+    }
+
+    let rewritten_msgs: Vec<crate::llm::Message> = msgs
+        .into_iter()
+        .map(|msg| rewrite_message_archive_refs(msg, &replacements))
+        .collect();
+    let new_dir_strs: Vec<String> = target_dirs
+        .iter()
+        .map(|(_, dst)| dst.to_string_lossy().into_owned())
+        .collect();
+    ensure_forked_archive_refs_exist(&rewritten_msgs, &new_dir_strs)?;
+
+    let forked = SessionStore::fork(sessions_dir.to_path_buf(), new_id, work_dir, model, &rewritten_msgs)?;
+    cleanup.disarm();
+    Ok((forked, rewritten_msgs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_agent_in_place(
+    agent: &mut Agent<OpenAiClient>,
+    config: &Config,
+    work_dir: &Path,
+    new_store: SessionStore,
+    msgs: Vec<crate::llm::Message>,
+    model_limits: ModelLimits,
+    history_epoch: Option<u64>,
+    max_turns: Option<usize>,
+    allowed_tools: Option<HashSet<String>>,
+    mcp_handle: &McpManager,
+    inbox: &Inbox,
+) -> Result<()> {
+    let active_mode = agent.mode();
+    let active_target = agent.client().active_target();
+    let new_client = OpenAiClient::new(config)?;
+    new_client.switch_target(active_target);
+    let sandbox_policy = crate::sandbox::SandboxPolicy::from_config(
+        &config.sandbox,
+        active_mode,
+        work_dir.to_path_buf(),
+        None,
+    );
+    let new_tools = ToolBox::with_sandbox_policy(work_dir.to_path_buf(), sandbox_policy)?;
+    let new_opts = build_agent_options_with(
+        config,
+        work_dir,
+        &new_store,
+        model_limits,
+        active_mode,
+        history_epoch,
+        max_turns,
+        allowed_tools,
+        Some(mcp_handle.clone()),
+    );
+    let mut new_agent = Agent::new(new_client, new_tools, new_opts, Some(new_store), msgs);
+    new_agent.set_inbox(inbox.clone());
+    *agent = new_agent;
+    Ok(())
 }
 
 fn expand_if_custom_command(input: &str, commands: &CommandRegistry) -> Option<String> {
@@ -1020,46 +2430,10 @@ fn open_or_fork_session(
         ));
     }
 
-    // 跨目录恢复时先暂存并改写全部归档（含报告与轨迹内部的嵌套引用），校验无缺失引用后再发布新 `.jsonl`，
-    // 任一环节失败则清理暂存目录并返回错误，避免生成指向缺失/错误文件的分叉会话。
-    let new_id = generate_session_id();
-    let new_pastes = sessions_dir.join(format!("{new_id}_pastes"));
-    let new_subagents = sessions_dir.join(format!("{new_id}_subagents"));
-    let new_outputs = sessions_dir.join(format!("{new_id}_outputs"));
-    let mut cleanup = ForkCleanupGuard::new(vec![
-        new_pastes.clone(),
-        new_subagents.clone(),
-        new_outputs.clone(),
-    ]);
-
-    let target_dirs = [
-        (store.pastes_dir(), new_pastes.clone()),
-        (store.subagents_dir(), new_subagents.clone()),
-        (store.outputs_dir(), new_outputs.clone()),
-    ];
-    let replacements = archive_dir_replacements(&target_dirs);
-    for (src, dst) in &target_dirs {
-        copy_dir_rewriting_refs(src, dst, &replacements)?;
-    }
-
-    let rewritten_msgs: Vec<crate::llm::Message> = msgs
-        .into_iter()
-        .map(|msg| rewrite_message_archive_refs(msg, &replacements))
-        .collect();
-    let new_dir_strs: Vec<String> = target_dirs
-        .iter()
-        .map(|(_, dst)| dst.to_string_lossy().into_owned())
-        .collect();
-    ensure_forked_archive_refs_exist(&rewritten_msgs, &new_dir_strs)?;
-
-    let forked = SessionStore::fork(
-        sessions_dir.to_path_buf(),
-        new_id.clone(),
-        work_dir,
-        model,
-        &rewritten_msgs,
-    )?;
-    cleanup.disarm();
+    let count = msgs.len();
+    let (forked, rewritten_msgs) =
+        fork_session_with_archives(sessions_dir, target_id, work_dir, model, msgs)?;
+    let new_id = forked.session_id().to_string();
     let notice = format!(
         "原会话 {target_id} 属于 {}，与当前目录 {} 不一致；已 fork 为新会话 {new_id}（{count} 条活跃消息），已复制历史归档并启用独立文件快照",
         meta.work_dir,
@@ -1377,6 +2751,7 @@ fn ensure_forked_archive_refs_exist(
     Ok(())
 }
 
+#[cfg(test)]
 fn build_agent_options(
     config: &Config,
     work_dir: &Path,
@@ -1385,11 +2760,37 @@ fn build_agent_options(
     mode: AgentMode,
     history_epoch: Option<u64>,
 ) -> AgentOptions {
+    build_agent_options_with(
+        config,
+        work_dir,
+        store,
+        model_limits,
+        mode,
+        history_epoch,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agent_options_with(
+    config: &Config,
+    work_dir: &Path,
+    store: &SessionStore,
+    model_limits: ModelLimits,
+    mode: AgentMode,
+    history_epoch: Option<u64>,
+    max_turns: Option<usize>,
+    allowed_tools: Option<HashSet<String>>,
+    existing_mcp: Option<McpManager>,
+) -> AgentOptions {
     let skills = SkillRegistry::discover(work_dir);
     for notice in &skills.notices {
         tracing::warn!(%notice, "技能发现提示");
     }
-    let mcp = McpManager::new(config.mcp.clone(), work_dir.to_path_buf());
+    let mcp = existing_mcp
+        .unwrap_or_else(|| McpManager::new(config.mcp.clone(), work_dir.to_path_buf()));
     let hooks = HookRunner::new(&config.hooks, work_dir);
     let roles = AgentRoleRegistry::load(work_dir);
     let checkpoints = match CheckpointStore::open(work_dir.to_path_buf(), store.checkpoints_dir()) {
@@ -1430,8 +2831,8 @@ fn build_agent_options(
         worktrees,
         subagents_dir: Some(store.subagents_dir()),
         history_epoch,
-        max_turns: None,
-        allowed_tools: None,
+        max_turns,
+        allowed_tools,
     }
 }
 
@@ -1461,15 +2862,7 @@ fn dispatch_event(renderer: &mut StreamRenderer, event: AgentEvent<'_>) {
             usage,
             context_window,
         } => renderer.on_usage(usage, context_window),
-        AgentEvent::LlmRetry(notice) => {
-            tracing::warn!(
-                attempt = notice.attempt,
-                max_attempts = notice.max_attempts,
-                delay_ms = notice.delay_ms,
-                reason = notice.reason,
-                "LLM 请求重试中"
-            );
-        }
+        AgentEvent::LlmRetry(notice) => renderer.on_llm_retry(notice),
         AgentEvent::AutoPruned {
             pruned_count,
             saved_chars,
@@ -1481,19 +2874,19 @@ fn dispatch_event(renderer: &mut StreamRenderer, event: AgentEvent<'_>) {
             kept_count,
         } => renderer.on_auto_compacted(before_tokens, after_tokens, summarized_count, kept_count),
         AgentEvent::CheckpointCreated { id, label } => {
-            tracing::debug!(checkpoint_id = id, label, "已创建自动快照");
+            renderer.on_checkpoint_created(id, label);
         }
         AgentEvent::HookBlocked { event, reason } => {
-            tracing::warn!(hook_event = event.as_str(), reason, "生命周期钩子阻断");
+            renderer.on_hook_blocked(event, reason);
         }
         AgentEvent::HookFeedback { event, preview } => {
-            tracing::debug!(hook_event = event.as_str(), preview, "生命周期钩子反馈");
+            renderer.on_hook_feedback(event, preview);
         }
         AgentEvent::ParallelProgress { label } => {
-            tracing::debug!(label, "并行执行进度");
+            renderer.on_parallel_progress(label);
         }
         AgentEvent::WorkflowStage { stage, detail } => {
-            tracing::debug!(stage, detail, "工作流阶段变化");
+            renderer.on_workflow_stage(stage, detail);
         }
         AgentEvent::PasteArchived {
             path,
@@ -1544,6 +2937,9 @@ fn print_help(use_color: bool, cols: usize, commands: &CommandRegistry) {
         &rows(&[
             ("Tab / Shift+Tab", "在 build 与 plan 权限模式间切换（菜单打开时 Tab 补全命令）"),
             ("/", "打开命令菜单，↑↓ 选择，Tab 补全，回车执行"),
+            ("@path", "模糊补全工作区文件引用（遵守 .gitignore）"),
+            ("!cmd / !+cmd", "本地直跑命令（!+cmd 直接将输出加入对话上下文）"),
+            ("Alt+Enter / Ctrl+J", "多行换行（Ctrl+G 打开 $EDITOR 外部编辑器）"),
             ("运行时输入", "回车立刻发出或排队，用 /config 切换；空行按 ↑ 撤回最近一条"),
             ("Ctrl+C", "运行时中断当前轮；输入时清空，连按两次退出"),
             ("Ctrl+D", "退出"),
@@ -1555,9 +2951,10 @@ fn print_help(use_color: bool, cols: usize, commands: &CommandRegistry) {
         use_color,
         cols,
         &rows(&[
-            ("只读", "list_dir  read_file  find_files  grep  bg_status"),
+            ("只读", "list_dir  read_file  find_files  grep  bg_status  load_skill"),
             ("写入与命令", "write_file  edit_file  bash  bash_bg  bg_kill"),
-            ("子代理", "spawn_subagent"),
+            ("MCP", "mcp_list_tools  mcp_tool_schema  mcp_call（配置可信服务器时启用）"),
+            ("子代理", "spawn_subagent  dispatch_tasks"),
         ]),
     );
 
@@ -1567,6 +2964,9 @@ fn print_help(use_color: bool, cols: usize, commands: &CommandRegistry) {
         cols,
         &rows(&[
             ("hac -p <任务>", "执行一次后退出，可接管道输入"),
+            ("hac --output-format <格式>", "无头输出格式：text（默认）、json、stream-json"),
+            ("hac --max-turns <N>", "限制单轮最大模型推理步数"),
+            ("hac --allowed-tools <列表>", "限制可用工具名（逗号分隔或重复传入）"),
             ("hac --mode <模式>", "以 build / plan 权限模式启动"),
             ("hac --resume [ID]", "恢复最近或指定会话"),
             ("hac -m <模型>", "指定模型或预设"),
@@ -1636,10 +3036,69 @@ mod tests {
         let now = |line| deliverable_prompt(line, SendMode::Now, &commands);
         assert_eq!(now("顺便更新 README").as_deref(), Some("顺便更新 README"));
         assert_eq!(now("/usr/bin 是什么").as_deref(), Some("/usr/bin 是什么"));
-        for local in ["/clear", "/mode plan", "/config send queue", "exit", "/quit"] {
+        for local in ["/clear", "/mode plan", "/config send queue", "exit", "/quit", "!ls -la", "!+cargo test"] {
             assert_eq!(now(local), None, "{local}");
         }
         assert_eq!(deliverable_prompt("顺便", SendMode::Queue, &commands), None);
+    }
+
+    #[test]
+    fn parses_cli_headless_flags_and_subcommands() {
+        let cli = Cli::try_parse_from([
+            "hac",
+            "-p",
+            "检查代码",
+            "--output-format",
+            "stream-json",
+            "--max-turns",
+            "4",
+            "--allowed-tools",
+            "read_file,grep",
+            "--allowed-tools",
+            "bash",
+        ])
+        .unwrap();
+        assert_eq!(cli.output_format, OutputFormat::StreamJson);
+        assert_eq!(cli.max_turns, Some(4));
+        assert_eq!(cli.allowed_tools, vec!["read_file", "grep", "bash"]);
+
+        assert_eq!(parse_rewind_args("").unwrap(), (None, None));
+        assert_eq!(
+            parse_rewind_args("cp-0002 --files").unwrap(),
+            (Some("cp-0002".to_string()), Some(RewindScope::FilesOnly))
+        );
+        assert_eq!(
+            parse_rewind_args("--chat cp-0001").unwrap(),
+            (Some("cp-0001".to_string()), Some(RewindScope::ChatOnly))
+        );
+        assert!(parse_rewind_args("--chat --files").is_err());
+        assert!(parse_rewind_args("--unknown").is_err());
+
+        assert_eq!(parse_workflow_args("").unwrap(), WorkflowCommand::List);
+        assert_eq!(
+            parse_workflow_args("dev --tier parallel 重构权限引擎").unwrap(),
+            WorkflowCommand::Start {
+                name: "dev".to_string(),
+                tier: WorkflowTier::Parallel,
+                goal: "重构权限引擎".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_workflow_args("resume run_123").unwrap(),
+            WorkflowCommand::Resume {
+                run_id: Some("run_123".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_workflow_args("retry run_123 unit-a --force").unwrap(),
+            WorkflowCommand::Retry {
+                run_id: Some("run_123".to_string()),
+                target: Some("unit-a".to_string()),
+                force: true,
+            }
+        );
+        assert!(parse_workflow_args("retry run_123 --force").is_err());
+        assert!(parse_workflow_args("dev --tier bogus task").is_err());
     }
 
     #[test]
