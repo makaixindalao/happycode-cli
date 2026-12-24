@@ -53,11 +53,14 @@ struct Inner {
     pending: String,
     cursor: Cursor,
     live: Option<Live>,
+    write_error: Option<(io::ErrorKind, String)>,
 }
 
 struct Live {
     status: StatusInfo,
     activity: String,
+    stage_progress: Option<String>,
+    transient_progress: Option<String>,
     retry_countdown: Option<(u32, u32, Instant)>,
     composer: Composer,
     inbox: Inbox,
@@ -66,6 +69,21 @@ struct Live {
     size: (usize, usize),
     parked: Option<Parked>,
     tty: QuietTty,
+}
+
+impl Live {
+    fn sync_active_progress(&mut self) -> bool {
+        let next = self
+            .transient_progress
+            .clone()
+            .or_else(|| self.stage_progress.clone());
+        if self.status.active_progress != next {
+            self.status.active_progress = next;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// 光标停在输入行时，回到正文末尾所需的信息
@@ -106,6 +124,8 @@ impl Screen {
         inner.live = Some(Live {
             status,
             activity: activity.to_string(),
+            stage_progress: None,
+            transient_progress: None,
             retry_countdown: None,
             composer: Composer::new(draft),
             inbox: self.inbox(),
@@ -115,7 +135,7 @@ impl Screen {
             parked: None,
             tty: QuietTty::new(),
         });
-        emit(PASTE_ON);
+        emit_into(&mut inner, PASTE_ON);
         inner.commit(self.use_color);
         LiveGuard {
             screen: self.clone(),
@@ -144,25 +164,45 @@ impl Screen {
         }
     }
 
-    /// 更新底栏实时进度文案（如并行子代理波次、工作流阶段或重试倒计时）并立即重绘
+    /// 更新底栏瞬态进度文案（并行工具/波次/重试倒计时）；置 `None` 时自动恢复常驻阶段进度
     pub fn set_progress(&self, progress: Option<String>) {
-        let normalized = progress.and_then(|text| {
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        });
+        let normalized = normalize_progress(progress);
         let mut inner = self.lock();
-        if let Some(live) = &mut inner.live
-            && live.status.active_progress != normalized
-        {
-            live.status.active_progress = normalized;
-            inner.repaint(self.use_color);
+        if let Some(live) = &mut inner.live {
+            live.transient_progress = normalized;
+            if live.sync_active_progress() {
+                inner.repaint(self.use_color);
+            }
         }
     }
 
-    /// 设置或清除底栏 `LlmRetry` 退避倒计时（随每次 `tick()` 实时刷新剩余秒数）
+    /// 更新底栏常驻工作流阶段进度（不会被瞬态思考/重试/并行清理覆盖）
+    pub fn set_stage_progress(&self, progress: Option<String>) {
+        let normalized = normalize_progress(progress);
+        let mut inner = self.lock();
+        if let Some(live) = &mut inner.live {
+            live.stage_progress = normalized;
+            if live.sync_active_progress() {
+                inner.repaint(self.use_color);
+            }
+        }
+    }
+
+    /// 读取并清除首个 stdout 写入/刷新错误（供无头 `text` 模式严格对齐退出码语义）
+    pub fn take_write_error(&self) -> io::Result<()> {
+        match self.lock().write_error.take() {
+            Some((kind, msg)) => Err(io::Error::new(kind, msg)),
+            None => Ok(()),
+        }
+    }
+
+    /// 设置或清除底栏 `LlmRetry` 退避倒计时（随每次 `tick()` 实时刷新剩余秒数；无变更时不重绘）
     pub fn set_retry_countdown(&self, countdown: Option<(u32, u32, u64)>) {
         let mut inner = self.lock();
         if let Some(live) = &mut inner.live {
+            if countdown.is_none() && live.retry_countdown.is_none() {
+                return;
+            }
             live.retry_countdown = countdown.map(|(attempt, max_attempts, delay_ms)| {
                 (attempt, max_attempts, Instant::now() + Duration::from_millis(delay_ms))
             });
@@ -209,9 +249,18 @@ impl Screen {
         let mut inner = self.lock();
         inner.commit(use_color);
         let mut frame = inner.return_to_body().0;
-        let Inner { cursor, live, .. } = &mut *inner;
+        let Inner {
+            cursor,
+            live,
+            write_error,
+            ..
+        } = &mut *inner;
         let Some(live) = live else {
-            emit(prompt);
+            if let Err(err) = emit(prompt)
+                && write_error.is_none()
+            {
+                *write_error = Some((err.kind(), err.to_string()));
+            }
             return read_answer(cancelled);
         };
 
@@ -220,14 +269,19 @@ impl Screen {
         if live.parked.is_none() {
             frame.push_str(prompt);
         }
-        emit(&format!("{SYNC_BEGIN}{HIDE_CURSOR}{frame}{PASTE_OFF}{SHOW_CURSOR}{SYNC_END}"));
+        let seq = format!("{SYNC_BEGIN}{HIDE_CURSOR}{frame}{PASTE_OFF}{SHOW_CURSOR}{SYNC_END}");
+        if let Err(err) = emit(&seq)
+            && write_error.is_none()
+        {
+            *write_error = Some((err.kind(), err.to_string()));
+        }
         live.tty.accept_fresh_input();
         let answer = read_answer(cancelled);
         live.tty.silence();
 
         // 用户按下回车时终端已回显一次换行，先回到输入行
         let echoed = if answer.is_some() && live.parked.is_some() { "\x1b[1A" } else { "" };
-        emit(&format!("{echoed}{PASTE_ON}"));
+        emit_into(&mut inner, &format!("{echoed}{PASTE_ON}"));
         inner.commit(use_color);
         answer
     }
@@ -241,9 +295,12 @@ impl Screen {
         inner.cursor.advance(&rest, live.size.0);
         let newline = if inner.cursor.col > 0 { "\r\n" } else { "" };
         inner.cursor = Cursor::default();
-        emit(&format!(
-            "{SYNC_BEGIN}{back}{ERASE_BELOW}{rest}{RESET}{newline}{PASTE_OFF}{SHOW_CURSOR}{SYNC_END}"
-        ));
+        emit_into(
+            &mut inner,
+            &format!(
+                "{SYNC_BEGIN}{back}{ERASE_BELOW}{rest}{RESET}{newline}{PASTE_OFF}{SHOW_CURSOR}{SYNC_END}"
+            ),
+        );
         Some(live.composer.into_draft())
     }
 
@@ -286,19 +343,29 @@ impl Drop for LiveGuard {
 }
 
 impl Inner {
+    fn record_write_error(&mut self, err: io::Error) {
+        if self.write_error.is_none() {
+            self.write_error = Some((err.kind(), err.to_string()));
+        }
+    }
+
     /// 写出待输出正文，并在其下方重绘底栏
     fn commit(&mut self, use_color: bool) {
         let (back, _) = self.return_to_body();
         let Some(live) = &mut self.live else {
-            emit(&std::mem::take(&mut self.pending));
+            let chunk = std::mem::take(&mut self.pending);
+            if !chunk.is_empty() {
+                emit_into(self, &chunk);
+            }
             return;
         };
         let ready = self.cursor.advance(&self.pending, live.size.0);
         let text: String = self.pending.drain(..ready).collect();
         let footer = live.draw_running(&self.cursor, use_color);
-        emit(&format!(
-            "{SYNC_BEGIN}{HIDE_CURSOR}{back}{ERASE_BELOW}{text}{footer}{SHOW_CURSOR}{SYNC_END}"
-        ));
+        emit_into(
+            self,
+            &format!("{SYNC_BEGIN}{HIDE_CURSOR}{back}{ERASE_BELOW}{text}{footer}{SHOW_CURSOR}{SYNC_END}"),
+        );
     }
 
     /// 只重绘底栏；尺寸没变时逐行原地覆盖，不先清屏，避免闪烁
@@ -307,9 +374,10 @@ impl Inner {
         let Some(live) = &mut self.live else { return };
         let erase = if resized { ERASE_BELOW } else { "" };
         let footer = live.draw_running(&self.cursor, use_color);
-        emit(&format!(
-            "{SYNC_BEGIN}{HIDE_CURSOR}{back}{erase}{footer}{SHOW_CURSOR}{SYNC_END}"
-        ));
+        emit_into(
+            self,
+            &format!("{SYNC_BEGIN}{HIDE_CURSOR}{back}{erase}{footer}{SHOW_CURSOR}{SYNC_END}"),
+        );
     }
 
     /// 生成从输入行回到正文末尾的控制序列，并返回窗口尺寸是否变化。
@@ -559,10 +627,23 @@ impl Cursor {
     }
 }
 
-fn emit(text: &str) {
+fn normalize_progress(progress: Option<String>) -> Option<String> {
+    progress.and_then(|text| {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn emit(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    let _ = stdout.write_all(text.as_bytes());
-    let _ = stdout.flush();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
+}
+
+fn emit_into(inner: &mut Inner, text: &str) {
+    if let Err(err) = emit(text) {
+        inner.record_write_error(err);
+    }
 }
 
 fn read_answer(cancelled: impl Fn() -> bool) -> Option<String> {
@@ -705,6 +786,8 @@ mod tests {
         Live {
             status: sample_status(AgentMode::Build),
             activity: "正在执行 bash".to_string(),
+            stage_progress: None,
+            transient_progress: None,
             retry_countdown: None,
             composer: Composer::default(),
             inbox: Inbox::default(),
@@ -855,5 +938,35 @@ mod tests {
                 .trim_end_matches(ERASE_BELOW);
             assert!(status_row.width() < cols, "{cols}: {status_row}");
         }
+    }
+
+    #[test]
+    fn stage_progress_survives_transient_progress_clears() {
+        let screen = Screen::new(false);
+        screen.lock().live = Some(live((80, 24)));
+        screen.set_stage_progress(Some("工作流 1/3 · implement".into()));
+        assert_eq!(
+            screen.lock().live.as_ref().unwrap().status.active_progress.as_deref(),
+            Some("工作流 1/3 · implement")
+        );
+        // 瞬态重试进度覆盖显示，清除后自动恢复常驻阶段进度
+        screen.set_progress(Some("重试 1/3 · 1.5s".into()));
+        assert_eq!(
+            screen.lock().live.as_ref().unwrap().status.active_progress.as_deref(),
+            Some("重试 1/3 · 1.5s")
+        );
+        screen.set_progress(None);
+        assert_eq!(
+            screen.lock().live.as_ref().unwrap().status.active_progress.as_deref(),
+            Some("工作流 1/3 · implement")
+        );
+        screen.set_stage_progress(None);
+        assert_eq!(
+            screen.lock().live.as_ref().unwrap().status.active_progress,
+            None
+        );
+        // 无变更的 retry_countdown(None) 直接短路不触发异常
+        screen.set_retry_countdown(None);
+        assert!(screen.lock().live.as_ref().unwrap().retry_countdown.is_none());
     }
 }

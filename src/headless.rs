@@ -59,6 +59,20 @@ fn sanitize_machine_text(text: &str) -> String {
     strip_control(text)
 }
 
+/// 统一工具结果成功判定：除 `Error:` 前缀外，`bash` 需首行为 `exit_code: 0`（非零与信号终止均判失败）
+pub(crate) fn is_tool_output_ok(name: &str, clean_output: &str) -> bool {
+    if clean_output.starts_with("Error:") {
+        return false;
+    }
+    if name == "bash" {
+        let first = clean_output.lines().next().unwrap_or("").trim();
+        return first
+            .strip_prefix("exit_code:")
+            .is_some_and(|code| code.trim() == "0");
+    }
+    true
+}
+
 fn cache_hit_pct(usage: &SessionUsageStats) -> Option<u64> {
     usage.cache_hit_rate().map(|r| (r * 100.0).round() as u64)
 }
@@ -199,7 +213,7 @@ impl<W: Write> StreamJsonEmitter<W> {
             }
             AgentEvent::ToolResult { name, output } => {
                 let clean = sanitize_machine_text(output);
-                let ok = !clean.starts_with("Error:");
+                let ok = is_tool_output_ok(name, &clean);
                 self.emit_value(json!({
                     "type": "tool_result",
                     "name": name,
@@ -440,7 +454,7 @@ impl JsonAccumulator {
             }
             AgentEvent::ToolResult { name, output } => {
                 let clean = sanitize_machine_text(output);
-                let ok = !clean.starts_with("Error:");
+                let ok = is_tool_output_ok(name, &clean);
                 let summary = self.pop_pending_summary(name);
                 let output_preview = sanitize_machine_text(&preview_output(&clean));
                 self.tools.push(ToolCallSummary {
@@ -515,7 +529,7 @@ impl JsonAccumulator {
         String::new()
     }
 
-    /// 写入整轮结束状态及会话权威累计用量
+    /// 写入整轮结束状态及会话权威累计用量；若仍有已发起但未收到结果的工具调用（如取消中断），显式保留记录
     pub fn finish(
         &mut self,
         ok: bool,
@@ -523,6 +537,19 @@ impl JsonAccumulator {
         usage: &SessionUsageStats,
         error: Option<&str>,
     ) {
+        let pending_note = if cancelled {
+            "(已取消，未完成)"
+        } else {
+            "(未完成)"
+        };
+        while let Some((name, summary)) = self.pending_calls.pop_front() {
+            self.tools.push(ToolCallSummary {
+                name,
+                summary,
+                ok: false,
+                output_preview: pending_note.to_string(),
+            });
+        }
         self.ok = ok;
         self.cancelled = cancelled;
         self.usage = usage.clone();
@@ -799,5 +826,50 @@ mod tests {
             OutputFormat::StreamJson
         );
         let _ = PathBuf::from(".");
+    }
+
+    #[test]
+    fn bash_tool_ok_checks_exit_code_and_cancelled_calls_are_kept() {
+        assert!(is_tool_output_ok("bash", "exit_code: 0\nok"));
+        assert!(!is_tool_output_ok("bash", "exit_code: 1\nboom"));
+        assert!(!is_tool_output_ok("bash", "exit_code: (被信号终止)\n"));
+        assert!(!is_tool_output_ok("read_file", "Error: denied"));
+        assert!(is_tool_output_ok("read_file", "fn main() {}"));
+
+        let mut emitter = StreamJsonEmitter::with_writer(Vec::<u8>::new());
+        emitter.on_event(AgentEvent::ToolResult {
+            name: "bash",
+            output: "exit_code: 2\nfailed",
+        });
+        emitter.on_event(AgentEvent::ToolResult {
+            name: "bash",
+            output: "exit_code: (被信号终止)\n",
+        });
+        let raw = String::from_utf8(emitter.into_writer()).unwrap();
+        let vals: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(vals[0]["ok"], json!(false));
+        assert_eq!(vals[1]["ok"], json!(false));
+
+        let mut acc = JsonAccumulator::new("sess-c", "mock", "build");
+        acc.on_event(AgentEvent::ToolCall {
+            name: "bash",
+            arguments: r#"{"command":"sleep 10"}"#,
+        });
+        acc.on_event(AgentEvent::ToolCall {
+            name: "read_file",
+            arguments: r#"{"path":"a.rs"}"#,
+        });
+        acc.finish(false, true, &SessionUsageStats::default(), Some("cancelled"));
+        let out = acc.to_json_value();
+        assert_eq!(out["status"], json!("cancelled"));
+        assert_eq!(out["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(out["tools"][0]["name"], json!("bash"));
+        assert_eq!(out["tools"][0]["ok"], json!(false));
+        assert_eq!(out["tools"][0]["output_preview"], json!("(已取消，未完成)"));
+        assert_eq!(out["tools"][1]["name"], json!("read_file"));
+        assert_eq!(out["tools"][1]["ok"], json!(false));
     }
 }

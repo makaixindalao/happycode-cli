@@ -599,10 +599,8 @@ pub struct StreamRenderer {
     steps: usize,
     turn_usage: SessionUsageStats,
     session_usage: Option<SessionUsageStats>,
-    /// 工作流常驻进度（重试或并行进度结束时回退显示）
-    workflow_progress: Option<String>,
-    /// 当前瞬态进度（重试或并行只读/波次）
-    transient_progress: Option<String>,
+    /// 当前是否处于重试退避显示态（用于在恢复流式输出或工具调用时精确清理倒计时与进度）
+    retry_active: bool,
     /// 审批时已展示过完整 diff，结果里不再重复
     diff_previewed: bool,
     /// 暂存的子代理调用摘要：正常启动时由子代理事件给出标题，仅在未能启动时才需要补上
@@ -631,8 +629,7 @@ impl StreamRenderer {
             steps: 0,
             turn_usage: SessionUsageStats::default(),
             session_usage: None,
-            workflow_progress: None,
-            transient_progress: None,
+            retry_active: false,
             diff_previewed: false,
             pending_spawn: None,
             active_subagents: 0,
@@ -680,24 +677,18 @@ impl StreamRenderer {
         self.session_usage = Some(stats.clone());
     }
 
-    fn sync_progress(&self) {
-        let active = self
-            .transient_progress
-            .as_ref()
-            .or(self.workflow_progress.as_ref())
-            .cloned();
-        self.out.set_progress(active);
-    }
-
-    fn set_transient_progress(&mut self, progress: Option<String>) {
-        self.transient_progress = progress;
-        self.sync_progress();
+    fn clear_retry_state(&mut self) {
+        if self.retry_active {
+            self.retry_active = false;
+            self.out.set_retry_countdown(None);
+            self.out.set_progress(None);
+        }
     }
 
     pub fn on_thinking(&mut self, step: usize) {
         self.close_streams();
-        self.out.set_retry_countdown(None);
-        self.set_transient_progress(None);
+        self.clear_retry_state();
+        self.out.set_progress(None);
         self.steps = step;
         if self.headless {
             if step > 1 {
@@ -719,7 +710,7 @@ impl StreamRenderer {
     }
 
     pub fn on_reasoning_delta(&mut self, chunk: &str) {
-        self.out.set_retry_countdown(None);
+        self.clear_retry_state();
         if self.headless {
             return;
         }
@@ -727,7 +718,7 @@ impl StreamRenderer {
     }
 
     pub fn on_text_delta(&mut self, chunk: &str) {
-        self.out.set_retry_countdown(None);
+        self.clear_retry_state();
         if self.headless {
             if !chunk.is_empty() {
                 self.open = Some(Block::Text);
@@ -778,7 +769,7 @@ impl StreamRenderer {
 
     pub fn on_tool_call(&mut self, name: &str, arguments: &str) {
         self.close_streams();
-        self.out.set_retry_countdown(None);
+        self.clear_retry_state();
         let summary = summarize_tool_args(name, arguments);
         if self.headless {
             eprintln!("▸ {name}  {summary}");
@@ -965,10 +956,11 @@ impl StreamRenderer {
             "重试 {}/{} · {:.1}s",
             notice.attempt, notice.max_attempts, secs
         );
+        self.retry_active = true;
         self.out.set_activity(&progress);
         self.out
             .set_retry_countdown(Some((notice.attempt, notice.max_attempts, notice.delay_ms)));
-        self.set_transient_progress(Some(progress));
+        self.out.set_progress(Some(progress));
         self.notice(
             Notice::Warn,
             &format!(
@@ -1002,7 +994,7 @@ impl StreamRenderer {
             return;
         }
         self.out.set_activity(label);
-        self.set_transient_progress(Some(label.to_string()));
+        self.out.set_progress(Some(label.to_string()));
     }
 
     pub fn on_workflow_stage(&mut self, stage: &str, detail: &str) {
@@ -1015,9 +1007,8 @@ impl StreamRenderer {
             eprintln!("[{label}]");
             return;
         }
-        self.workflow_progress = Some(label.clone());
         self.out.set_activity(&label);
-        self.sync_progress();
+        self.out.set_stage_progress(Some(label.clone()));
         self.notice(Notice::Info, &label);
     }
 
@@ -1079,8 +1070,8 @@ impl StreamRenderer {
     /// 本轮正常结束：用一行汇总代替逐步的用量输出，展示累计 Token 与缓存命中率
     pub fn on_assistant_done(&mut self) {
         self.close_streams();
-        self.out.set_retry_countdown(None);
-        self.set_transient_progress(None);
+        self.clear_retry_state();
+        self.out.set_progress(None);
         if self.headless {
             return;
         }
@@ -1114,8 +1105,8 @@ impl StreamRenderer {
 
     pub fn finish_if_open(&mut self) {
         self.close_streams();
-        self.out.set_retry_countdown(None);
-        self.set_transient_progress(None);
+        self.clear_retry_state();
+        self.out.set_progress(None);
     }
 
     /// 与上一组内容不同类时空一行
@@ -1559,26 +1550,20 @@ mod tests {
 
     #[test]
     fn stream_renderer_tracks_turn_usage_and_workflow_progress() {
-        let mut renderer = StreamRenderer::new(Screen::new(false), false, false);
+        let screen = Screen::new(false);
+        let mut renderer = StreamRenderer::new(screen.clone(), false, false);
         renderer.on_workflow_stage("plan", "生成 DAG");
-        assert_eq!(
-            renderer.workflow_progress.as_deref(),
-            Some("工作流 plan · 生成 DAG")
-        );
         renderer.on_llm_retry(RetryNotice {
             attempt: 1,
             max_attempts: 3,
             delay_ms: 1500,
             reason: "429",
         });
-        assert!(renderer.transient_progress.is_some());
+        assert!(renderer.retry_active);
+        // 重试恢复输出正文时立即清理重试状态，不再残留过期倒计时或文案
+        renderer.on_text_delta("ok");
+        assert!(!renderer.retry_active);
         renderer.on_thinking(1);
-        assert!(renderer.transient_progress.is_none());
-        // 工作流进度在重试/瞬态进度清除后仍然保留
-        assert_eq!(
-            renderer.workflow_progress.as_deref(),
-            Some("工作流 plan · 生成 DAG")
-        );
         renderer.on_usage(
             &Usage {
                 prompt_tokens: 100,
@@ -1590,5 +1575,6 @@ mod tests {
         );
         assert_eq!(renderer.turn_usage.requests, 1);
         assert_eq!(renderer.turn_usage.cache_hit_rate(), Some(0.5));
+        let _ = screen;
     }
 }

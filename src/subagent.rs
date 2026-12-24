@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -255,6 +255,7 @@ pub struct SubagentEnv<C: LlmClient> {
     pub config: Arc<Config>,
     pub active_connection: Connection,
     pub permissions: PermissionEngine,
+    pub allowed_tools: Option<HashSet<String>>,
     pub mode: AgentMode,
     pub session_id: String,
     pub subagents_dir: PathBuf,
@@ -704,6 +705,7 @@ pub async fn run_subagent_dag<C: LlmClient>(
                 worktree_root,
                 tools: child_tools,
                 permissions: child_permissions,
+                allowed_tools: env.allowed_tools.clone(),
                 subagents_dir: env.subagents_dir.clone(),
                 base_trace_id: base_trace_id.clone(),
                 child_session_id: format!("{}-sub-{base_trace_id}", env.session_id),
@@ -1342,6 +1344,7 @@ struct UnitExecutionCtx<C: LlmClient> {
     worktree_root: Option<PathBuf>,
     tools: ToolBox,
     permissions: PermissionEngine,
+    allowed_tools: Option<HashSet<String>>,
     subagents_dir: PathBuf,
     base_trace_id: String,
     child_session_id: String,
@@ -1451,6 +1454,7 @@ async fn run_single_unit<C: LlmClient>(
         ctx.parent_mode,
         &ctx.permissions,
         &ctx.role_def,
+        ctx.allowed_tools.as_ref(),
         ctx.read_only,
         ctx.restrict_to_owned_safe_tools,
         &ctx.skills,
@@ -1775,7 +1779,17 @@ async fn execute_subagent_tool<C: LlmClient>(
         };
     }
 
-    // 2. 严格遵循角色工具白名单
+    // 2. 严格遵循 CLI `--allowed-tools` 与角色工具白名单交集
+    if let Some(cli_allow) = &ctx.allowed_tools
+        && !cli_allow.contains(tool_name)
+    {
+        return ToolExecResult {
+            output: format!(
+                "Error: CLI 工具白名单（--allowed-tools）不允许调用 `{tool_name}`。"
+            ),
+            post_hook_blocked: None,
+        };
+    }
     if let Some(whitelist) = &ctx.role_def.allowed_tools
         && !whitelist.iter().any(|allowed| allowed.trim() == tool_name)
     {
@@ -2003,6 +2017,7 @@ fn build_subagent_tool_definitions(
     parent_mode: AgentMode,
     permissions: &PermissionEngine,
     role_def: &AgentRoleDef,
+    cli_allowed_tools: Option<&HashSet<String>>,
     read_only: bool,
     restrict_to_owned_safe_tools: bool,
     skills: &SkillRegistry,
@@ -2034,6 +2049,11 @@ fn build_subagent_tool_definitions(
                 return false;
             }
             if restrict_to_owned_safe_tools && !is_owned_paths_safe_tool(name) {
+                return false;
+            }
+            if let Some(cli_allow) = cli_allowed_tools
+                && !cli_allow.contains(name)
+            {
                 return false;
             }
             if let Some(whitelist) = &role_def.allowed_tools {
@@ -3221,6 +3241,7 @@ mod tests {
             config: Arc::new(config),
             active_connection,
             permissions: PermissionEngine::default(),
+            allowed_tools: None,
             mode: AgentMode::Build,
             session_id: "sess".to_string(),
             subagents_dir,
@@ -4726,5 +4747,40 @@ mod tests {
         assert!(!owned_patterns_overlap("src/foo.txt", "src/bar.rs"));
         assert!(!owned_patterns_overlap("src/foo/*.txt", "src/**/*.rs"));
         assert!(owned_patterns_overlap("src/foo", "src/foo/*.rs"));
+    }
+
+    #[test]
+    fn subagent_tool_definitions_intersect_cli_allowed_tools() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hac_subagent_cli_allow_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let roles = AgentRoleRegistry::builtin();
+        let worker = roles.get("worker").unwrap();
+        let permissions = PermissionEngine::default();
+        let skills = SkillRegistry::default();
+        let mcp = McpManager::new(FileMcpConfig::default(), dir.clone());
+        let cli_allow: HashSet<String> = ["read_file", "grep"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let defs = build_subagent_tool_definitions(
+            &tools,
+            AgentMode::Build,
+            &permissions,
+            worker,
+            Some(&cli_allow),
+            false,
+            false,
+            &skills,
+            &mcp,
+        );
+        let names: BTreeSet<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
+        assert_eq!(names, BTreeSet::from(["grep", "read_file"]));
+        let _ = fs::remove_dir_all(dir);
     }
 }
