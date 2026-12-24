@@ -782,10 +782,8 @@ impl ToolBox {
         let raw_is_secret = is_sensitive_secret_file(Path::new(raw_path.trim()));
         match self.resolve_canonical_candidate(raw_path) {
             Ok(canonical) => {
-                let in_allowed_root =
-                    canonical.starts_with(&self.root) || self.is_in_extra_read_dirs(&canonical);
-                if in_allowed_root {
-                    ensure_readable_target(&canonical, raw_path)?;
+                ensure_readable_target(&canonical, raw_path)?;
+                if canonical.starts_with(&self.root) || self.is_in_extra_read_dirs(&canonical) {
                     return Ok(normalize_rel_path(&self.display_relative(&canonical)));
                 }
                 if raw_is_secret {
@@ -3171,6 +3169,48 @@ mod tests {
                 ),
                 TargetResolution::ImmediateError(_)
             ));
+
+            // 普通名称符号链接指向允许目录外的敏感文件时，read_file / grep 预检同样直接拒绝；
+            // 非敏感越界路径保持既有 Target 回退语义
+            let outside_dir = make_temp_dir("secret_case_outside");
+            let outside_secret = outside_dir.join("Config.toml");
+            let outside_public = outside_dir.join("public.txt");
+            std::fs::write(&outside_secret, "SECRET=outside\n").unwrap();
+            std::fs::write(&outside_public, "public\n").unwrap();
+            let link_outside_secret = dir.join("outside_secret_link.txt");
+            std::os::unix::fs::symlink(&outside_secret, &link_outside_secret).unwrap();
+            let link_outside_public = dir.join("outside_public_link.txt");
+            std::os::unix::fs::symlink(&outside_public, &link_outside_public).unwrap();
+
+            assert!(matches!(
+                tools.resolve_permission_target(
+                    "read_file",
+                    r#"{"path":"outside_secret_link.txt"}"#
+                ),
+                TargetResolution::ImmediateError(_)
+            ));
+            assert!(matches!(
+                tools.resolve_permission_target(
+                    "grep",
+                    r#"{"pattern":"SECRET","path":"outside_secret_link.txt"}"#
+                ),
+                TargetResolution::ImmediateError(_)
+            ));
+            assert!(matches!(
+                tools.resolve_permission_target(
+                    "read_file",
+                    r#"{"path":"outside_public_link.txt"}"#
+                ),
+                TargetResolution::Target(_)
+            ));
+            assert!(matches!(
+                tools.resolve_permission_target(
+                    "grep",
+                    r#"{"pattern":"public","path":"outside_public_link.txt"}"#
+                ),
+                TargetResolution::Target(_)
+            ));
+            std::fs::remove_dir_all(outside_dir).unwrap();
         }
 
         // extra_read_dirs 中：普通文件保留 Target 放行，敏感文件在 read_file / grep 预检直接拒绝
