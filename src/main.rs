@@ -138,7 +138,13 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     })?;
     let initial_mode = config.mode;
     let client = OpenAiClient::new(&config)?;
-    let tools = ToolBox::new(config.work_dir.clone())?;
+    let initial_sandbox_policy = crate::sandbox::SandboxPolicy::from_config(
+        &config.sandbox,
+        initial_mode,
+        config.work_dir.clone(),
+        None,
+    );
+    let tools = ToolBox::with_sandbox_policy(config.work_dir.clone(), initial_sandbox_policy)?;
     let commands = CommandRegistry::load(tools.root());
     let sessions_dir = default_sessions_dir();
 
@@ -218,6 +224,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         model_limits,
         mode: initial_mode,
         permission: config.permission.clone(),
+        sandbox: config.sandbox.clone(),
         project_guide: config.project_guide.clone(),
         session_id: Some(store.session_id().to_string()),
     };

@@ -1,15 +1,15 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 
-use super::bash::{build_shell_command, kill_process_tree_by_pid, terminate_process_tree};
+use super::bash::{kill_process_tree_by_pid, terminate_process_tree};
 use super::{MAX_OUTPUT_BYTES, ToolBox};
 
 /// 单个后台任务的内存环形日志上限（64KB），防止长时间运行的 dev server 导致 OOM
@@ -70,23 +70,12 @@ impl BgManager {
         }
     }
 
-    /// 在指定工作目录启动后台 Shell 命令，立即返回任务 ID 与操作提示
-    pub async fn start(&self, work_dir: &Path, command: &str) -> Result<String> {
+    /// 启动已由 `ToolBox` 完成沙箱封装的后台 Shell 命令，立即返回任务 ID 与操作提示
+    pub async fn start(&self, mut cmd: Command, command: &str) -> Result<String> {
         let command = command.trim();
         if command.is_empty() {
             bail!("command 不能为空");
         }
-
-        let mut cmd = build_shell_command(command);
-        cmd.current_dir(work_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        // Unix 下将后台命令放进独立进程组，便于停止或退出时完整清理子进程树
-        #[cfg(unix)]
-        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
@@ -407,7 +396,12 @@ impl ToolBox {
     pub(super) async fn exec_bash_bg(&self, arguments_json: &str) -> Result<String> {
         let args: BashBgArgs =
             serde_json::from_str(arguments_json).context("bash_bg 参数 JSON 格式无效")?;
-        self.bg.start(&self.root, &args.command).await
+        let command = args.command.trim();
+        if command.is_empty() {
+            bail!("command 不能为空");
+        }
+        let cmd = self.build_sandboxed_shell_command(command)?;
+        self.bg.start(cmd, command).await
     }
 
     pub(super) fn exec_bg_status(&self, arguments_json: &str) -> Result<String> {
