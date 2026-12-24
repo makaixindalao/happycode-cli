@@ -453,11 +453,11 @@ fn format_role_preview_snippet(content: &str) -> String {
     lines.join(" | ")
 }
 
-fn strip_control_chars(input: &str) -> String {
+pub(crate) fn strip_control_chars(input: &str) -> String {
     input.chars().filter(|c| !c.is_control()).collect()
 }
 
-fn sanitize_preview_line(line: &str) -> String {
+pub(crate) fn sanitize_preview_line(line: &str) -> String {
     let stripped = strip_control_chars(line);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
@@ -1328,7 +1328,7 @@ fn extract_body_summary(body: &str) -> Option<String> {
     Some(truncate_summary(heading, MAX_SUMMARY_DESC_BYTES))
 }
 
-fn truncate_summary(text: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_summary(text: &str, max_bytes: usize) -> String {
     let normalized = normalize_one_line(text);
     if normalized.len() <= max_bytes {
         return normalized;
