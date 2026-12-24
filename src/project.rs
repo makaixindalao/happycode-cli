@@ -16,6 +16,8 @@ pub const HARMLESS_KEYS: &[&str] = &[
 ];
 
 const REDACTED: &str = "***";
+/// 项目级共享声明文件（技能、角色、工作流等）的最大读取字节数（1 MiB）
+const MAX_SHARED_FILE_BYTES: u64 = 1024 * 1024;
 
 /// 项目级配置信任检查结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +117,150 @@ impl TrustStore {
 /// 返回项目级配置文件默认路径：`<work_dir>/.happycode/config.toml`
 pub fn project_config_path(work_dir: &Path) -> PathBuf {
     work_dir.join(".happycode").join("config.toml")
+}
+
+/// 安全读取项目级共享文本文件（如 `.happycode/agents/*.md`、`.happycode/workflows/*.toml`、项目级 `SKILL.md`）：
+/// 1. `path` 规范化后必须严格位于 `work_dir` 内（阻止 `..` 与软链接越界）；
+/// 2. 禁止访问 `.git` / `.ssh` / `.aws` / `.gnupg` / `.kube` 等受保护目录与敏感密钥文件；
+/// 3. 仅允许常规文件，并限制单文件最大读取字节数。
+pub fn read_shared_file(work_dir: &Path, path: &Path) -> Result<String> {
+    let (content, truncated) = read_shared_file_prefix(work_dir, path, MAX_SHARED_FILE_BYTES)?;
+    if truncated {
+        anyhow::bail!(
+            "安全限制：项目级共享文件超过 {} 字节上限: {}",
+            MAX_SHARED_FILE_BYTES,
+            path.display()
+        );
+    }
+    Ok(content)
+}
+
+/// 经完整安全校验后，最多读取仓库内共享文件的前 `max_bytes` 字节。
+///
+/// 返回 `(content, truncated)`：当文件超过 `max_bytes` 时不会继续读入剩余内容，
+/// 并安全回退被截断边界处的半个多字节 UTF-8 字符。
+#[allow(dead_code)]
+pub fn read_shared_file_prefix(
+    work_dir: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(String, bool)> {
+    use anyhow::bail;
+    use std::io::Read;
+
+    let canonical_root = work_dir
+        .canonicalize()
+        .with_context(|| format!("无法解析项目根目录: {}", work_dir.display()))?;
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canonical_root.join(path)
+    };
+    let canonical_path = candidate
+        .canonicalize()
+        .with_context(|| format!("共享文件不存在或软链接无法解析: {}", path.display()))?;
+
+    if !canonical_path.starts_with(&canonical_root) {
+        bail!(
+            "安全限制：禁止读取仓库根目录之外的共享文件: {} -> {}",
+            path.display(),
+            canonical_path.display()
+        );
+    }
+
+    let rel = canonical_path
+        .strip_prefix(&canonical_root)
+        .unwrap_or(&canonical_path);
+    if rel.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some(".git" | ".ssh" | ".aws" | ".gnupg" | ".kube")
+        )
+    }) {
+        bail!("安全限制：禁止读取受保护目录中的文件: {}", path.display());
+    }
+
+    if is_secret_shared_file(path) || is_secret_shared_file(&canonical_path) {
+        bail!(
+            "安全限制：禁止将密钥或敏感配置文件作为共享文件读取: {}",
+            path.display()
+        );
+    }
+
+    let meta = fs::metadata(&canonical_path)
+        .with_context(|| format!("无法读取共享文件元信息: {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("安全限制：项目级共享路径不是普通文件: {}", path.display());
+    }
+
+    let file = fs::File::open(&canonical_path)
+        .with_context(|| format!("打开项目级共享文件失败: {}", path.display()))?;
+    let file_meta = file
+        .metadata()
+        .with_context(|| format!("无法读取已打开文件元数据: {}", path.display()))?;
+    if !file_meta.is_file() {
+        bail!("安全限制：项目级共享路径不是普通文件: {}", path.display());
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("读取项目级共享文件失败: {}", path.display()))?;
+    let truncated = buf.len() as u64 > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
+
+    let text = match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).expect("valid_up_to 之前必为合法 UTF-8")
+        }
+        Err(_) => bail!("项目级共享文件不是有效 UTF-8: {}", path.display()),
+    };
+    Ok((text, truncated))
+}
+
+fn is_secret_shared_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "config.toml"
+            | "trust.json"
+            | ".env"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | "credentials.json"
+            | "auth.json"
+            | "secrets.json"
+            | "secrets.toml"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) {
+        return true;
+    }
+    if lower.starts_with(".env.")
+        && !(lower.ends_with(".example")
+            || lower.ends_with(".sample")
+            || lower.ends_with(".template"))
+    {
+        return true;
+    }
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore")
+    )
 }
 
 /// 判断 TOML 配置是否包含任何不在 `HARMLESS_KEYS` 白名单内的顶层键
@@ -237,7 +383,7 @@ fn canonical_key(path: &Path) -> String {
 }
 
 /// 纯 Rust 安全实现 FIPS 180-4 SHA-256（避免引入额外依赖）
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -490,5 +636,110 @@ env = { SLACK_BOT_TOKEN = "xoxb-secret", PORT = "3000" }
 
         // 非法 TOML 不得回显原始密钥
         assert!(!hide_keys("api_key = \"sk-leak").contains("sk-leak"));
+    }
+
+    #[test]
+    fn read_shared_file_allows_in_repo_and_blocks_escape_and_secrets() {
+        let repo = TestDir::new("shared_repo");
+        let outside = TestDir::new("shared_outside");
+        let ok_file = repo.path().join("docs/SKILL.md");
+        fs::create_dir_all(ok_file.parent().unwrap()).unwrap();
+        fs::write(&ok_file, "# skill\nhello\n").unwrap();
+        assert_eq!(read_shared_file(repo.path(), &ok_file).unwrap(), "# skill\nhello\n");
+
+        // 相对路径也应基于 work_dir 正常解析
+        assert_eq!(
+            read_shared_file(repo.path(), Path::new("docs/SKILL.md")).unwrap(),
+            "# skill\nhello\n"
+        );
+
+        // 仓库内软链接到普通文件允许读取
+        #[cfg(unix)]
+        {
+            let link_in = repo.path().join("link_ok.md");
+            std::os::unix::fs::symlink(&ok_file, &link_in).unwrap();
+            assert_eq!(read_shared_file(repo.path(), &link_in).unwrap(), "# skill\nhello\n");
+
+            // 越界软链接拦截
+            let ext_file = outside.path().join("secret.md");
+            fs::write(&ext_file, "outside").unwrap();
+            let link_out = repo.path().join("link_out.md");
+            std::os::unix::fs::symlink(&ext_file, &link_out).unwrap();
+            assert!(read_shared_file(repo.path(), &link_out).is_err());
+
+            // 仓库内指向密钥文件的软链接拦截
+            for secret_rel in [".env", "config.toml", ".git/config", "certs/dev.pem"] {
+                let secret_path = repo.path().join(secret_rel);
+                fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
+                fs::write(&secret_path, "SECRET=1").unwrap();
+                let link_secret =
+                    repo.path().join(format!("link_{}.md", secret_rel.replace('/', "_")));
+                std::os::unix::fs::symlink(&secret_path, &link_secret).unwrap();
+                assert!(
+                    read_shared_file(repo.path(), &link_secret).is_err(),
+                    "应拦截敏感文件: {secret_rel}"
+                );
+            }
+
+            // 悬空软链接拦截
+            let dangling = repo.path().join("dangling.md");
+            std::os::unix::fs::symlink(outside.path().join("missing.md"), &dangling).unwrap();
+            assert!(read_shared_file(repo.path(), &dangling).is_err());
+        }
+
+        // 超大文件拦截
+        let huge = repo.path().join("huge.md");
+        fs::write(&huge, vec![b'a'; (MAX_SHARED_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(read_shared_file(repo.path(), &huge).is_err());
+
+        // 前缀读取仅读取 max_bytes 并安全处理被截断的多字节字符与越界非法字节
+        let prefix_file = repo.path().join("prefix.md");
+        let mut prefix_bytes = b"ab".to_vec();
+        prefix_bytes.extend_from_slice("中".as_bytes());
+        prefix_bytes.push(0xFF);
+        fs::write(&prefix_file, &prefix_bytes).unwrap();
+        let (prefix, truncated) = read_shared_file_prefix(repo.path(), &prefix_file, 4).unwrap();
+        assert!(truncated);
+        assert_eq!(prefix, "ab");
+    }
+
+    #[test]
+    fn read_shared_file_enforces_root_and_secret_boundaries() {
+        let outer = TestDir::new("shared_file");
+        let work_dir = outer.path().join("project");
+        let shared_dir = work_dir.join(".happycode/agents");
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let normal = shared_dir.join("custom.md");
+        fs::write(&normal, "hello role\n").unwrap();
+        assert_eq!(read_shared_file(&work_dir, &normal).unwrap(), "hello role\n");
+
+        // 禁止直接读取密钥文件或 .git 目录
+        let env_file = work_dir.join(".env");
+        fs::write(&env_file, "SECRET=1\n").unwrap();
+        assert!(read_shared_file(&work_dir, &env_file).is_err());
+
+        let git_dir = work_dir.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        let git_cfg = git_dir.join("config");
+        fs::write(&git_cfg, "[core]\n").unwrap();
+        assert!(read_shared_file(&work_dir, &git_cfg).is_err());
+
+        let cfg_file = project_config_path(&work_dir);
+        fs::write(&cfg_file, "api_key = \"sk-secret\"\n").unwrap();
+        assert!(read_shared_file(&work_dir, &cfg_file).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = outer.path().join("outside.md");
+            fs::write(&outside, "leak\n").unwrap();
+            let escape_link = shared_dir.join("escape.md");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            assert!(read_shared_file(&work_dir, &escape_link).is_err());
+
+            let secret_link = shared_dir.join("env_link.md");
+            std::os::unix::fs::symlink(&env_file, &secret_link).unwrap();
+            assert!(read_shared_file(&work_dir, &secret_link).is_err());
+        }
     }
 }
