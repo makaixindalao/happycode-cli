@@ -632,35 +632,56 @@ fn parse_skill_markdown(raw: &str) -> ParsedSkill {
 }
 
 /// 确认候选 frontmatter 是包含至少一个顶层键值项的有效 YAML 映射，避免两条 Markdown `---` 吞掉正文。
-/// 同时支持映射键下的零缩进块序列（如 `allowed-tools:\n- Read\n- Grep`）与块标量。
+/// 支持映射键下的零缩进块序列、块标量以及跨行引号字符串与流式集合。
 fn is_valid_yaml_frontmatter(fm: &str) -> bool {
+    let lines: Vec<&str> = fm.lines().collect();
     let mut seen_key = false;
     let mut allow_unindented_seq = false;
     let mut in_block_scalar = false;
+    let mut idx = 0usize;
 
-    for line in fm.lines() {
+    while idx < lines.len() {
+        let line = lines[idx];
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            idx += 1;
             continue;
         }
         if line.starts_with([' ', '\t']) {
             if !seen_key {
                 return false;
             }
-            if !in_block_scalar && trimmed.starts_with(['`', '@']) {
-                return false;
+            if !in_block_scalar {
+                if trimmed.starts_with(['`', '@']) {
+                    return false;
+                }
+                if is_yaml_unindented_seq_item(trimmed) {
+                    let item_rest = trimmed.strip_prefix('-').unwrap_or("").trim_start();
+                    if !item_rest.is_empty() && !item_rest.starts_with('#') {
+                        let Some((_, next_idx)) =
+                            classify_yaml_seq_item(item_rest, &lines, idx + 1)
+                        else {
+                            return false;
+                        };
+                        idx = next_idx;
+                        continue;
+                    }
+                }
             }
+            idx += 1;
             continue;
         }
         if allow_unindented_seq && is_yaml_unindented_seq_item(line) {
             in_block_scalar = false;
             let item_rest = line.strip_prefix('-').unwrap_or("").trim_start();
-            if !item_rest.is_empty()
-                && !item_rest.starts_with('#')
-                && !is_valid_yaml_seq_item_value(item_rest)
-            {
-                return false;
+            if !item_rest.is_empty() && !item_rest.starts_with('#') {
+                let Some((_, next_idx)) = classify_yaml_seq_item(item_rest, &lines, idx + 1) else {
+                    return false;
+                };
+                idx = next_idx;
+                continue;
             }
+            idx += 1;
             continue;
         }
 
@@ -674,22 +695,27 @@ fn is_valid_yaml_frontmatter(fm: &str) -> bool {
             return false;
         }
 
-        match classify_yaml_mapping_value(rest.trim_start()) {
-            Some(YamlValueKind::Empty) => {
+        let Some((kind, next_idx)) =
+            classify_yaml_value_spanning(rest.trim_start(), &lines, idx + 1)
+        else {
+            return false;
+        };
+        match kind {
+            YamlValueKind::Empty => {
                 allow_unindented_seq = true;
                 in_block_scalar = false;
             }
-            Some(YamlValueKind::BlockScalar) => {
+            YamlValueKind::BlockScalar => {
                 allow_unindented_seq = false;
                 in_block_scalar = true;
             }
-            Some(YamlValueKind::Inline) => {
+            YamlValueKind::Inline => {
                 allow_unindented_seq = false;
                 in_block_scalar = false;
             }
-            None => return false,
         }
         seen_key = true;
+        idx = next_idx;
     }
     seen_key
 }
@@ -705,38 +731,51 @@ fn is_yaml_unindented_seq_item(line: &str) -> bool {
     trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t")
 }
 
-fn is_yaml_seq_item_mapping(item: &str) -> bool {
-    let Some((raw_key, rest)) = item.split_once(':') else {
-        return false;
-    };
-    is_yaml_mapping_key(raw_key)
+/// 优先识别未加引号的 `key: value` / `key:` 序列内映射项并校验其值，避免普通标量分支短路放行非法映射。
+fn classify_yaml_seq_item(
+    item: &str,
+    lines: &[&str],
+    next_idx: usize,
+) -> Option<(YamlValueKind, usize)> {
+    if !item.starts_with(['"', '\'', '[', '{', '|', '>'])
+        && let Some((raw_key, rest)) = item.split_once(':')
+        && !raw_key.starts_with('#')
+        && strip_yaml_comment(raw_key) == raw_key.trim_end()
         && (rest.is_empty() || rest.starts_with([' ', '\t']))
-        && classify_yaml_mapping_value(rest.trim_start()).is_some()
+    {
+        if !is_yaml_mapping_key(raw_key) {
+            return None;
+        }
+        return classify_yaml_value_spanning(rest.trim_start(), lines, next_idx);
+    }
+    classify_yaml_value_spanning(item, lines, next_idx)
 }
 
-fn is_valid_yaml_seq_item_value(item: &str) -> bool {
-    classify_yaml_mapping_value(item).is_some() || is_yaml_seq_item_mapping(item)
-}
-
-fn classify_yaml_mapping_value(raw_val: &str) -> Option<YamlValueKind> {
+fn classify_yaml_value_spanning(
+    raw_val: &str,
+    lines: &[&str],
+    next_idx: usize,
+) -> Option<(YamlValueKind, usize)> {
     if raw_val.is_empty() || raw_val.starts_with('#') {
-        return Some(YamlValueKind::Empty);
+        return Some((YamlValueKind::Empty, next_idx));
     }
     let first = raw_val.chars().next()?;
     match first {
-        '|' | '>' => is_valid_yaml_block_header(raw_val).then_some(YamlValueKind::BlockScalar),
-        '"' | '\'' => is_valid_quoted_yaml_value(raw_val, first).then_some(YamlValueKind::Inline),
-        '[' => is_valid_flow_yaml_value(raw_val, '[', ']').then_some(YamlValueKind::Inline),
-        '{' => is_valid_flow_yaml_value(raw_val, '{', '}').then_some(YamlValueKind::Inline),
+        '|' | '>' => is_valid_yaml_block_header(raw_val)
+            .then_some((YamlValueKind::BlockScalar, next_idx)),
+        '"' | '\'' => consume_quoted_yaml_value(raw_val, lines, next_idx, first)
+            .map(|end_idx| (YamlValueKind::Inline, end_idx)),
+        '[' | '{' => consume_flow_yaml_value(raw_val, lines, next_idx)
+            .map(|end_idx| (YamlValueKind::Inline, end_idx)),
         '`' | '@' | '%' | ',' | ']' | '}' | '*' | '&' | '!' => None,
         _ => {
             let trimmed = strip_yaml_comment(raw_val);
             if trimmed.is_empty() {
-                Some(YamlValueKind::Empty)
+                Some((YamlValueKind::Empty, next_idx))
             } else if trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
                 None
             } else {
-                Some(YamlValueKind::Inline)
+                Some((YamlValueKind::Inline, next_idx))
             }
         }
     }
@@ -763,65 +802,121 @@ fn is_valid_yaml_block_header(s: &str) -> bool {
     true
 }
 
-fn is_valid_quoted_yaml_value(s: &str, quote: char) -> bool {
-    let mut chars = s[quote.len_utf8()..].char_indices();
-    let offset = quote.len_utf8();
-    while let Some((idx, ch)) = chars.next() {
-        if quote == '"' && ch == '\\' {
-            if chars.next().is_none() {
-                return false;
-            }
-            continue;
-        }
-        if ch == quote {
-            if quote == '\''
-                && let Some((_, '\'')) = chars.clone().next()
-            {
-                chars.next();
+/// 跨行校验单/双引号 YAML 标量，要求引号最终闭合且闭合后仅剩空白或 `# 注释`。
+fn consume_quoted_yaml_value(
+    first_val: &str,
+    lines: &[&str],
+    next_idx: usize,
+    quote: char,
+) -> Option<usize> {
+    let mut segment = &first_val[quote.len_utf8()..];
+    let mut idx = next_idx;
+    loop {
+        let mut chars = segment.char_indices();
+        while let Some((pos, ch)) = chars.next() {
+            if quote == '"' && ch == '\\' {
+                if chars.next().is_none() {
+                    // 行尾反斜杠表示跨行续接
+                    break;
+                }
                 continue;
             }
-            let tail = &s[offset + idx + quote.len_utf8()..];
-            return is_empty_or_yaml_comment(tail);
-        }
-    }
-    false
-}
-
-fn is_valid_flow_yaml_value(s: &str, open: char, close: char) -> bool {
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    let mut chars = s.char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        if let Some(q) = in_quote {
-            if q == '"' && ch == '\\' {
-                chars.next();
-                continue;
-            }
-            if ch == q {
-                if q == '\''
+            if ch == quote {
+                if quote == '\''
                     && let Some((_, '\'')) = chars.clone().next()
                 {
                     chars.next();
                     continue;
                 }
-                in_quote = None;
+                let tail = &segment[pos + quote.len_utf8()..];
+                return is_empty_or_yaml_comment(tail).then_some(idx);
             }
+        }
+        if idx >= lines.len() {
+            return None;
+        }
+        let next_line = lines[idx];
+        idx += 1;
+        if next_line.trim().is_empty() {
+            segment = "";
             continue;
         }
-        match ch {
-            '"' | '\'' => in_quote = Some(ch),
-            c if c == open => depth += 1,
-            c if c == close => {
-                depth -= 1;
-                if depth == 0 {
-                    let tail = &s[idx + close.len_utf8()..];
-                    return is_empty_or_yaml_comment(tail);
-                }
-            }
-            _ => {}
+        if !next_line.starts_with([' ', '\t']) {
+            return None;
         }
+        segment = next_line;
     }
-    false
+}
+
+/// 跨行校验 `[...]` / `{...}` 流式集合，维护括号栈与引号状态并验证闭合后尾部内容。
+fn consume_flow_yaml_value(first_val: &str, lines: &[&str], next_idx: usize) -> Option<usize> {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_quote: Option<char> = None;
+    let mut segment = first_val;
+    let mut idx = next_idx;
+
+    loop {
+        let mut chars = segment.char_indices();
+        let mut prev_ws = true;
+        while let Some((pos, ch)) = chars.next() {
+            if let Some(q) = in_quote {
+                if q == '"' && ch == '\\' {
+                    chars.next();
+                    continue;
+                }
+                if ch == q {
+                    if q == '\''
+                        && let Some((_, '\'')) = chars.clone().next()
+                    {
+                        chars.next();
+                        continue;
+                    }
+                    in_quote = None;
+                    prev_ws = false;
+                }
+                continue;
+            }
+            if ch == '#' && prev_ws {
+                break;
+            }
+            match ch {
+                '"' | '\'' => in_quote = Some(ch),
+                '[' => stack.push(']'),
+                '{' => stack.push('}'),
+                ']' | '}' => {
+                    if stack.pop() != Some(ch) {
+                        return None;
+                    }
+                    if stack.is_empty() {
+                        let tail = &segment[pos + ch.len_utf8()..];
+                        return is_empty_or_yaml_comment(tail).then_some(idx);
+                    }
+                }
+                _ => {}
+            }
+            prev_ws = ch == ' ' || ch == '\t';
+        }
+        if idx >= lines.len() {
+            return None;
+        }
+        let next_line = lines[idx];
+        idx += 1;
+        let trimmed = next_line.trim();
+        if trimmed.is_empty() {
+            segment = "";
+            continue;
+        }
+        if in_quote.is_none() && trimmed.starts_with('#') {
+            segment = "";
+            continue;
+        }
+        let is_closing_line = in_quote.is_none()
+            && stack.last().is_some_and(|close| trimmed.starts_with(*close));
+        if !next_line.starts_with([' ', '\t']) && !is_closing_line {
+            return None;
+        }
+        segment = next_line;
+    }
 }
 
 fn is_empty_or_yaml_comment(tail: &str) -> bool {
@@ -906,11 +1001,11 @@ fn parse_yaml_scalar(first_val: &str, lines: &[&str], next_idx: usize) -> (Strin
         return (parts.join(" "), idx);
     }
 
-    if let Some(unquoted) = parse_double_quoted(first_val) {
-        return (unquoted, next_idx);
+    if let Some(parsed) = parse_double_quoted_multiline(first_val, lines, next_idx) {
+        return parsed;
     }
-    if let Some(unquoted) = parse_single_quoted(first_val) {
-        return (unquoted, next_idx);
+    if let Some(parsed) = parse_single_quoted_multiline(first_val, lines, next_idx) {
+        return parsed;
     }
 
     let cleaned = strip_yaml_comment(first_val);
@@ -935,61 +1030,122 @@ fn parse_yaml_scalar(first_val: &str, lines: &[&str], next_idx: usize) -> (Strin
     (parts.join(" "), idx)
 }
 
-fn parse_double_quoted(s: &str) -> Option<String> {
-    let inner = s.strip_prefix('"')?;
+fn parse_double_quoted_multiline(
+    first_val: &str,
+    lines: &[&str],
+    next_idx: usize,
+) -> Option<(String, usize)> {
+    let mut segment = first_val.strip_prefix('"')?;
+    let mut idx = next_idx;
     let mut out = String::new();
-    let mut chars = inner.chars();
-    let mut closed = false;
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                closed = true;
-                break;
+    let mut first_segment = true;
+    let mut escaped_break = false;
+
+    loop {
+        if !first_segment && !escaped_break {
+            let trimmed_end = out.trim_end().len();
+            out.truncate(trimmed_end);
+            if !out.is_empty() {
+                out.push(' ');
             }
-            '\\' => match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push(' '),
-                Some('r') => {}
-                Some('t') => out.push(' '),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => break,
-            },
-            other => out.push(other),
         }
-    }
-    if closed {
-        Some(out.trim().to_string())
-    } else {
-        None
+        escaped_break = false;
+        let scan = if first_segment {
+            segment
+        } else {
+            segment.trim_start()
+        };
+        first_segment = false;
+
+        let mut chars = scan.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some((out.trim().to_string(), idx)),
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push(' '),
+                    Some('r') => {}
+                    Some('t') => out.push(' '),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {
+                        escaped_break = true;
+                        break;
+                    }
+                },
+                other => out.push(other),
+            }
+        }
+        if idx >= lines.len() {
+            return None;
+        }
+        let next_line = lines[idx];
+        idx += 1;
+        if next_line.trim().is_empty() {
+            segment = "";
+            continue;
+        }
+        if !next_line.starts_with([' ', '\t']) {
+            return None;
+        }
+        segment = next_line;
     }
 }
 
-fn parse_single_quoted(s: &str) -> Option<String> {
-    let inner = s.strip_prefix('\'')?;
+fn parse_single_quoted_multiline(
+    first_val: &str,
+    lines: &[&str],
+    next_idx: usize,
+) -> Option<(String, usize)> {
+    let mut segment = first_val.strip_prefix('\'')?;
+    let mut idx = next_idx;
     let mut out = String::new();
-    let mut chars = inner.chars().peekable();
-    let mut closed = false;
-    while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            if chars.peek() == Some(&'\'') {
-                chars.next();
-                out.push('\'');
-            } else {
-                closed = true;
-                break;
+    let mut first_segment = true;
+
+    loop {
+        if !first_segment {
+            let trimmed_end = out.trim_end().len();
+            out.truncate(trimmed_end);
+            if !out.is_empty() {
+                out.push(' ');
             }
-        } else {
-            out.push(ch);
         }
-    }
-    if closed {
-        Some(out.trim().to_string())
-    } else {
-        None
+        let scan = if first_segment {
+            segment
+        } else {
+            segment.trim_start()
+        };
+        first_segment = false;
+
+        let mut chars = scan.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Some((out.trim().to_string(), idx));
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        if idx >= lines.len() {
+            return None;
+        }
+        let next_line = lines[idx];
+        idx += 1;
+        if next_line.trim().is_empty() {
+            segment = "";
+            continue;
+        }
+        if !next_line.starts_with([' ', '\t']) {
+            return None;
+        }
+        segment = next_line;
     }
 }
 
@@ -1473,6 +1629,16 @@ mod tests {
         );
         write_skill(
             &repo.path().join(".happycode/skills"),
+            "md-labeled-list",
+            "---\n# Setup\nSteps:\n- Build: `make init`\n- Test: `make test`\n---\nDone\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "md-indented-labeled-list",
+            "---\n# Setup\nSteps:\n  - Build: `make init`\n  - Test: `make test`\n---\nDone\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
             "md-link",
             "---\nNote: [see docs](https://example.com)\n---\nFollow guide\n",
         );
@@ -1507,6 +1673,21 @@ mod tests {
         assert!(md_list.contains("第一步"), "Markdown 列表首段丢失: {md_list}");
         assert!(md_list.contains("收尾"));
 
+        let md_labeled_list = reg.load_body("md-labeled-list").unwrap();
+        assert!(
+            md_labeled_list.contains("`make init`"),
+            "带英文标签与行内代码的列表首段丢失: {md_labeled_list}"
+        );
+        assert!(md_labeled_list.contains("`make test`"));
+        assert!(md_labeled_list.contains("Done"));
+
+        let md_indented_list = reg.load_body("md-indented-labeled-list").unwrap();
+        assert!(
+            md_indented_list.contains("`make init`"),
+            "缩进带英文标签与行内代码的列表首段丢失: {md_indented_list}"
+        );
+        assert!(md_indented_list.contains("Done"));
+
         let md_link = reg.load_body("md-link").unwrap();
         assert!(md_link.contains("[see docs]"), "Markdown 链接首段丢失: {md_link}");
 
@@ -1534,6 +1715,31 @@ mod tests {
             "flow-dir",
             "---\nname: flow-skill\ndescription: >-\n  Run checks\n  `make test`\nallowed-tools: [Read, \"Bash(git *)\"] # inline\nmetadata: { author: hac }\ntags:\n- rust\n- cli\n---\nFlow body\n",
         );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "multiline-flow-dir",
+            "---\nname: review-multi\ndescription: Review code\nallowed-tools: [Read, # read files\n  Grep]\n---\nMulti flow body\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "multiline-dq-dir",
+            "---\nname: quoted-dq\ndescription: \"First line\n  second line # keep\"\n---\nDQ body\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "multiline-sq-dir",
+            "---\nname: quoted-sq\ndescription: 'First line\n  it''s fine'\n---\nSQ body\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "bad-flow-dir",
+            "---\nname: bad-flow\nallowed-tools: [{ bad ]\n---\nBad flow body\n",
+        );
+        write_skill(
+            &repo.path().join(".happycode/skills"),
+            "unclosed-dq-dir",
+            "---\nname: unclosed\ndescription: \"unclosed\nnext: value\n---\nKeep body\n",
+        );
 
         let reg = SkillRegistry::discover_in(repo.path(), hac.path(), home.path());
         let meta = reg.skills.get("flow-skill").expect("应正常解析 flow/block/list frontmatter");
@@ -1541,6 +1747,31 @@ mod tests {
         let body = reg.load_body("flow-skill").unwrap();
         assert!(body.contains("Flow body"));
         assert!(!body.contains("allowed-tools"));
+
+        assert!(!reg.skills.contains_key("multiline-flow-dir"));
+        let review_multi = reg
+            .skills
+            .get("review-multi")
+            .expect("应正常解析跨行流式集合 frontmatter");
+        assert_eq!(review_multi.description, "Review code");
+        let review_multi_body = reg.load_body("review-multi").unwrap();
+        assert!(review_multi_body.contains("Multi flow body"));
+        assert!(!review_multi_body.contains("allowed-tools"));
+
+        let dq = reg.skills.get("quoted-dq").expect("应正常解析跨行双引号描述");
+        assert_eq!(dq.description, "First line second line # keep");
+        assert!(reg.load_body("quoted-dq").unwrap().contains("DQ body"));
+        assert!(!reg.load_body("quoted-dq").unwrap().contains("description:"));
+
+        let sq = reg.skills.get("quoted-sq").expect("应正常解析跨行单引号描述");
+        assert_eq!(sq.description, "First line it's fine");
+        assert!(reg.load_body("quoted-sq").unwrap().contains("SQ body"));
+        assert!(!reg.load_body("quoted-sq").unwrap().contains("description:"));
+
+        assert!(reg.skills.contains_key("bad-flow-dir"));
+        assert!(reg.load_body("bad-flow-dir").unwrap().contains("[{ bad ]"));
+        assert!(reg.skills.contains_key("unclosed-dq-dir"));
+        assert!(reg.load_body("unclosed-dq-dir").unwrap().contains("next: value"));
     }
 
     #[test]
