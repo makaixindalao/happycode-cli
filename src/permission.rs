@@ -185,7 +185,6 @@ impl PermissionEngine {
     }
 
     /// 派生使用指定只读角色集合的权限引擎（角色名统一规整为 trim + ASCII 小写）
-    #[allow(dead_code)]
     pub fn with_read_only_roles(&self, roles: impl IntoIterator<Item = String>) -> Self {
         let mut next = self.clone();
         next.set_read_only_roles(roles);
@@ -193,7 +192,6 @@ impl PermissionEngine {
     }
 
     /// 原地更新只读角色集合（角色名统一规整为 trim + ASCII 小写）
-    #[allow(dead_code)]
     pub fn set_read_only_roles(&mut self, roles: impl IntoIterator<Item = String>) {
         self.read_only_roles = roles
             .into_iter()
@@ -411,7 +409,6 @@ impl PermissionEngine {
     /// 按角色真实只读属性评估 `spawn_subagent` 权限：
     /// - 在 `AgentMode::Plan` 下以传入的 `is_read_only` 计算内置默认动作（`true => Allow`，`false => Deny`）；
     /// - 再叠加 `[permission]` / `[permission.<mode>]` / `session_grants` 规则。
-    #[allow(dead_code)]
     pub fn evaluate_subagent_role(
         &self,
         mode: AgentMode,
@@ -437,7 +434,6 @@ impl PermissionEngine {
     }
 
     /// 按角色真实只读属性判断当前模式下是否允许派发该子代理角色（静态裁决非 `Deny`）
-    #[allow(dead_code)]
     pub fn can_use_subagent_role_def(
         &self,
         mode: AgentMode,
@@ -796,13 +792,8 @@ fn builtin_default(mode: AgentMode, tool_name: &str, target: &str) -> Permission
             }
             "bash" | "bg_kill" => PermissionAction::Ask,
             "bash_bg" | "dispatch_tasks" => PermissionAction::Deny,
-            "spawn_subagent" => {
-                if is_read_only_subagent_role(target) {
-                    PermissionAction::Allow
-                } else {
-                    PermissionAction::Deny
-                }
-            }
+            // Plan 模式 spawn_subagent 默认动作由 evaluate_single_static_with_role 按真实只读属性/动态集合裁决
+            "spawn_subagent" => PermissionAction::Deny,
             _ => PermissionAction::Deny,
         },
     }

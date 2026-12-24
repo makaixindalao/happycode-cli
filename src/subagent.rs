@@ -1118,10 +1118,11 @@ fn preflight_all_waves<C: LlmClient>(
             let Some(role_def) = env.roles.get(&spec.role) else {
                 continue;
             };
-            if env
-                .permissions
-                .evaluate(env.mode, "spawn_subagent", &role_def.name)
-                != PermissionAction::Allow
+            if env.permissions.evaluate_subagent_role(
+                env.mode,
+                &role_def.name,
+                role_def.is_strictly_read_only(),
+            ) != PermissionAction::Allow
             {
                 continue;
             }
@@ -1236,10 +1237,11 @@ fn plan_wave_units<C: LlmClient>(
             continue;
         };
 
-        match env
-            .permissions
-            .evaluate(env.mode, "spawn_subagent", &role_def.name)
-        {
+        match env.permissions.evaluate_subagent_role(
+            env.mode,
+            &role_def.name,
+            role_def.is_strictly_read_only(),
+        ) {
             PermissionAction::Allow => {}
             PermissionAction::Deny => {
                 let msg = ToolBox::format_denied_message(env.mode, "spawn_subagent", &role_def.name);
@@ -2177,7 +2179,13 @@ fn collect_allowed_roles<'a>(
     roles
         .list()
         .into_iter()
-        .filter(|role| permissions.can_use_subagent_role(mode, &role.name))
+        .filter(|role| {
+            permissions.can_use_subagent_role_def(
+                mode,
+                &role.name,
+                role.is_strictly_read_only(),
+            )
+        })
         .collect()
 }
 
@@ -4587,7 +4595,7 @@ mod tests {
 
         let roles = Arc::new(AgentRoleRegistry::load_in(&work, &hac_home));
 
-        let perms = PermissionEngine::default();
+        let perms = PermissionEngine::default().with_read_only_roles(roles.read_only_role_names());
         let plan_spawn = spawn_subagent_tool_definition(AgentMode::Plan, &perms, &roles).unwrap();
         let plan_roles = plan_spawn.function.parameters["properties"]["role"]["enum"]
             .as_array()
@@ -4596,21 +4604,23 @@ mod tests {
         assert!(plan_roles.iter().any(|v| v == "architect"));
         assert!(plan_roles.iter().any(|v| v == "reviewer"));
         assert!(!plan_roles.iter().any(|v| v == "worker"));
-        assert!(!plan_roles.iter().any(|v| v == "fast-reader"));
+        // fast-reader 满足 read_only=true 且 isolation=read-only，Plan 模式默认放行并暴露
+        assert!(plan_roles.iter().any(|v| v == "fast-reader"));
         assert!(dispatch_tasks_tool_definition(AgentMode::Plan, &perms, &roles).is_none());
 
         let mut plan_rules = PermissionRuleset::default();
-        plan_rules.insert("task", "fast-reader", PermissionAction::Allow);
+        plan_rules.insert("task", "fast-reader", PermissionAction::Deny);
         let custom_perms = PermissionEngine::new(PermissionConfig {
             plan: plan_rules,
             ..PermissionConfig::default()
-        });
+        })
+        .with_read_only_roles(roles.read_only_role_names());
         let plan_spawn_custom =
             spawn_subagent_tool_definition(AgentMode::Plan, &custom_perms, &roles).unwrap();
         let custom_roles = plan_spawn_custom.function.parameters["properties"]["role"]["enum"]
             .as_array()
             .unwrap();
-        assert!(custom_roles.iter().any(|v| v == "fast-reader"));
+        assert!(!custom_roles.iter().any(|v| v == "fast-reader"));
 
         let build_dispatch = dispatch_tasks_tool_definition(AgentMode::Build, &perms, &roles).unwrap();
         assert_eq!(build_dispatch.function.name, "dispatch_tasks");
