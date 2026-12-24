@@ -1125,7 +1125,9 @@ struct Menu {
 impl Menu {
     /// 输入变化时重新过滤；`recalled` 表示该行是用 ↑↓ 翻出的历史，此时不弹菜单以免抢占方向键
     fn update(&mut self, line: &str, recalled: bool) {
-        let open = !recalled && self.max_rows > 0 && line.starts_with('/');
+        let same_line_open = line == self.line && !self.matches.is_empty();
+        // 若同一输入行上菜单已因搜索退出等交互而展示，后续重绘不再被历史行抑制误关闭
+        let open = (!recalled || same_line_open) && self.max_rows > 0 && line.starts_with('/');
         self.matches = if open {
             (0..self.items.len())
                 .filter(|&i| {
@@ -2832,6 +2834,25 @@ mod tests {
             .lock()
             .update(other, other.len(), true, &helper.file_index);
         assert!(!helper.file_menu.lock().is_open());
+
+        // 6) `/` 命令菜单与 `@path` 共享同一 recalled 语义：搜索退出展开后重绘不误关，切换他行仍抑制
+        let slash = "/mo";
+        helper.menu.lock().update(slash, true);
+        assert!(helper.menu.lock().current(slash).is_none());
+        let _ = helper.highlight_prompt("(reverse-i-search)`mo': ", false);
+        assert_eq!(move_end.on_move(slash, 0, 1, true), None);
+        let slash_shown = helper.hint(slash, 0, &ctx).unwrap().0;
+        let _ = helper.highlight_prompt("──\n❯ ", true);
+        assert!(slash_shown.contains("❯ /model"), "{slash_shown}");
+        assert!(slash_shown.contains("/mode"), "{slash_shown}");
+        assert_eq!(down.on_step(slash, slash.len(), 1), Some(Cmd::Repaint));
+        helper.menu.lock().update(slash, true);
+        assert_eq!(
+            helper.menu.lock().current(slash).map(|i| i.command.as_str()),
+            Some("/mode")
+        );
+        helper.menu.lock().update("/help", true);
+        assert!(helper.menu.lock().current("/help").is_none());
 
         fs::remove_dir_all(&dir).unwrap();
     }
