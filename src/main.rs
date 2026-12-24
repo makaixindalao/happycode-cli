@@ -684,7 +684,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         println!();
                     } else {
                         let profile = config.resolve_model(&arg);
-                        let mut target = LlmTarget {
+                        let probe_target = LlmTarget {
                             endpoint: profile.chat_completions_url(),
                             api_key: profile.api_key.clone(),
                             model: profile.model.clone(),
@@ -693,23 +693,9 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         if profile.base_url != current_base_url {
                             catalog = None;
                         }
-                        let catalog = load_catalog(&mut catalog, agent.client(), &target).await;
-
-                        // 新模型不支持原来的思考等级时改用接口默认值，不改动已保存的等级
-                        let support = EffortSupport::resolve(catalog, &profile.model);
-                        let (effort, unsupported) = match profile.reasoning_effort.clone() {
-                            Some(effort) if !support.allows(&effort) => (None, Some(effort)),
-                            effort => (effort, None),
-                        };
-                        target.reasoning_effort = effort.clone();
-                        let limits = match config.window_for(&arg) {
-                            Some(context_window) => ModelLimits {
-                                context_window,
-                                max_output: None,
-                            },
-                            None => catalog.limits(&profile.model).unwrap_or(DEFAULT_LIMITS),
-                        };
-                        agent.switch_model(target, limits);
+                        let catalog = load_catalog(&mut catalog, agent.client(), &probe_target).await;
+                        let (effort, unsupported) =
+                            apply_model_switch(&mut agent, &mut config, catalog, &arg, &profile);
                         current_model = profile.model.clone();
                         current_name = arg.clone();
                         current_base_url = profile.base_url.clone();
@@ -1508,6 +1494,47 @@ async fn load_catalog<'a>(
 
 fn unsupported_effort_text(model: &str, effort: &str) -> String {
     format!("{model} 不支持思考等级 {effort}，本次改用接口默认值")
+}
+
+/// 切换模型时按目录校验思考等级并同步 `agent` 与外层 `config`：
+/// 若 `name` 为显式预设且其等级不被目标模型支持，仅清理内存中的该预设等级，
+/// 保留磁盘配置、`preferred_effort` 与其他显式预设，避免子代理与会话重建继续使用旧值。
+fn apply_model_switch<C: LlmClient>(
+    agent: &mut Agent<C>,
+    config: &mut Config,
+    catalog: &ModelCatalog,
+    name: &str,
+    profile: &crate::config::ModelProfile,
+) -> (Option<String>, Option<String>) {
+    let mut target = LlmTarget {
+        endpoint: profile.chat_completions_url(),
+        api_key: profile.api_key.clone(),
+        model: profile.model.clone(),
+        reasoning_effort: None,
+    };
+    let support = EffortSupport::resolve(catalog, &profile.model);
+    let (effort, unsupported) = match profile.reasoning_effort.clone() {
+        Some(effort) if !support.allows(&effort) => (None, Some(effort)),
+        effort => (effort, None),
+    };
+    target.reasoning_effort = effort.clone();
+    let limits = match config.window_for(name) {
+        Some(context_window) => ModelLimits {
+            context_window,
+            max_output: None,
+        },
+        None => catalog.limits(&profile.model).unwrap_or(DEFAULT_LIMITS),
+    };
+    agent.switch_model(target, limits);
+    let key = name.trim();
+    if unsupported.is_some()
+        && config.presets_with_effort.contains(key)
+        && config.models.contains_key(key)
+    {
+        config.set_effort(key, None);
+        agent.set_model_reasoning_effort(key, None);
+    }
+    (effort, unsupported)
 }
 
 /// 若接口明确不支持当前思考等级，同步清理客户端、`config.reasoning_effort` 与
@@ -4439,5 +4466,161 @@ mod tests {
         );
         assert_eq!(cfg_preset.preferred_effort.as_deref(), Some("low"));
         assert_eq!(client_preset.active_target().reasoning_effort, None);
+    }
+
+    #[test]
+    fn model_switch_clears_rejected_explicit_preset_for_subagents_and_rebuild() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_model_switch_effort_{nanos}"));
+        let work = base.join("work");
+        let sessions = base.join("sessions");
+        let cfg_path = base.join("config.toml");
+        std::fs::create_dir_all(&work).unwrap();
+        let cfg_text = "\
+api_key = \"sk-test\"\n\
+base_url = \"https://example.test/v1\"\n\
+model = \"base-model\"\n\
+reasoning_effort = \"low\"\n\
+\n\
+[models.pro]\n\
+model = \"pro-no-effort\"\n\
+reasoning_effort = \"high\"\n\
+\n\
+[models.other]\n\
+model = \"other-model\"\n\
+reasoning_effort = \"max\"\n\
+";
+        std::fs::write(&cfg_path, cfg_text).unwrap();
+
+        let mut cfg = Config {
+            config_path: Some(cfg_path.clone()),
+            model_name: "base-model".to_string(),
+            model: "base-model".to_string(),
+            reasoning_effort: Some("low".to_string()),
+            preferred_effort: Some("low".to_string()),
+            ..Config::default()
+        };
+        cfg.models.insert(
+            "pro".to_string(),
+            crate::config::ModelProfile {
+                alias: "pro".to_string(),
+                model: "pro-no-effort".to_string(),
+                base_url: "https://example.test/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                reasoning_effort: Some("high".to_string()),
+            },
+        );
+        cfg.presets_with_effort.insert("pro".to_string());
+        cfg.models.insert(
+            "other".to_string(),
+            crate::config::ModelProfile {
+                alias: "other".to_string(),
+                model: "other-model".to_string(),
+                base_url: "https://example.test/v1".to_string(),
+                api_key: "sk-test".to_string(),
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                reasoning_effort: Some("max".to_string()),
+            },
+        );
+        cfg.presets_with_effort.insert("other".to_string());
+
+        let store1 = SessionStore::create(sessions.clone(), "s1".into(), &work, "base-model").unwrap();
+        let store2 = SessionStore::create(sessions, "s2".into(), &work, "base-model").unwrap();
+        let opts = build_agent_options(&cfg, &work, &store1, DEFAULT_LIMITS, AgentMode::Build, Some(0));
+        let mcp_handle = opts.mcp.clone();
+        let mut agent = Agent::new(
+            OpenAiClient::new(&cfg).unwrap(),
+            ToolBox::new(work.clone()).unwrap(),
+            opts,
+            Some(store1),
+            Vec::new(),
+        );
+        let catalog = ModelCatalog::parse(
+            r#"{"data":[{"id":"pro-no-effort","reasoning":{"supported_efforts":[]}}]}"#,
+        )
+        .unwrap();
+
+        // 1. 切换至显式预设 pro：仅清理内存中的 pro 预设，保留磁盘配置、preferred_effort 与其他预设
+        let pro_profile = cfg.resolve_model("pro");
+        let (effort, unsupported) =
+            apply_model_switch(&mut agent, &mut cfg, &catalog, "pro", &pro_profile);
+        assert_eq!((effort, unsupported), (None, Some("high".to_string())));
+        assert_eq!(agent.client().active_target().reasoning_effort, None);
+        assert_eq!(agent.active_connection().reasoning_effort, None);
+        assert_eq!(cfg.models["pro"].reasoning_effort, None);
+        assert_eq!(cfg.preferred_effort.as_deref(), Some("low"));
+        assert_eq!(cfg.models["other"].reasoning_effort.as_deref(), Some("max"));
+
+        let env = agent.subagent_env();
+        assert_eq!(
+            env.config
+                .resolve_model_target("pro", &env.active_connection)
+                .unwrap()
+                .reasoning_effort,
+            None
+        );
+        assert_eq!(
+            env.config
+                .resolve_model_target("other", &env.active_connection)
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("max")
+        );
+
+        // 2. 会话重建后仍保持 pro 为 None，且 preferred_effort 与 other 完整保留
+        let inbox = Inbox::default();
+        rebuild_agent_in_place(
+            &mut agent,
+            &cfg,
+            &work,
+            store2,
+            Vec::new(),
+            Some(0),
+            None,
+            None,
+            &mcp_handle,
+            &inbox,
+            AgentRoleRegistry::load(&work),
+        )
+        .unwrap();
+        let rebuilt_env = agent.subagent_env();
+        assert_eq!(rebuilt_env.active_connection.reasoning_effort, None);
+        assert_eq!(
+            rebuilt_env
+                .config
+                .resolve_model_target("pro", &rebuilt_env.active_connection)
+                .unwrap()
+                .reasoning_effort,
+            None
+        );
+        assert_eq!(rebuilt_env.config.preferred_effort.as_deref(), Some("low"));
+        assert_eq!(
+            rebuilt_env
+                .config
+                .resolve_model_target("other", &rebuilt_env.active_connection)
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("max")
+        );
+
+        // 3. 切换至非显式预设的裸模型时，不清空全局 preferred_effort
+        let bare_profile = cfg.resolve_model("pro-no-effort");
+        let (bare_effort, bare_unsupported) =
+            apply_model_switch(&mut agent, &mut cfg, &catalog, "pro-no-effort", &bare_profile);
+        assert_eq!((bare_effort, bare_unsupported), (None, Some("low".to_string())));
+        assert_eq!(agent.active_connection().reasoning_effort, None);
+        assert_eq!(cfg.preferred_effort.as_deref(), Some("low"));
+        assert_eq!(cfg.models["other"].reasoning_effort.as_deref(), Some("max"));
+
+        // 磁盘配置未被修改
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_text);
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
