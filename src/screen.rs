@@ -809,7 +809,10 @@ mod tests {
             frame: 0,
             size,
             parked: None,
+            #[cfg(unix)]
             tty: QuietTty(None),
+            #[cfg(not(unix))]
+            tty: QuietTty,
         }
     }
 
