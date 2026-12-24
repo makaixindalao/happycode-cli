@@ -15,7 +15,7 @@
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Plan 模式下默认允许写入/编辑的计划文档匹配模式
@@ -140,13 +140,32 @@ pub struct PermissionConfig {
     pub plan: PermissionRuleset,
 }
 
-/// 运行时权限裁决引擎（不可变配置 + 可变会话级动态放行 + 可选逻辑写隔离）
+/// 只读工具单一真值源（供权限默认策略、内置只读角色与项目覆写校验共享）
+pub const READ_ONLY_TOOL_NAMES: &[&str] = &[
+    "list_dir",
+    "read_file",
+    "find_files",
+    "grep",
+    "bg_status",
+    "load_skill",
+    "mcp_list_tools",
+    "mcp_tool_schema",
+];
+
+/// 判断工具名是否属于内置只读工具集合
+pub fn is_read_only_tool_name(name: &str) -> bool {
+    READ_ONLY_TOOL_NAMES.contains(&name)
+}
+
+/// 运行时权限裁决引擎（不可变配置 + 可变会话级动态放行 + 可选逻辑写隔离 + 动态只读角色集）
 #[derive(Debug, Clone)]
 pub struct PermissionEngine {
     config: PermissionConfig,
     session_grants: Vec<SessionGrant>,
-    /// 非 `None` 时启用逻辑写隔离：仅允许写入匹配规范路径/前缀/glob 或 `@memory/` 的文件
+    /// 非 `None` 时启用逻辑写隔离：仅允许写入匹配规范路径/前缀/glob 的文件
     owned_paths: Option<Vec<String>>,
+    /// 当前视为只读的子代理角色集合（Plan 模式默认放行且用于 `is_tool_totally_denied`）
+    read_only_roles: BTreeSet<String>,
 }
 
 impl Default for PermissionEngine {
@@ -161,10 +180,29 @@ impl PermissionEngine {
             config,
             session_grants: Vec::new(),
             owned_paths: None,
+            read_only_roles: default_read_only_roles(),
         }
     }
 
-    /// 派生带逻辑写隔离的权限引擎：不匹配 `paths`（且非 `@memory/`）的 `write_file`/`edit_file`
+    /// 派生使用指定只读角色集合的权限引擎（角色名统一规整为 trim + ASCII 小写）
+    #[allow(dead_code)]
+    pub fn with_read_only_roles(&self, roles: impl IntoIterator<Item = String>) -> Self {
+        let mut next = self.clone();
+        next.set_read_only_roles(roles);
+        next
+    }
+
+    /// 原地更新只读角色集合（角色名统一规整为 trim + ASCII 小写）
+    #[allow(dead_code)]
+    pub fn set_read_only_roles(&mut self, roles: impl IntoIterator<Item = String>) {
+        self.read_only_roles = roles
+            .into_iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
+
+    /// 派生带逻辑写隔离的权限引擎：不匹配 `paths` 的 `write_file`/`edit_file`
     /// 一律硬性返回 `PermissionAction::Deny`，不受会话放行或 Build 模式绕过
     #[allow(dead_code)]
     pub fn with_owned_paths(&self, paths: Vec<String>) -> Self {
@@ -302,13 +340,13 @@ impl PermissionEngine {
             return false;
         }
 
-        // 检查内置特例（@memory/ 豁免、Plan 模式计划文件、全部默认只读子代理）是否仍非 Deny
+        // 检查内置特例（Plan 模式计划文件、全部当前只读子代理角色）是否仍非 Deny
         match tool_name {
             "write_file" | "edit_file" => {
-                for special in ["@memory/__probe__.md", ".happycode/plans/__probe__.md"] {
-                    if self.evaluate_static(mode, tool_name, special) != PermissionAction::Deny {
-                        return false;
-                    }
+                if self.evaluate_static(mode, tool_name, ".happycode/plans/__probe__.md")
+                    != PermissionAction::Deny
+                {
+                    return false;
                 }
                 if let Some(owned) = &self.owned_paths {
                     // 若 owned_paths 与 Plan 计划文件范围存在交集，且未在策略层被整体禁止，则保留工具交由 evaluate 精确裁决
@@ -335,7 +373,7 @@ impl PermissionEngine {
                 }
             }
             "spawn_subagent" => {
-                for role in DEFAULT_READ_ONLY_ROLES {
+                for role in &self.read_only_roles {
                     if self.evaluate_static(mode, tool_name, role) != PermissionAction::Deny {
                         return false;
                     }
@@ -368,6 +406,52 @@ impl PermissionEngine {
     /// 返回当前模式下该工具是否允许特定子代理角色（未彻底拒绝）
     pub fn can_use_subagent_role(&self, mode: AgentMode, role: &str) -> bool {
         self.evaluate_static(mode, "spawn_subagent", role) != PermissionAction::Deny
+    }
+
+    /// 按角色真实只读属性评估 `spawn_subagent` 权限：
+    /// - 在 `AgentMode::Plan` 下以传入的 `is_read_only` 计算内置默认动作（`true => Allow`，`false => Deny`）；
+    /// - 再叠加 `[permission]` / `[permission.<mode>]` / `session_grants` 规则。
+    #[allow(dead_code)]
+    pub fn evaluate_subagent_role(
+        &self,
+        mode: AgentMode,
+        role_name: &str,
+        is_read_only: bool,
+    ) -> PermissionAction {
+        let normalized = role_name.trim();
+        let static_action = self.evaluate_single_static_with_role(
+            mode,
+            "spawn_subagent",
+            normalized,
+            false,
+            Some(is_read_only),
+        );
+        if static_action != PermissionAction::Ask {
+            return static_action;
+        }
+        if self.matches_session_grant(mode, "spawn_subagent", normalized) {
+            PermissionAction::Allow
+        } else {
+            PermissionAction::Ask
+        }
+    }
+
+    /// 按角色真实只读属性判断当前模式下是否允许派发该子代理角色（静态裁决非 `Deny`）
+    #[allow(dead_code)]
+    pub fn can_use_subagent_role_def(
+        &self,
+        mode: AgentMode,
+        role_name: &str,
+        is_read_only: bool,
+    ) -> bool {
+        let normalized = role_name.trim();
+        self.evaluate_single_static_with_role(
+            mode,
+            "spawn_subagent",
+            normalized,
+            false,
+            Some(is_read_only),
+        ) != PermissionAction::Deny
     }
 
     /// 为 `/mode` 命令生成简洁可读的权限概要行 `(名称, 说明)`
@@ -426,7 +510,31 @@ impl PermissionEngine {
         target: &str,
         path_mode: bool,
     ) -> PermissionAction {
-        let base = builtin_default(mode, tool_name, target);
+        self.evaluate_single_static_with_role(mode, tool_name, target, path_mode, None)
+    }
+
+    fn evaluate_single_static_with_role(
+        &self,
+        mode: AgentMode,
+        tool_name: &str,
+        target: &str,
+        path_mode: bool,
+        subagent_read_only: Option<bool>,
+    ) -> PermissionAction {
+        let base = match (mode, tool_name) {
+            (AgentMode::Plan, "spawn_subagent") => {
+                let is_ro = subagent_read_only.unwrap_or_else(|| {
+                    let lower = target.trim().to_ascii_lowercase();
+                    self.read_only_roles.contains(&lower)
+                });
+                if is_ro {
+                    PermissionAction::Allow
+                } else {
+                    PermissionAction::Deny
+                }
+            }
+            _ => builtin_default(mode, tool_name, target),
+        };
         let global = eval_ruleset(&self.config.global, tool_name, target, path_mode);
         let after_global = match (mode, global) {
             (_, None) => base,
@@ -569,14 +677,11 @@ pub fn normalize_rel_path(raw: &str) -> String {
 }
 
 /// 判断规整后的目标路径是否被允许在逻辑写隔离白名单 `owned_paths` 下写入。
-/// 仅对 `@memory/` 下的非空子路径豁免 `owned_paths` 限制（仍受常规权限规则与路径穿越检查约束）。
+/// 所有工作区写路径（含 `@memory/`）均受 `owned_paths` 严格约束。
 fn is_owned_write_target(owned_paths: &[String], normalized_target: &str) -> bool {
     let Some(clean_target) = clean_rel_target(normalized_target) else {
         return false;
     };
-    if clean_target.starts_with("@memory/") {
-        return true;
-    }
     owned_paths.iter().any(|raw_pat| {
         let pat = raw_pat.trim_end_matches('/');
         if pat.is_empty() {
@@ -615,6 +720,13 @@ fn clean_rel_target(raw: &str) -> Option<String> {
 /// Plan 模式默认放行的只读子代理角色列表
 const DEFAULT_READ_ONLY_ROLES: [&str; 3] = ["research", "architect", "reviewer"];
 
+fn default_read_only_roles() -> BTreeSet<String> {
+    DEFAULT_READ_ONLY_ROLES
+        .iter()
+        .map(|role| (*role).to_string())
+        .collect()
+}
+
 /// 判断子代理角色是否属于 Plan 模式默认放行的只读角色
 pub fn is_read_only_subagent_role(role: &str) -> bool {
     let lower = role.trim().to_ascii_lowercase();
@@ -647,8 +759,7 @@ pub fn tool_permission_keys(tool_name: &str) -> (&'static str, &'static str) {
 fn grant_key_for_tool(tool_name: &str) -> &'static str {
     match tool_name {
         "write_file" | "edit_file" => "edit",
-        "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" | "load_skill"
-        | "mcp_list_tools" | "mcp_tool_schema" => "read",
+        name if is_read_only_tool_name(name) => "read",
         "mcp_call" => "mcp",
         "bash" => "bash",
         "bash_bg" => "bash_bg",
@@ -674,8 +785,7 @@ fn builtin_default(mode: AgentMode, tool_name: &str, target: &str) -> Permission
     match mode {
         AgentMode::Build => PermissionAction::Allow,
         AgentMode::Plan => match tool_name {
-            "list_dir" | "read_file" | "find_files" | "grep" | "bg_status" | "load_skill"
-            | "mcp_list_tools" | "mcp_tool_schema" => PermissionAction::Allow,
+            name if is_read_only_tool_name(name) => PermissionAction::Allow,
             "mcp_call" => PermissionAction::Ask,
             "write_file" | "edit_file" => {
                 if is_plan_file_path(target) {
@@ -1846,13 +1956,7 @@ mod tests {
             engine.evaluate(AgentMode::Build, "edit_file", "tests/unit.rs"),
             PermissionAction::Allow
         );
-        // @memory/ 下的非空子路径始终允许绕过 owned_paths
-        assert_eq!(
-            engine.evaluate(AgentMode::Build, "write_file", "@memory/notes.md"),
-            PermissionAction::Allow
-        );
-
-        // 越界路径、裸 @memory、前缀边界与路径穿越全部硬拦截，且不受会话放行绕过
+        // 未声明在 owned_paths 内的 @memory/* 与其他越界路径、路径穿越全部硬拦截，且不受会话放行绕过
         for denied in [
             "src/main.rs",
             "src/tools_extra/a.rs",
@@ -1862,6 +1966,8 @@ mod tests {
             "@memory",
             "@memory/",
             "@memory/.",
+            "@memory/notes.md",
+            "@memory/pwn.rs",
             "@memory/../src/main.rs",
         ] {
             assert_eq!(
@@ -1878,21 +1984,33 @@ mod tests {
 
         assert!(!engine.is_tool_totally_denied(AgentMode::Build, "write_file"));
 
-        // 空白名单在默认 Build 下仍允许写入 @memory/*，因此工具可见性必须与 evaluate 一致
-        let empty = PermissionEngine::default().with_owned_paths(Vec::new());
+        // 仅当显式声明 @memory/ 在 owned_paths 内时才允许写入（仍受路径穿越与常规权限约束）
+        let with_mem =
+            PermissionEngine::default().with_owned_paths(vec!["@memory/".to_string()]);
         assert_eq!(
-            empty.evaluate(AgentMode::Build, "write_file", "src/main.rs"),
-            PermissionAction::Deny
-        );
-        assert_eq!(
-            empty.evaluate(AgentMode::Build, "write_file", "@memory"),
-            PermissionAction::Deny
-        );
-        assert_eq!(
-            empty.evaluate(AgentMode::Build, "write_file", "@memory/log.md"),
+            with_mem.evaluate(AgentMode::Build, "write_file", "@memory/notes.md"),
             PermissionAction::Allow
         );
-        assert!(!empty.is_tool_totally_denied(AgentMode::Build, "write_file"));
+        assert_eq!(
+            with_mem.evaluate(AgentMode::Build, "write_file", "@memory/../src/main.rs"),
+            PermissionAction::Deny
+        );
+        assert!(!with_mem.is_tool_totally_denied(AgentMode::Build, "write_file"));
+
+        // 空白名单在默认 Build 下禁止一切写入（含 @memory/*），且写工具被判定为彻底禁用
+        let empty = PermissionEngine::default().with_owned_paths(Vec::new());
+        for denied in ["src/main.rs", "@memory", "@memory/notes.md", "@memory/log.md", "@memory/pwn.rs"] {
+            assert_eq!(
+                empty.evaluate(AgentMode::Build, "write_file", denied),
+                PermissionAction::Deny
+            );
+            assert_eq!(
+                empty.evaluate(AgentMode::Build, "edit_file", denied),
+                PermissionAction::Deny
+            );
+        }
+        assert!(empty.is_tool_totally_denied(AgentMode::Build, "write_file"));
+        assert!(empty.is_tool_totally_denied(AgentMode::Build, "edit_file"));
 
         // 若同时禁止 edit，则空白名单 + edit=deny 下彻底不可用
         let fully_denied: Wrapper =
@@ -2042,5 +2160,125 @@ mod tests {
             engine.evaluate(AgentMode::Plan, "mcp_call", "shell__exec"),
             PermissionAction::Ask
         );
+    }
+
+    #[test]
+    fn read_only_tool_names_single_source_of_truth() {
+        assert_eq!(
+            READ_ONLY_TOOL_NAMES,
+            &[
+                "list_dir",
+                "read_file",
+                "find_files",
+                "grep",
+                "bg_status",
+                "load_skill",
+                "mcp_list_tools",
+                "mcp_tool_schema",
+            ]
+        );
+        for name in READ_ONLY_TOOL_NAMES {
+            assert!(is_read_only_tool_name(name), "{name} 应判定为只读工具");
+        }
+        for name in [
+            "write_file",
+            "edit_file",
+            "bash",
+            "bash_bg",
+            "bg_kill",
+            "mcp_call",
+            "spawn_subagent",
+            "dispatch_tasks",
+            "read_file ",
+            "READ_FILE",
+            "*",
+        ] {
+            assert!(!is_read_only_tool_name(name), "{name} 不应判定为只读工具");
+        }
+    }
+
+    #[test]
+    fn dynamic_read_only_roles_and_evaluate_subagent_role_respect_real_read_only_flag() {
+        let mut engine = PermissionEngine::default().with_read_only_roles(vec![
+            "research".to_string(),
+            " Custom-RO ".to_string(),
+        ]);
+
+        // 动态只读角色集生效：自定义只读角色在 Plan 模式下默认放行，未列入的 architect 被拒绝
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "spawn_subagent", "custom-ro"),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "spawn_subagent", "architect"),
+            PermissionAction::Deny
+        );
+
+        // 即使全局 task = allow，也不能提权真实非只读角色（即便名为 research）
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission]
+            task = "allow"
+
+            [permission.plan.task]
+            "sec-audit" = "ask"
+            "worker" = "allow"
+            "#,
+        )
+        .unwrap();
+        let mut policy_engine = PermissionEngine::new(parsed.permission);
+
+        // 自定义只读角色（不在 read_only_roles 中）按真实 is_read_only = true 默认放行，再叠加 plan.task 规则
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "new-ro", true),
+            PermissionAction::Allow
+        );
+        assert!(policy_engine.can_use_subagent_role_def(AgentMode::Plan, "new-ro", true));
+
+        // 即使角色名为 research，真实属性 is_read_only = false 时在 Plan 模式下默认拒绝且不可被全局 allow 提权
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "research", false),
+            PermissionAction::Deny
+        );
+        assert!(!policy_engine.can_use_subagent_role_def(AgentMode::Plan, "research", false));
+        assert_eq!(
+            engine.evaluate_subagent_role(AgentMode::Plan, "research", false),
+            PermissionAction::Deny
+        );
+        assert!(!engine.can_use_subagent_role_def(AgentMode::Plan, "research", false));
+
+        // [permission.plan.task] 规则可收紧为 ask（支持会话放行）或显式放行特定角色
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "sec-audit", true),
+            PermissionAction::Ask
+        );
+        assert!(policy_engine.can_use_subagent_role_def(AgentMode::Plan, "sec-audit", true));
+        policy_engine.grant_session(AgentMode::Plan, "spawn_subagent", "sec-audit");
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "sec-audit", true),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Plan, "worker", false),
+            PermissionAction::Allow
+        );
+        assert_eq!(
+            policy_engine.evaluate_subagent_role(AgentMode::Build, "research", false),
+            PermissionAction::Allow
+        );
+
+        // is_tool_totally_denied 遍历动态 read_only_roles
+        let deny_research: Wrapper =
+            toml::from_str("[permission.plan.task]\n\"research\" = \"deny\"\n").unwrap();
+        let with_custom = PermissionEngine::new(deny_research.permission)
+            .with_read_only_roles(vec!["research".to_string(), "custom-ro".to_string()]);
+        assert!(!with_custom.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
+
+        engine.set_read_only_roles(Vec::<String>::new());
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "spawn_subagent", "research"),
+            PermissionAction::Deny
+        );
+        assert!(engine.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
     }
 }
