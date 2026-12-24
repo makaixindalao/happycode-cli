@@ -1855,18 +1855,40 @@ impl Validator for InputHelper {}
 
 impl Helper for InputHelper {}
 
+/// 当前环境是否支持终端交互选择器（非 Unix 目标恒返回 `false`）
+pub fn supports_interactive_selector() -> bool {
+    #[cfg(unix)]
+    {
+        supports_interactive_selector_for(
+            io::stdin().is_terminal(),
+            io::stdout().is_terminal(),
+            env::var_os("TERM").as_deref(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(any(unix, test))]
+fn supports_interactive_selector_for(
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    term: Option<&std::ffi::OsStr>,
+) -> bool {
+    stdin_is_tty && stdout_is_tty && term.is_none_or(|t| t != "dumb")
+}
+
 /// 通用终端交互选择器（供 `/sessions`、`/rewind` 等复用）。
 /// TTY 下支持 `↑↓` / `j` / `k` 移动、`Enter` 确认、`Esc` / `q` / `Ctrl+C` 取消；
-/// 非 TTY、哑终端或空列表时返回 `Ok(None)`，由调用方回退静态展示。
+/// 非 TTY、哑终端、非 Unix 或空列表时返回 `Ok(None)`，由调用方回退静态展示。
 pub fn select_interactive(
     title: &str,
     items: &[(String, String)],
     use_color: bool,
 ) -> io::Result<Option<usize>> {
-    if items.is_empty() || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Ok(None);
-    }
-    if env::var_os("TERM").is_some_and(|term| term == "dumb") {
+    if items.is_empty() || !supports_interactive_selector() {
         return Ok(None);
     }
     #[cfg(unix)]
@@ -1880,6 +1902,7 @@ pub fn select_interactive(
     }
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectorKey {
     Up,
@@ -1889,6 +1912,7 @@ enum SelectorKey {
     Other,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectorAction {
     Move(usize),
@@ -1897,6 +1921,7 @@ enum SelectorAction {
     Ignore,
 }
 
+#[cfg(any(unix, test))]
 fn apply_selector_key(key: SelectorKey, selected: usize, count: usize) -> SelectorAction {
     if count == 0 {
         return SelectorAction::Cancel;
@@ -1910,6 +1935,7 @@ fn apply_selector_key(key: SelectorKey, selected: usize, count: usize) -> Select
     }
 }
 
+#[cfg(any(unix, test))]
 fn render_selector_rows(
     title: &str,
     items: &[(String, String)],
@@ -2957,7 +2983,38 @@ mod tests {
     }
 
     #[test]
+    fn supports_interactive_selector_checks_tty_and_term() {
+        use std::ffi::OsStr;
+
+        assert!(supports_interactive_selector_for(true, true, None));
+        assert!(supports_interactive_selector_for(
+            true,
+            true,
+            Some(OsStr::new("xterm-256color"))
+        ));
+        assert!(!supports_interactive_selector_for(
+            true,
+            true,
+            Some(OsStr::new("dumb"))
+        ));
+        assert!(!supports_interactive_selector_for(
+            false,
+            true,
+            Some(OsStr::new("xterm-256color"))
+        ));
+        assert!(!supports_interactive_selector_for(
+            true,
+            false,
+            Some(OsStr::new("xterm-256color"))
+        ));
+        #[cfg(not(unix))]
+        assert!(!supports_interactive_selector());
+    }
+
+    #[test]
     fn selector_navigation_and_rendering_bounds() {
+        assert_eq!(apply_selector_key(SelectorKey::Up, 0, 0), SelectorAction::Cancel);
+        assert_eq!(apply_selector_key(SelectorKey::Down, 0, 1), SelectorAction::Move(0));
         assert_eq!(apply_selector_key(SelectorKey::Up, 0, 3), SelectorAction::Move(2));
         assert_eq!(apply_selector_key(SelectorKey::Down, 2, 3), SelectorAction::Move(0));
         assert_eq!(apply_selector_key(SelectorKey::Confirm, 1, 3), SelectorAction::Confirm(1));
@@ -2972,7 +3029,18 @@ mod tests {
                 assert!(row.width() < cols, "{cols}: {row}");
             }
         }
-        // 非 TTY 或空列表安全回退为 Ok(None)
+        let overflow_rows = render_selector_rows("选择会话", &items, 12, 80, 10, false);
+        assert!(overflow_rows.iter().any(|row| row.contains("❯ session-12")));
+        assert!(overflow_rows.last().unwrap().contains("13/15"));
+
+        let short_rows = render_selector_rows("选择会话", &items[..2], 1, 80, 10, false);
+        assert!(short_rows.iter().any(|row| row.contains("❯ session-1")));
+        assert!(short_rows.last().unwrap().starts_with("  ↑↓/j/k"));
+
+        // 空列表或非交互环境安全回退为 Ok(None)
         assert_eq!(select_interactive("空列表", &[], false).unwrap(), None);
+        if !supports_interactive_selector() {
+            assert_eq!(select_interactive("选择会话", &items, false).unwrap(), None);
+        }
     }
 }

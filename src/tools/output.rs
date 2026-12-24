@@ -14,7 +14,6 @@ const HEAD_PERCENT: usize = 35;
 /// - 当超出 `max_bytes` 且提供了 `outputs_dir` 时，原子落盘全文至
 ///   `<outputs_dir>/<tool_name>_<seq>.log`，并在省略提示中返回归档绝对路径，
 ///   引导模型按需使用 `read_file` 分段查阅。
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_large_output(
     tool_name: &str,
     content: &str,
