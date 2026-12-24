@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -46,6 +47,9 @@ const MAX_REPORT_FILES_COUNT: usize = 30;
 const MAX_REPORT_RISKS_COUNT: usize = 10;
 const MAX_SAFE_TASK_ID_BYTES: usize = 100;
 const MAX_WORKTREE_UNIT_ID_BYTES: usize = 128;
+const MAX_UNIQUE_ATTEMPTS: usize = 256;
+
+static ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 单个待调度子代理任务规格
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,17 +428,22 @@ pub async fn run_subagent<C: LlmClient>(
         .context("内部错误：单任务执行未返回报告")
 }
 
-/// 对 `specs` 进行 DAG 校验、拓扑分层为 `Wave 1..K` 并按波次并行执行。
+/// 对 `specs` 进行 DAG 校验、全波次静态预检、拓扑分层为 `Wave 1..K` 并按波次并行执行。
 ///
-/// - 前置校验：拒绝空 ID、重复 ID、未知依赖、成环、空 prompt。
-/// - 波次预检：非 Git 目录或 `OwnedPaths` 策略下拒绝缺失或相互重叠的并行 `owned_paths`。
+/// - 前置校验：拒绝空 ID、首尾空白、重复 ID、未知依赖、成环、空 prompt、非法 `owned_paths`、
+///   非 Git 下显式 `worktree` 以及任一波次共享主工作区时的缺失/重叠 `owned_paths`（含 `isolation=none`）。
+/// - 权限与沙箱继承：全程保留主代理 `env.mode` 与用户显式 `SandboxMode::ReadOnly` 配置，
+///   仅允许明确 `PermissionAction::Allow` 的角色进入非交互执行。
 /// - 双轨隔离：
 ///   - 只读角色共享单个 `SandboxMode::ReadOnly` 工具箱；
-///   - Git 仓库下 `Auto`/`Worktree` worker 每波次共享一次基线 commit，各自在独立 worktree 中并发执行，
-///     波次完成后先经 `CheckpointStore::capture(PreWaveMerge)` 兜底再调用 `WorktreeManager::merge_wave` 合入；
-///     遇冲突归档 `.patch`、标注冲突文件并暂停后续波次；
-///   - 非 Git 或 `OwnedPaths` worker 通过 `PermissionEngine::with_owned_paths` 硬拦截越界写入。
-/// - 取消清理：`cancel.cancelled()` 触发时级联中止本波次全部子代理并立即回收本波次所有临时 worktree。
+///   - Git 仓库下 `Auto`/`Worktree` worker 每波次共享一次基线 commit，各自使用独立 `WorktreeHandle`、
+///     工作区子目录、隔离 `HookRunner` 与隔离 `McpManager` 并发执行；波次完成后必须先经
+///     `CheckpointStore::capture(PreWaveMerge)` 兜底再调用 `WorktreeManager::merge_wave` 合入；
+///     缺少 Checkpoint 存储、快照失败、PostToolUse 确定性阻断或合入冲突时均拒绝合入并暂停后续波次；
+///   - 非 Git 或 `OwnedPaths` worker 通过 `PermissionEngine::with_owned_paths` 硬拦截越界写入，
+///     并禁用无法静态约束写入范围的 `bash`/`bash_bg`/`bg_kill`/`mcp_call`。
+/// - 轨迹与终态一致：轨迹与补丁采用排他唯一命名绝不覆盖同会话历史记录，权威 `done` 记录与
+///   `SubagentProgress::Done` 仅在波次合入/取消裁决落定后写入并推送一次。
 pub async fn run_subagent_dag<C: LlmClient>(
     env: &SubagentEnv<C>,
     specs: Vec<SubagentSpec>,
@@ -451,6 +460,9 @@ pub async fn run_subagent_dag<C: LlmClient>(
     }
 
     let waves = build_topological_waves(&specs)?;
+    // 在创建目录、轨迹文件或执行第 1 波次之前，原子完成全部波次的静态隔离与路径预检
+    preflight_all_waves(env, &specs, &waves)?;
+
     fs::create_dir_all(&env.subagents_dir).with_context(|| {
         format!(
             "创建子代理轨迹目录失败: {}",
@@ -549,7 +561,7 @@ pub async fn run_subagent_dag<C: LlmClient>(
             &runnable_indices,
             &mut unit_status,
             &mut reports,
-        )?;
+        );
         if planned.is_empty() {
             continue;
         }
@@ -566,13 +578,7 @@ pub async fn run_subagent_dag<C: LlmClient>(
 
         let has_read_only = planned.iter().any(|u| u.read_only);
         let shared_ro_tools = if has_read_only {
-            let ro_policy = SandboxPolicy {
-                mode: SandboxMode::ReadOnly,
-                work_dir: env.tools.root().to_path_buf(),
-                memory_write_dir: None,
-                extra_writable: Vec::new(),
-                allow_network: false,
-            };
+            let ro_policy = build_subagent_sandbox_policy(env, env.tools.root(), true);
             Some(
                 env.tools
                     .with_isolation(env.tools.root().to_path_buf(), ro_policy)
@@ -607,15 +613,18 @@ pub async fn run_subagent_dag<C: LlmClient>(
 
         for unit in &planned {
             let spec = specs[unit.spec_idx].clone();
-            let trace_path = env
-                .subagents_dir
-                .join(format!("{}.jsonl", trace_ids[unit.spec_idx]));
+            let base_trace_id = trace_ids[unit.spec_idx].clone();
 
-            let child_tools = match unit.track {
-                IsolationTrack::ReadOnly => shared_ro_tools
-                    .as_ref()
-                    .expect("已初始化共享只读 ToolBox")
-                    .clone(),
+            let (child_tools, child_hooks, child_mcp, worktree_root) = match unit.track {
+                IsolationTrack::ReadOnly => (
+                    shared_ro_tools
+                        .as_ref()
+                        .expect("已初始化共享只读 ToolBox")
+                        .clone(),
+                    Arc::clone(&env.hooks),
+                    Arc::clone(&env.mcp),
+                    None,
+                ),
                 IsolationTrack::Worktree => {
                     let guard = wt_guard.as_mut().expect("已初始化 WaveWorktreeGuard");
                     let wt_unit_id = &wt_ids[unit.spec_idx];
@@ -625,28 +634,37 @@ pub async fn run_subagent_dag<C: LlmClient>(
                         .with_context(|| {
                             format!("为任务 `{}` 创建隔离 worktree 失败", spec.task_id)
                         })?;
+                    wt_handles_by_spec.insert(unit.spec_idx, handle.clone());
+                    guard.handles.push(handle.clone());
                     let child_root = resolve_worktree_subdir(
                         env.tools.root(),
                         guard.manager.repo_root(),
                         &handle.path,
-                    );
-                    wt_handles_by_spec.insert(unit.spec_idx, handle.clone());
-                    guard.handles.push(handle);
-                    let write_policy = build_workspace_write_policy(env, &child_root);
-                    env.tools
-                        .with_isolation(child_root, write_policy)
+                    )
+                    .with_context(|| {
+                        format!("映射任务 `{}` 的 worktree 子目录失败", spec.task_id)
+                    })?;
+                    let write_policy = build_subagent_sandbox_policy(env, &child_root, false);
+                    let child_tools = env
+                        .tools
+                        .with_isolation(child_root.clone(), write_policy)
                         .with_context(|| {
                             format!("为任务 `{}` 创建 Worktree ToolBox 失败", spec.task_id)
-                        })?
+                        })?;
+                    let child_hooks = Arc::new(env.hooks.with_work_dir(&child_root));
+                    let child_mcp = Arc::new(env.mcp.with_work_dir(child_root.clone()));
+                    (child_tools, child_hooks, child_mcp, Some(child_root))
                 }
                 IsolationTrack::OwnedPaths | IsolationTrack::Direct => {
                     let root = env.tools.root().to_path_buf();
-                    let write_policy = build_workspace_write_policy(env, &root);
-                    env.tools
+                    let write_policy = build_subagent_sandbox_policy(env, &root, false);
+                    let child_tools = env
+                        .tools
                         .with_isolation(root, write_policy)
                         .with_context(|| {
                             format!("为任务 `{}` 创建隔离 ToolBox 失败", spec.task_id)
-                        })?
+                        })?;
+                    (child_tools, Arc::clone(&env.hooks), Arc::clone(&env.mcp), None)
                 }
             };
 
@@ -656,24 +674,32 @@ pub async fn run_subagent_dag<C: LlmClient>(
                 env.permissions.clone()
             };
 
+            let is_worktree_isolated = worktree_root.is_some();
+            // 任何未做物理 worktree 隔离且启用了 owned_paths 的写手，均禁用无法静态证明写范围的命令/外部调用
+            let restrict_to_owned_safe_tools = !is_worktree_isolated && unit.enforce_owned_paths;
             let ctx = UnitExecutionCtx {
                 id: unit.spec_idx + 1,
                 spec_idx: unit.spec_idx,
                 spec,
                 role_def: unit.role_def.clone(),
                 target: unit.target.clone(),
+                parent_mode: env.mode,
                 read_only: unit.read_only,
                 effective_isolation: unit.effective_isolation,
                 enforce_owned_paths: unit.enforce_owned_paths,
+                restrict_to_owned_safe_tools,
+                is_worktree_isolated,
+                worktree_root,
                 tools: child_tools,
                 permissions: child_permissions,
-                trace_path,
-                child_session_id: format!("{}-sub-{}", env.session_id, trace_ids[unit.spec_idx]),
+                subagents_dir: env.subagents_dir.clone(),
+                base_trace_id: base_trace_id.clone(),
+                child_session_id: format!("{}-sub-{base_trace_id}", env.session_id),
                 client: Arc::clone(&env.client),
                 project_guide: env.project_guide.clone(),
                 skills: Arc::clone(&env.skills),
-                mcp: Arc::clone(&env.mcp),
-                hooks: Arc::clone(&env.hooks),
+                mcp: child_mcp,
+                hooks: child_hooks,
                 cancel: wave_cancel.clone(),
                 progress_tx: progress_tx.clone(),
             };
@@ -700,7 +726,7 @@ pub async fn run_subagent_dag<C: LlmClient>(
             if let Some(guard) = wt_guard.take() {
                 guard.cleanup();
             }
-            for (spec_idx, report) in &mut wave_results {
+            for (spec_idx, report, _trace) in &mut wave_results {
                 if wt_handles_by_spec.contains_key(spec_idx)
                     && report.status == SubagentStatus::Completed
                 {
@@ -709,18 +735,21 @@ pub async fn run_subagent_dag<C: LlmClient>(
                         .risks
                         .push("波次在合并前已取消，worktree 改动已丢弃且未合入主工作区".to_string());
                 }
-                unit_status.insert(report.task_id.clone(), report.status);
             }
-            reports.extend(wave_results.into_iter().map(|(_, r)| r));
+            for (spec_idx, report, mut trace_opt) in wave_results {
+                finalize_wave_unit(spec_idx + 1, &report, trace_opt.as_mut(), &mut on_progress);
+                unit_status.insert(report.task_id.clone(), report.status);
+                reports.push(report);
+            }
             continue;
         }
 
-        // 若存在 worktree 单元：捕获已完成单元增量 -> PreWaveMerge Checkpoint -> merge_wave -> 清理 worktree
+        // 若存在 worktree 单元：捕获已完成单元增量 -> 强制 PreWaveMerge Checkpoint -> merge_wave -> 清理 worktree
         if let Some(guard) = wt_guard.take() {
             let mut diffs: Vec<WorktreeDiff> = Vec::new();
             let mut wt_unit_to_report_idx: HashMap<String, usize> = HashMap::new();
 
-            for (pos, (spec_idx, report)) in wave_results.iter_mut().enumerate() {
+            for (pos, (spec_idx, report, _trace)) in wave_results.iter_mut().enumerate() {
                 let Some(handle) = wt_handles_by_spec.get(spec_idx) else {
                     continue;
                 };
@@ -748,130 +777,166 @@ pub async fn run_subagent_dag<C: LlmClient>(
             }
 
             if !diffs.is_empty() {
-                let mut checkpoint_ok = true;
-                if let Some(cp_store) = &env.checkpoints {
-                    let mut cp = cp_store.lock().await;
-                    match cp.capture(
-                        CheckpointTrigger::PreWaveMerge,
-                        format!("wave-{wave_num}-pre-merge"),
-                        0,
-                    ) {
-                        Ok(summary) => {
-                            tracing::info!(
-                                wave = wave_num,
-                                checkpoint_id = %summary.id,
-                                file_count = summary.file_count,
-                                "波次合入前自动快照完成"
-                            );
-                            checkpoint_ids.push(summary.id);
-                        }
-                        Err(err) => {
-                            checkpoint_ok = false;
-                            let reason = format!(
-                                "第 {wave_num} 波次合入前创建 PreWaveMerge Checkpoint 失败，已暂停合入以保护工作区: {err:#}"
-                            );
-                            for &pos in wt_unit_to_report_idx.values() {
-                                let (_, report) = &mut wave_results[pos];
-                                report.status = SubagentStatus::Failed;
-                                report.risks.push(reason.clone());
-                            }
-                            on_progress(SubagentProgress::WaveMerged {
-                                wave: wave_num,
-                                clean: false,
-                                summary: reason.clone(),
-                            });
-                            paused_reason = Some(reason);
-                        }
+                let checkpoint_result = match &env.checkpoints {
+                    None => Err(anyhow::anyhow!(
+                        "未配置 CheckpointStore，无法在合入前创建 PreWaveMerge 保护快照"
+                    )),
+                    Some(cp_store) => {
+                        let mut cp = cp_store.lock().await;
+                        cp.capture(
+                            CheckpointTrigger::PreWaveMerge,
+                            format!("wave-{wave_num}-pre-merge"),
+                            0,
+                        )
                     }
-                }
+                };
 
-                if checkpoint_ok {
-                    let patch_archive_dir = env
-                        .subagents_dir
-                        .join(format!("wave-{wave_num}-patches"));
-                    match guard.manager.merge_wave(&diffs, &patch_archive_dir) {
-                        Ok(outcome) => {
-                            match &outcome {
-                                MergeOutcome::Clean {
-                                    merged_units,
-                                    merged_files,
-                                } => {
-                                    let summary = format!(
-                                        "无冲突合入 {} 个单元（{} 个文件）",
-                                        merged_units.len(),
-                                        merged_files.len()
-                                    );
-                                    on_progress(SubagentProgress::WaveMerged {
-                                        wave: wave_num,
-                                        clean: true,
-                                        summary,
-                                    });
-                                }
-                                MergeOutcome::Conflict {
-                                    merged_units,
-                                    conflicts,
-                                } => {
-                                    let mut detail_parts = Vec::with_capacity(conflicts.len());
-                                    for conflict in conflicts {
-                                        let files_desc = if conflict.conflicting_files.is_empty() {
-                                            "(未指定文件)".to_string()
-                                        } else {
-                                            conflict.conflicting_files.join(", ")
-                                        };
-                                        let patch_desc = conflict
-                                            .patch_path
-                                            .as_ref()
-                                            .map(|p| p.display().to_string())
-                                            .unwrap_or_else(|| "(补丁归档失败)".to_string());
-                                        let item_desc = format!(
-                                            "{} 冲突文件=[{}] patch={}",
-                                            conflict.unit_id, files_desc, patch_desc
-                                        );
-                                        detail_parts.push(item_desc.clone());
-                                        if let Some(&pos) =
-                                            wt_unit_to_report_idx.get(&conflict.unit_id)
-                                        {
-                                            let (_, report) = &mut wave_results[pos];
-                                            report.status = SubagentStatus::Failed;
-                                            let msg = format!(
-                                                "波次合并冲突未合入：{}；冲突文件=[{}]；patch={patch_desc}",
-                                                conflict.reason, files_desc
-                                            );
-                                            report.risks.push(msg.clone());
-                                            report.summary = format!("{}\n{msg}", report.summary);
-                                        }
-                                    }
-                                    let summary = format!(
-                                        "第 {wave_num} 波次合并冲突（已合入 {} 个，冲突 {} 个）：{}",
-                                        merged_units.len(),
-                                        conflicts.len(),
-                                        detail_parts.join("；")
-                                    );
-                                    on_progress(SubagentProgress::WaveMerged {
-                                        wave: wave_num,
-                                        clean: false,
-                                        summary: summary.clone(),
-                                    });
-                                    paused_reason = Some(summary);
-                                }
-                            }
-                            merge_outcomes.push((wave_num, outcome));
+                match checkpoint_result {
+                    Err(err) => {
+                        let reason = format!(
+                            "第 {wave_num} 波次合入前创建 PreWaveMerge Checkpoint 失败，已暂停合入以保护工作区: {err:#}"
+                        );
+                        for &pos in wt_unit_to_report_idx.values() {
+                            let (_, report, _) = &mut wave_results[pos];
+                            report.status = SubagentStatus::Failed;
+                            report.risks.push(reason.clone());
+                            report.summary = format!("{}\n{reason}", report.summary);
                         }
-                        Err(err) => {
-                            let reason = format!(
-                                "第 {wave_num} 波次执行 merge_wave 失败，已暂停后续波次: {err:#}"
-                            );
-                            for &pos in wt_unit_to_report_idx.values() {
-                                let (_, report) = &mut wave_results[pos];
-                                report.status = SubagentStatus::Failed;
-                                report.risks.push(reason.clone());
+                        on_progress(SubagentProgress::WaveMerged {
+                            wave: wave_num,
+                            clean: false,
+                            summary: reason.clone(),
+                        });
+                        paused_reason = Some(reason);
+                    }
+                    Ok(summary) => {
+                        tracing::info!(
+                            wave = wave_num,
+                            checkpoint_id = %summary.id,
+                            file_count = summary.file_count,
+                            "波次合入前自动快照完成"
+                        );
+                        checkpoint_ids.push(summary.id);
+
+                        match allocate_unique_patch_dir(&env.subagents_dir, wave_num) {
+                            Err(err) => {
+                                let reason = format!(
+                                    "第 {wave_num} 波次创建补丁归档目录失败，已暂停合入以保护工作区: {err:#}"
+                                );
+                                for &pos in wt_unit_to_report_idx.values() {
+                                    let (_, report, _) = &mut wave_results[pos];
+                                    report.status = SubagentStatus::Failed;
+                                    report.risks.push(reason.clone());
+                                    report.summary = format!("{}\n{reason}", report.summary);
+                                }
+                                on_progress(SubagentProgress::WaveMerged {
+                                    wave: wave_num,
+                                    clean: false,
+                                    summary: reason.clone(),
+                                });
+                                paused_reason = Some(reason);
                             }
-                            on_progress(SubagentProgress::WaveMerged {
-                                wave: wave_num,
-                                clean: false,
-                                summary: reason.clone(),
-                            });
-                            paused_reason = Some(reason);
+                            Ok(patch_archive_dir) => {
+                                match guard.manager.merge_wave(&diffs, &patch_archive_dir) {
+                                    Ok(outcome) => {
+                                        match &outcome {
+                                            MergeOutcome::Clean {
+                                                merged_units,
+                                                merged_files,
+                                            } => {
+                                                let _ = fs::remove_dir(&patch_archive_dir);
+                                                let summary = format!(
+                                                    "无冲突合入 {} 个单元（{} 个文件）",
+                                                    merged_units.len(),
+                                                    merged_files.len()
+                                                );
+                                                on_progress(SubagentProgress::WaveMerged {
+                                                    wave: wave_num,
+                                                    clean: true,
+                                                    summary,
+                                                });
+                                            }
+                                            MergeOutcome::Conflict {
+                                                merged_units,
+                                                conflicts,
+                                            } => {
+                                                let mut detail_parts =
+                                                    Vec::with_capacity(conflicts.len());
+                                                for conflict in conflicts {
+                                                    let files_desc = if conflict
+                                                        .conflicting_files
+                                                        .is_empty()
+                                                    {
+                                                        "(未指定文件)".to_string()
+                                                    } else {
+                                                        conflict.conflicting_files.join(", ")
+                                                    };
+                                                    let patch_desc = conflict
+                                                        .patch_path
+                                                        .as_ref()
+                                                        .map(|p| p.display().to_string())
+                                                        .unwrap_or_else(|| {
+                                                            "(补丁归档失败)".to_string()
+                                                        });
+                                                    let item_desc = format!(
+                                                        "{} 冲突文件=[{}] patch={}",
+                                                        conflict.unit_id, files_desc, patch_desc
+                                                    );
+                                                    detail_parts.push(item_desc.clone());
+                                                    if let Some(&pos) = wt_unit_to_report_idx
+                                                        .get(&conflict.unit_id)
+                                                    {
+                                                        let (_, report, _) =
+                                                            &mut wave_results[pos];
+                                                        report.status = SubagentStatus::Failed;
+                                                        let msg = format!(
+                                                            "波次合并冲突未合入：{}；冲突文件=[{}]；patch={patch_desc}",
+                                                            conflict.reason, files_desc
+                                                        );
+                                                        report.risks.push(msg.clone());
+                                                        report.summary = format!(
+                                                            "{}\n{msg}",
+                                                            report.summary
+                                                        );
+                                                    }
+                                                }
+                                                let summary = format!(
+                                                    "第 {wave_num} 波次合并冲突（已合入 {} 个，冲突 {} 个）：{}",
+                                                    merged_units.len(),
+                                                    conflicts.len(),
+                                                    detail_parts.join("；")
+                                                );
+                                                on_progress(SubagentProgress::WaveMerged {
+                                                    wave: wave_num,
+                                                    clean: false,
+                                                    summary: summary.clone(),
+                                                });
+                                                paused_reason = Some(summary);
+                                            }
+                                        }
+                                        merge_outcomes.push((wave_num, outcome));
+                                    }
+                                    Err(err) => {
+                                        let _ = fs::remove_dir(&patch_archive_dir);
+                                        let reason = format!(
+                                            "第 {wave_num} 波次执行 merge_wave 失败，已暂停后续波次: {err:#}"
+                                        );
+                                        for &pos in wt_unit_to_report_idx.values() {
+                                            let (_, report, _) = &mut wave_results[pos];
+                                            report.status = SubagentStatus::Failed;
+                                            report.risks.push(reason.clone());
+                                            report.summary =
+                                                format!("{}\n{reason}", report.summary);
+                                        }
+                                        on_progress(SubagentProgress::WaveMerged {
+                                            wave: wave_num,
+                                            clean: false,
+                                            summary: reason.clone(),
+                                        });
+                                        paused_reason = Some(reason);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -881,10 +946,12 @@ pub async fn run_subagent_dag<C: LlmClient>(
             guard.cleanup();
         }
 
-        for (_, report) in &wave_results {
+        // 波次合入/取消裁决全部落定后，一次性写入权威 done 记录并发送 Done 事件
+        for (spec_idx, report, mut trace_opt) in wave_results {
+            finalize_wave_unit(spec_idx + 1, &report, trace_opt.as_mut(), &mut on_progress);
             unit_status.insert(report.task_id.clone(), report.status);
+            reports.push(report);
         }
-        reports.extend(wave_results.into_iter().map(|(_, r)| r));
     }
 
     Ok(WaveExecutionReport {
@@ -893,6 +960,37 @@ pub async fn run_subagent_dag<C: LlmClient>(
         merge_outcomes,
         checkpoint_ids,
     })
+}
+
+fn finalize_wave_unit(
+    id: usize,
+    report: &SubagentReport,
+    trace_opt: Option<&mut TraceWriter>,
+    on_progress: &mut (impl FnMut(SubagentProgress) + Send),
+) {
+    if let Some(trace) = trace_opt {
+        trace.write_json(&json!({
+            "ts_ms": now_unix_millis(),
+            "role": "meta",
+            "event": "done",
+            "status": report.status.as_str(),
+            "steps": report.steps,
+            "elapsed_ms": report.elapsed_ms,
+            "usage": report.usage,
+            "summary": report.summary,
+            "modified_files": report.modified_files,
+            "verification": report.verification,
+            "risks": report.risks,
+        }));
+    }
+    on_progress(SubagentProgress::Done {
+        id,
+        task_id: report.task_id.clone(),
+        role: report.role.clone(),
+        steps: report.steps,
+        elapsed_ms: report.elapsed_ms,
+        ok: report.is_ok(),
+    });
 }
 
 /// 临时 worktree 波次守卫：正常结束、取消或异常展开时均保证清理本波次创建的全部 worktree
@@ -928,6 +1026,155 @@ enum IsolationTrack {
     Direct,
 }
 
+fn resolve_effective_isolation(
+    role_def: &AgentRoleDef,
+    spec_isolation: AgentIsolation,
+) -> (bool, AgentIsolation) {
+    // 只读角色绝不允许通过 spec.isolation 提权为可写模式
+    if role_def.read_only {
+        (true, AgentIsolation::ReadOnly)
+    } else {
+        let iso = if spec_isolation == AgentIsolation::Auto {
+            role_def.isolation
+        } else {
+            spec_isolation
+        };
+        (iso == AgentIsolation::ReadOnly, iso)
+    }
+}
+
+fn resolve_track(
+    has_worktrees: bool,
+    read_only: bool,
+    effective_isolation: AgentIsolation,
+    task_id: &str,
+) -> Result<IsolationTrack> {
+    if read_only {
+        return Ok(IsolationTrack::ReadOnly);
+    }
+    match effective_isolation {
+        AgentIsolation::ReadOnly => Ok(IsolationTrack::ReadOnly),
+        AgentIsolation::Worktree => {
+            if !has_worktrees {
+                bail!(
+                    "任务 `{task_id}` 显式要求 worktree 隔离，但当前目录不是可用的 Git 仓库（无 HEAD commit）"
+                );
+            }
+            Ok(IsolationTrack::Worktree)
+        }
+        AgentIsolation::Auto => {
+            if has_worktrees {
+                Ok(IsolationTrack::Worktree)
+            } else {
+                Ok(IsolationTrack::OwnedPaths)
+            }
+        }
+        AgentIsolation::OwnedPaths => Ok(IsolationTrack::OwnedPaths),
+        AgentIsolation::None => Ok(IsolationTrack::Direct),
+    }
+}
+
+/// 在执行任何波次之前对全部波次完成静态隔离与 `owned_paths` 预检，防止后续波次静态报错丢失前置波次结果。
+fn preflight_all_waves<C: LlmClient>(
+    env: &SubagentEnv<C>,
+    specs: &[SubagentSpec],
+    waves: &[Vec<usize>],
+) -> Result<()> {
+    for spec in specs {
+        for raw in &spec.owned_paths {
+            let norm = normalize_rel_path(raw);
+            if norm.is_empty() {
+                continue;
+            }
+            if is_unsafe_owned_path(&norm) {
+                bail!(
+                    "任务 `{}` 的 owned_paths 包含非法路径 `{raw}`（禁止绝对路径或 `..` 穿越）",
+                    spec.task_id
+                );
+            }
+        }
+    }
+
+    let has_worktrees = env.worktrees.is_some();
+    for wave_indices in waves {
+        let mut shared_writers: Vec<(usize, Vec<String>, AgentIsolation)> = Vec::new();
+
+        for &idx in wave_indices {
+            let spec = &specs[idx];
+            let Some(role_def) = env.roles.get(&spec.role) else {
+                continue;
+            };
+            if env
+                .permissions
+                .evaluate(env.mode, "spawn_subagent", &role_def.name)
+                != PermissionAction::Allow
+            {
+                continue;
+            }
+
+            let (read_only, effective_isolation) =
+                resolve_effective_isolation(role_def, spec.isolation);
+            let track = resolve_track(has_worktrees, read_only, effective_isolation, &spec.task_id)?;
+            let normalized_owned = normalize_owned_paths(&spec.owned_paths);
+
+            if track == IsolationTrack::Worktree
+                && let Some(wt_mgr) = &env.worktrees
+            {
+                let _ = resolve_worktree_relative_path(env.tools.root(), wt_mgr.repo_root())
+                    .with_context(|| {
+                        format!(
+                            "任务 `{}` 无法将工作目录映射至隔离 worktree",
+                            spec.task_id
+                        )
+                    })?;
+            }
+
+            if track == IsolationTrack::OwnedPaths
+                && effective_isolation == AgentIsolation::OwnedPaths
+                && normalized_owned.is_empty()
+            {
+                bail!(
+                    "任务 `{}` 使用 owned-paths 隔离策略但未声明 owned_paths",
+                    spec.task_id
+                );
+            }
+
+            if matches!(track, IsolationTrack::OwnedPaths | IsolationTrack::Direct) {
+                shared_writers.push((idx, normalized_owned, effective_isolation));
+            }
+        }
+
+        // 多个 worker 共享主工作区时（含 OwnedPaths 与 Direct/none），统一要求非空且两两不重叠的 owned_paths
+        if shared_writers.len() >= 2 {
+            for &(spec_idx, ref owned, iso) in &shared_writers {
+                if owned.is_empty() {
+                    bail!(
+                        "并行写入任务 `{}`（isolation={}）缺少 owned_paths；多个 worker 共享主工作区时必须声明互不重叠的 owned_paths，或改用 worktree 隔离",
+                        specs[spec_idx].task_id,
+                        iso.as_str()
+                    );
+                }
+            }
+
+            for i in 0..shared_writers.len() {
+                for j in (i + 1)..shared_writers.len() {
+                    let (idx_a, ref paths_a, _) = shared_writers[i];
+                    let (idx_b, ref paths_b, _) = shared_writers[j];
+                    if let Some((pat_a, pat_b)) = find_owned_path_overlap(paths_a, paths_b) {
+                        bail!(
+                            "并行任务 `{}` 与 `{}` 的 owned_paths 存在重叠：`{pat_a}` <-> `{pat_b}`",
+                            specs[idx_a].task_id,
+                            specs[idx_b].task_id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 struct PlannedUnit {
     spec_idx: usize,
     role_def: AgentRoleDef,
@@ -945,8 +1192,9 @@ fn plan_wave_units<C: LlmClient>(
     runnable_indices: &[usize],
     unit_status: &mut HashMap<String, SubagentStatus>,
     reports: &mut Vec<SubagentReport>,
-) -> Result<Vec<PlannedUnit>> {
+) -> Vec<PlannedUnit> {
     let mut planned = Vec::with_capacity(runnable_indices.len());
+    let has_worktrees = env.worktrees.is_some();
 
     for &idx in runnable_indices {
         let spec = &specs[idx];
@@ -965,23 +1213,43 @@ fn plan_wave_units<C: LlmClient>(
             continue;
         };
 
-        if env
+        match env
             .permissions
             .evaluate(env.mode, "spawn_subagent", &role_def.name)
-            == PermissionAction::Deny
         {
-            let msg = ToolBox::format_denied_message(env.mode, "spawn_subagent", &role_def.name);
-            let report = record_unrun_report(
-                &env.subagents_dir,
-                &trace_ids[idx],
-                spec,
-                SubagentStatus::Failed,
-                msg.clone(),
-                vec![msg],
-            );
-            unit_status.insert(spec.task_id.clone(), report.status);
-            reports.push(report);
-            continue;
+            PermissionAction::Allow => {}
+            PermissionAction::Deny => {
+                let msg = ToolBox::format_denied_message(env.mode, "spawn_subagent", &role_def.name);
+                let report = record_unrun_report(
+                    &env.subagents_dir,
+                    &trace_ids[idx],
+                    spec,
+                    SubagentStatus::Failed,
+                    msg.clone(),
+                    vec![msg],
+                );
+                unit_status.insert(spec.task_id.clone(), report.status);
+                reports.push(report);
+                continue;
+            }
+            PermissionAction::Ask => {
+                let msg = format!(
+                    "Error: 启动子代理角色 `{}` 在 {} 模式下需要人工审批，非交互调度已拒绝执行；请由上层完成审批后放行。",
+                    role_def.name,
+                    env.mode.as_str()
+                );
+                let report = record_unrun_report(
+                    &env.subagents_dir,
+                    &trace_ids[idx],
+                    spec,
+                    SubagentStatus::Failed,
+                    msg.clone(),
+                    vec![msg],
+                );
+                unit_status.insert(spec.task_id.clone(), report.status);
+                reports.push(report);
+                continue;
+            }
         }
 
         let target = if let Some(model_name) = role_def
@@ -1017,71 +1285,12 @@ fn plan_wave_units<C: LlmClient>(
             None
         };
 
-        // 只读角色绝不允许通过 spec.isolation 提权为可写模式
-        let (read_only, effective_isolation) = if role_def.read_only {
-            (true, AgentIsolation::ReadOnly)
-        } else {
-            let iso = if spec.isolation == AgentIsolation::Auto {
-                role_def.isolation
-            } else {
-                spec.isolation
-            };
-            (iso == AgentIsolation::ReadOnly, iso)
-        };
-
-        let track = if read_only {
-            IsolationTrack::ReadOnly
-        } else {
-            match effective_isolation {
-                AgentIsolation::ReadOnly => IsolationTrack::ReadOnly,
-                AgentIsolation::Worktree => {
-                    if env.worktrees.is_none() {
-                        bail!(
-                            "任务 `{}` 显式要求 worktree 隔离，但当前目录不是可用的 Git 仓库（无 HEAD commit）",
-                            spec.task_id
-                        );
-                    }
-                    IsolationTrack::Worktree
-                }
-                AgentIsolation::Auto => {
-                    if env.worktrees.is_some() {
-                        IsolationTrack::Worktree
-                    } else {
-                        IsolationTrack::OwnedPaths
-                    }
-                }
-                AgentIsolation::OwnedPaths => IsolationTrack::OwnedPaths,
-                AgentIsolation::None => IsolationTrack::Direct,
-            }
-        };
-
+        let (read_only, effective_isolation) =
+            resolve_effective_isolation(&role_def, spec.isolation);
+        let track = resolve_track(has_worktrees, read_only, effective_isolation, &spec.task_id)
+            .expect("preflight_all_waves 已完成静态隔离校验");
         let normalized_owned = normalize_owned_paths(&spec.owned_paths);
-        if track == IsolationTrack::OwnedPaths
-            && effective_isolation == AgentIsolation::OwnedPaths
-            && normalized_owned.is_empty()
-        {
-            bail!(
-                "任务 `{}` 使用 owned-paths 隔离策略但未声明 owned_paths",
-                spec.task_id
-            );
-        }
-        for raw in &spec.owned_paths {
-            let norm = normalize_rel_path(raw);
-            if norm.is_empty() {
-                continue;
-            }
-            if is_unsafe_owned_path(&norm) {
-                bail!(
-                    "任务 `{}` 的 owned_paths 包含非法路径 `{raw}`（禁止绝对路径或 `..` 穿越）",
-                    spec.task_id
-                );
-            }
-        }
-
-        let enforce_owned_paths = !read_only
-            && (track == IsolationTrack::OwnedPaths
-                && !normalized_owned.is_empty()
-                || (track != IsolationTrack::OwnedPaths && !normalized_owned.is_empty()));
+        let enforce_owned_paths = !read_only && !normalized_owned.is_empty();
 
         planned.push(PlannedUnit {
             spec_idx: idx,
@@ -1094,46 +1303,7 @@ fn plan_wave_units<C: LlmClient>(
         });
     }
 
-    // 预检同波次共享主工作区（非 worktree）的多个并行写入 worker：owned_paths 必须非空且两两不重叠
-    let shared_writers: Vec<(usize, Vec<String>, bool)> = planned
-        .iter()
-        .filter(|u| matches!(u.track, IsolationTrack::OwnedPaths | IsolationTrack::Direct))
-        .map(|u| {
-            let owned = normalize_owned_paths(&specs[u.spec_idx].owned_paths);
-            let requires_owned = u.track == IsolationTrack::OwnedPaths;
-            (u.spec_idx, owned, requires_owned)
-        })
-        .collect();
-
-    if shared_writers.len() >= 2 {
-        for &(spec_idx, ref owned, requires_owned) in &shared_writers {
-            if requires_owned && owned.is_empty() {
-                bail!(
-                    "并行写入任务 `{}` 缺少 owned_paths（非 Git 目录或 owned-paths 策略要求每个并行 worker 声明互不重叠的写入路径）",
-                    specs[spec_idx].task_id
-                );
-            }
-        }
-
-        for i in 0..shared_writers.len() {
-            for j in (i + 1)..shared_writers.len() {
-                let (idx_a, ref paths_a, _) = shared_writers[i];
-                let (idx_b, ref paths_b, _) = shared_writers[j];
-                if paths_a.is_empty() || paths_b.is_empty() {
-                    continue;
-                }
-                if let Some((pat_a, pat_b)) = find_owned_path_overlap(paths_a, paths_b) {
-                    bail!(
-                        "并行任务 `{}` 与 `{}` 的 owned_paths 存在重叠：`{pat_a}` <-> `{pat_b}`",
-                        specs[idx_a].task_id,
-                        specs[idx_b].task_id
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(planned)
+    planned
 }
 
 struct UnitExecutionCtx<C: LlmClient> {
@@ -1142,12 +1312,17 @@ struct UnitExecutionCtx<C: LlmClient> {
     spec: SubagentSpec,
     role_def: AgentRoleDef,
     target: Option<LlmTarget>,
+    parent_mode: AgentMode,
     read_only: bool,
     effective_isolation: AgentIsolation,
     enforce_owned_paths: bool,
+    restrict_to_owned_safe_tools: bool,
+    is_worktree_isolated: bool,
+    worktree_root: Option<PathBuf>,
     tools: ToolBox,
     permissions: PermissionEngine,
-    trace_path: PathBuf,
+    subagents_dir: PathBuf,
+    base_trace_id: String,
     child_session_id: String,
     client: Arc<C>,
     project_guide: Option<(PathBuf, String)>,
@@ -1158,7 +1333,9 @@ struct UnitExecutionCtx<C: LlmClient> {
     progress_tx: mpsc::UnboundedSender<SubagentProgress>,
 }
 
-async fn run_single_unit<C: LlmClient>(ctx: UnitExecutionCtx<C>) -> (usize, SubagentReport) {
+async fn run_single_unit<C: LlmClient>(
+    ctx: UnitExecutionCtx<C>,
+) -> (usize, SubagentReport, Option<TraceWriter>) {
     let started = Instant::now();
     let spec_idx = ctx.spec_idx;
     let max_steps = ctx
@@ -1166,11 +1343,6 @@ async fn run_single_unit<C: LlmClient>(ctx: UnitExecutionCtx<C>) -> (usize, Suba
         .max_steps
         .unwrap_or(ctx.role_def.max_steps)
         .clamp(1, MAX_SUBAGENT_STEPS);
-    let policy_mode = if ctx.read_only {
-        AgentMode::Plan
-    } else {
-        AgentMode::Build
-    };
 
     let _ = ctx.progress_tx.send(SubagentProgress::Start {
         id: ctx.id,
@@ -1179,37 +1351,38 @@ async fn run_single_unit<C: LlmClient>(ctx: UnitExecutionCtx<C>) -> (usize, Suba
         prompt: ctx.spec.prompt.clone(),
     });
 
-    let mut trace = match TraceWriter::create(&ctx.trace_path) {
-        Ok(w) => w,
-        Err(err) => {
-            let msg = format!("创建子代理轨迹文件失败 {}: {err:#}", ctx.trace_path.display());
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let _ = ctx.progress_tx.send(SubagentProgress::Done {
-                id: ctx.id,
-                task_id: ctx.spec.task_id.clone(),
-                role: ctx.role_def.name.clone(),
-                steps: 0,
-                elapsed_ms,
-                ok: false,
-            });
-            return (
-                spec_idx,
-                SubagentReport {
-                    task_id: ctx.spec.task_id,
-                    role: ctx.role_def.name,
-                    status: SubagentStatus::Failed,
-                    summary: msg.clone(),
-                    modified_files: Vec::new(),
-                    verification: String::new(),
-                    risks: vec![msg],
-                    steps: 0,
-                    elapsed_ms,
-                    usage: Usage::default(),
-                    trace_path: ctx.trace_path,
-                },
-            );
-        }
-    };
+    let (mut trace, trace_path) =
+        match TraceWriter::create_unique(&ctx.subagents_dir, &ctx.base_trace_id) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let fallback_path = ctx.subagents_dir.join(format!("{}.jsonl", ctx.base_trace_id));
+                let msg = format!(
+                    "创建子代理轨迹文件失败 {}: {err:#}",
+                    fallback_path.display()
+                );
+                if ctx.is_worktree_isolated {
+                    ctx.mcp.shutdown_all().await;
+                }
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                return (
+                    spec_idx,
+                    SubagentReport {
+                        task_id: ctx.spec.task_id,
+                        role: ctx.role_def.name,
+                        status: SubagentStatus::Failed,
+                        summary: msg.clone(),
+                        modified_files: Vec::new(),
+                        verification: String::new(),
+                        risks: vec![msg],
+                        steps: 0,
+                        elapsed_ms,
+                        usage: Usage::default(),
+                        trace_path: fallback_path,
+                    },
+                    None,
+                );
+            }
+        };
 
     let system_prompt = build_subagent_system_prompt(
         ctx.tools.root(),
@@ -1217,6 +1390,7 @@ async fn run_single_unit<C: LlmClient>(ctx: UnitExecutionCtx<C>) -> (usize, Suba
         ctx.read_only,
         &ctx.spec.owned_paths,
         ctx.enforce_owned_paths,
+        ctx.restrict_to_owned_safe_tools,
         ctx.project_guide.as_ref(),
         ctx.skills.index_prompt().as_deref(),
     );
@@ -1232,6 +1406,7 @@ async fn run_single_unit<C: LlmClient>(ctx: UnitExecutionCtx<C>) -> (usize, Suba
         "event": "start",
         "task_id": ctx.spec.task_id,
         "agent_role": ctx.role_def.name,
+        "parent_mode": ctx.parent_mode.as_str(),
         "model": model_label,
         "isolation": ctx.effective_isolation.as_str(),
         "read_only": ctx.read_only,
@@ -1252,10 +1427,11 @@ async fn run_single_unit<C: LlmClient>(ctx: UnitExecutionCtx<C>) -> (usize, Suba
 
     let tool_defs = build_subagent_tool_definitions(
         &ctx.tools,
-        policy_mode,
+        ctx.parent_mode,
         &ctx.permissions,
         &ctx.role_def,
         ctx.read_only,
+        ctx.restrict_to_owned_safe_tools,
         &ctx.skills,
         &ctx.mcp,
     );
@@ -1264,227 +1440,16 @@ async fn run_single_unit<C: LlmClient>(ctx: UnitExecutionCtx<C>) -> (usize, Suba
     let mut total_usage = Usage::default();
     let mut recorded_modified: BTreeSet<String> = BTreeSet::new();
     let mut last_bash_verification = String::new();
+    let mut post_hook_blocks: Vec<String> = Vec::new();
     let mut risks: Vec<String> = Vec::new();
     let mut steps = 0usize;
     let mut stop_continuations = 0usize;
 
-    let finalize = |trace: &mut TraceWriter,
-                    status: SubagentStatus,
-                    summary: String,
-                    modified_files: Vec<String>,
-                    verification: String,
-                    risks: Vec<String>,
-                    steps: usize,
-                    usage: Usage| {
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        trace.write_json(&json!({
-            "ts_ms": now_unix_millis(),
-            "role": "meta",
-            "event": "done",
-            "status": status.as_str(),
-            "steps": steps,
-            "elapsed_ms": elapsed_ms,
-            "usage": usage,
-            "summary": summary,
-            "modified_files": modified_files,
-            "verification": verification,
-            "risks": risks,
-        }));
-        let _ = ctx.progress_tx.send(SubagentProgress::Done {
-            id: ctx.id,
-            task_id: ctx.spec.task_id.clone(),
-            role: ctx.role_def.name.clone(),
-            steps,
-            elapsed_ms,
-            ok: status == SubagentStatus::Completed,
-        });
-        (
-            spec_idx,
-            SubagentReport {
-                task_id: ctx.spec.task_id.clone(),
-                role: ctx.role_def.name.clone(),
-                status,
-                summary,
-                modified_files,
-                verification,
-                risks,
-                steps,
-                elapsed_ms,
-                usage,
-                trace_path: ctx.trace_path.clone(),
-            },
-        )
-    };
-
-    for step in 1..=max_steps {
-        steps = step;
-        if ctx.cancel.is_cancelled() {
-            return finalize(
-                &mut trace,
-                SubagentStatus::Cancelled,
-                "子代理任务已被取消".to_string(),
-                recorded_modified.into_iter().collect(),
-                last_bash_verification,
-                risks,
-                steps,
-                total_usage,
-            );
-        }
-
-        let mut delta_sink = |_delta: StreamDelta<'_>| {};
-        let mut retry_sink = |_notice: RetryNotice<'_>| {};
-        let outcome = match ctx
-            .client
-            .chat_stream_for(
-                &ctx.child_session_id,
-                ctx.target.as_ref(),
-                &messages,
-                &tool_defs,
-                &ctx.cancel,
-                &mut delta_sink,
-                &mut retry_sink,
-            )
-            .await
-        {
-            Ok(out) => out,
-            Err(err) => {
-                let (status, msg) = if is_cancelled_error(&err) || ctx.cancel.is_cancelled() {
-                    (SubagentStatus::Cancelled, "子代理任务已被取消".to_string())
-                } else {
-                    (
-                        SubagentStatus::Failed,
-                        format!("子代理调用模型失败: {err:#}"),
-                    )
-                };
-                risks.push(msg.clone());
-                return finalize(
-                    &mut trace,
-                    status,
-                    msg,
-                    recorded_modified.into_iter().collect(),
-                    last_bash_verification,
-                    risks,
-                    steps,
-                    total_usage,
-                );
-            }
-        };
-
-        if let Some(usage) = &outcome.usage {
-            accumulate_usage(&mut total_usage, usage);
-        }
-
-        let reply = outcome.message;
-        let tool_calls = reply.tool_calls.clone().unwrap_or_default();
-        trace.write_json(&json!({
-            "ts_ms": now_unix_millis(),
-            "role": "assistant",
-            "step": step,
-            "content": reply.content,
-            "reasoning_content": reply.reasoning_content,
-            "tool_calls": reply.tool_calls,
-            "usage": outcome.usage,
-        }));
-        messages.push(reply);
-
-        if tool_calls.is_empty() {
-            let assistant_text = messages
-                .last()
-                .and_then(|m| m.content.as_deref())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-
-            if ctx.hooks.has_hooks_for(HookEvent::Stop) {
-                let stop_input = HookInput {
-                    event: HookEvent::Stop,
-                    session_id: Some(ctx.child_session_id.clone()),
-                    mode: Some(policy_mode.as_str().to_string()),
-                    work_dir: ctx.tools.root().display().to_string(),
-                    tool_name: None,
-                    tool_target: None,
-                    tool_arguments: None,
-                    tool_output: None,
-                    assistant_text: Some(assistant_text.clone()),
-                };
-                match ctx.hooks.run(&stop_input, &ctx.cancel).await {
-                    HookOutcome::Allow => {}
-                    HookOutcome::Feedback(fb) => {
-                        risks.push(format!("Stop 钩子反馈: {}", truncate_utf8(&fb, 240)));
-                    }
-                    HookOutcome::Block(reason) => {
-                        if ctx.cancel.is_cancelled() {
-                            return finalize(
-                                &mut trace,
-                                SubagentStatus::Cancelled,
-                                "子代理任务已被取消".to_string(),
-                                recorded_modified.into_iter().collect(),
-                                last_bash_verification,
-                                risks,
-                                steps,
-                                total_usage,
-                            );
-                        }
-                        if stop_continuations < MAX_STOP_HOOK_CONTINUATIONS && step < max_steps {
-                            stop_continuations += 1;
-                            let feedback_msg = format!("Stop 钩子未通过：{reason}");
-                            trace.write_json(&json!({
-                                "ts_ms": now_unix_millis(),
-                                "role": "user",
-                                "content": feedback_msg,
-                                "source": "stop_hook",
-                            }));
-                            messages.push(Message::user(feedback_msg));
-                            continue;
-                        }
-                        risks.push(format!("Stop 钩子阻断: {reason}"));
-                        let handoff = parse_final_handoff(&assistant_text);
-                        let mut merged_files = recorded_modified;
-                        merged_files.extend(handoff.modified_files);
-                        risks.extend(handoff.risks);
-                        let verification = handoff
-                            .verification
-                            .filter(|v| !v.trim().is_empty())
-                            .unwrap_or(last_bash_verification);
-                        return finalize(
-                            &mut trace,
-                            SubagentStatus::Failed,
-                            format!("Stop 钩子未通过：{reason}\n{}", handoff.summary),
-                            merged_files.into_iter().collect(),
-                            verification,
-                            risks,
-                            steps,
-                            total_usage,
-                        );
-                    }
-                }
-            }
-
-            let handoff = parse_final_handoff(&assistant_text);
-            let mut merged_files = recorded_modified;
-            merged_files.extend(handoff.modified_files);
-            risks.extend(handoff.risks);
-            let verification = handoff
-                .verification
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or(last_bash_verification);
-
-            return finalize(
-                &mut trace,
-                SubagentStatus::Completed,
-                handoff.summary,
-                merged_files.into_iter().collect(),
-                verification,
-                risks,
-                steps,
-                total_usage,
-            );
-        }
-
-        for call in &tool_calls {
+    let (status, summary, modified_files, verification, risks, steps, usage) = 'run: {
+        for step in 1..=max_steps {
+            steps = step;
             if ctx.cancel.is_cancelled() {
-                return finalize(
-                    &mut trace,
+                break 'run (
                     SubagentStatus::Cancelled,
                     "子代理任务已被取消".to_string(),
                     recorded_modified.into_iter().collect(),
@@ -1495,118 +1460,396 @@ async fn run_single_unit<C: LlmClient>(ctx: UnitExecutionCtx<C>) -> (usize, Suba
                 );
             }
 
-            let _ = ctx.progress_tx.send(SubagentProgress::Step {
-                id: ctx.id,
-                task_id: ctx.spec.task_id.clone(),
-                tool_name: call.function.name.clone(),
-                arguments: call.function.arguments.clone(),
-            });
+            let mut delta_sink = |_delta: StreamDelta<'_>| {};
+            let mut retry_sink = |_notice: RetryNotice<'_>| {};
+            let outcome = match ctx
+                .client
+                .chat_stream_for(
+                    &ctx.child_session_id,
+                    ctx.target.as_ref(),
+                    &messages,
+                    &tool_defs,
+                    &ctx.cancel,
+                    &mut delta_sink,
+                    &mut retry_sink,
+                )
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    let (status, msg) = if is_cancelled_error(&err) || ctx.cancel.is_cancelled() {
+                        (SubagentStatus::Cancelled, "子代理任务已被取消".to_string())
+                    } else {
+                        (
+                            SubagentStatus::Failed,
+                            format!("子代理调用模型失败: {err:#}"),
+                        )
+                    };
+                    risks.push(msg.clone());
+                    break 'run (
+                        status,
+                        msg,
+                        recorded_modified.into_iter().collect(),
+                        last_bash_verification,
+                        risks,
+                        steps,
+                        total_usage,
+                    );
+                }
+            };
 
-            let result = execute_subagent_tool(
-                &ctx,
-                policy_mode,
-                call,
-                &mut recorded_modified,
-                &mut last_bash_verification,
-            )
-            .await;
+            if let Some(usage) = &outcome.usage {
+                accumulate_usage(&mut total_usage, usage);
+            }
 
+            let reply = outcome.message;
+            let tool_calls = reply.tool_calls.clone().unwrap_or_default();
             trace.write_json(&json!({
                 "ts_ms": now_unix_millis(),
-                "role": "tool",
+                "role": "assistant",
                 "step": step,
-                "tool_call_id": call.id,
-                "tool_name": call.function.name,
-                "arguments": call.function.arguments,
-                "result": result,
+                "content": reply.content,
+                "reasoning_content": reply.reasoning_content,
+                "tool_calls": reply.tool_calls,
+                "usage": outcome.usage,
             }));
-            messages.push(Message::tool_result(&call.id, result));
-        }
-    }
+            messages.push(reply);
 
-    let msg = format!("子代理达到最大步数上限（{max_steps} 步）仍未收敛");
-    risks.push(msg.clone());
-    finalize(
-        &mut trace,
-        SubagentStatus::MaxStepsReached,
-        msg,
-        recorded_modified.into_iter().collect(),
-        last_bash_verification,
-        risks,
-        steps,
-        total_usage,
+            if tool_calls.is_empty() {
+                let assistant_text = messages
+                    .last()
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+
+                if ctx.hooks.has_hooks_for(HookEvent::Stop) {
+                    let stop_input = HookInput {
+                        event: HookEvent::Stop,
+                        session_id: Some(ctx.child_session_id.clone()),
+                        mode: Some(ctx.parent_mode.as_str().to_string()),
+                        work_dir: ctx.tools.root().display().to_string(),
+                        tool_name: None,
+                        tool_target: None,
+                        tool_arguments: None,
+                        tool_output: None,
+                        assistant_text: Some(assistant_text.clone()),
+                    };
+                    match ctx.hooks.run(&stop_input, &ctx.cancel).await {
+                        HookOutcome::Allow => {}
+                        HookOutcome::Feedback(fb) => {
+                            risks.push(format!("Stop 钩子反馈: {}", truncate_utf8(&fb, 240)));
+                        }
+                        HookOutcome::Block(reason) => {
+                            if ctx.cancel.is_cancelled() {
+                                break 'run (
+                                    SubagentStatus::Cancelled,
+                                    "子代理任务已被取消".to_string(),
+                                    recorded_modified.into_iter().collect(),
+                                    last_bash_verification,
+                                    risks,
+                                    steps,
+                                    total_usage,
+                                );
+                            }
+                            if stop_continuations < MAX_STOP_HOOK_CONTINUATIONS && step < max_steps
+                            {
+                                stop_continuations += 1;
+                                let feedback_msg = format!("Stop 钩子未通过：{reason}");
+                                trace.write_json(&json!({
+                                    "ts_ms": now_unix_millis(),
+                                    "role": "user",
+                                    "content": feedback_msg,
+                                    "source": "stop_hook",
+                                }));
+                                messages.push(Message::user(feedback_msg));
+                                continue;
+                            }
+                            risks.push(format!("Stop 钩子阻断: {reason}"));
+                            let handoff = parse_final_handoff(&assistant_text);
+                            let mut merged_files = recorded_modified;
+                            merged_files.extend(handoff.modified_files);
+                            risks.extend(handoff.risks);
+                            let verification = handoff
+                                .verification
+                                .filter(|v| !v.trim().is_empty())
+                                .unwrap_or(last_bash_verification);
+                            break 'run (
+                                SubagentStatus::Failed,
+                                format!("Stop 钩子未通过：{reason}\n{}", handoff.summary),
+                                merged_files.into_iter().collect(),
+                                verification,
+                                risks,
+                                steps,
+                                total_usage,
+                            );
+                        }
+                    }
+                }
+
+                let handoff = parse_final_handoff(&assistant_text);
+                let mut merged_files = recorded_modified;
+                merged_files.extend(handoff.modified_files);
+                risks.extend(handoff.risks);
+                let verification = handoff
+                    .verification
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or(last_bash_verification);
+
+                // 若本轮存在未解决的 PostToolUse 确定性阻断，禁止标记 Completed 或合入 worktree 改动
+                let (final_status, final_summary) = if !post_hook_blocks.is_empty() {
+                    let joined = post_hook_blocks.join("；");
+                    (
+                        SubagentStatus::Failed,
+                        format!("PostToolUse 钩子阻断未解除：{joined}\n{}", handoff.summary),
+                    )
+                } else {
+                    (SubagentStatus::Completed, handoff.summary)
+                };
+
+                break 'run (
+                    final_status,
+                    final_summary,
+                    merged_files.into_iter().collect(),
+                    verification,
+                    risks,
+                    steps,
+                    total_usage,
+                );
+            }
+
+            let mut cancelled_in_tools = false;
+            for call in &tool_calls {
+                if ctx.cancel.is_cancelled() {
+                    cancelled_in_tools = true;
+                    break;
+                }
+
+                let _ = ctx.progress_tx.send(SubagentProgress::Step {
+                    id: ctx.id,
+                    task_id: ctx.spec.task_id.clone(),
+                    tool_name: call.function.name.clone(),
+                    arguments: call.function.arguments.clone(),
+                });
+
+                let exec = execute_subagent_tool(
+                    &ctx,
+                    call,
+                    &mut recorded_modified,
+                    &mut last_bash_verification,
+                )
+                .await;
+
+                if let Some(reason) = &exec.post_hook_blocked {
+                    let block_note =
+                        format!("PostToolUse 钩子阻断（{}）: {reason}", call.function.name);
+                    risks.push(block_note.clone());
+                    post_hook_blocks.push(block_note);
+                }
+
+                trace.write_json(&json!({
+                    "ts_ms": now_unix_millis(),
+                    "role": "tool",
+                    "step": step,
+                    "tool_call_id": call.id,
+                    "tool_name": call.function.name,
+                    "arguments": call.function.arguments,
+                    "result": exec.output,
+                    "post_hook_blocked": exec.post_hook_blocked,
+                }));
+                messages.push(Message::tool_result(&call.id, exec.output));
+            }
+
+            if cancelled_in_tools {
+                break 'run (
+                    SubagentStatus::Cancelled,
+                    "子代理任务已被取消".to_string(),
+                    recorded_modified.into_iter().collect(),
+                    last_bash_verification,
+                    risks,
+                    steps,
+                    total_usage,
+                );
+            }
+        }
+
+        let msg = format!("子代理达到最大步数上限（{max_steps} 步）仍未收敛");
+        risks.push(msg.clone());
+        (
+            SubagentStatus::MaxStepsReached,
+            msg,
+            recorded_modified.into_iter().collect(),
+            last_bash_verification,
+            risks,
+            steps,
+            total_usage,
+        )
+    };
+
+    if ctx.is_worktree_isolated {
+        ctx.mcp.shutdown_all().await;
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    // 仅记录模型阶段结束；权威终态 `event: "done"` 与 `SubagentProgress::Done` 由波次合入/取消裁决后统一写入
+    trace.write_json(&json!({
+        "ts_ms": now_unix_millis(),
+        "role": "meta",
+        "event": "llm_finished",
+        "status": status.as_str(),
+        "steps": steps,
+        "elapsed_ms": elapsed_ms,
+        "usage": usage,
+    }));
+
+    (
+        spec_idx,
+        SubagentReport {
+            task_id: ctx.spec.task_id,
+            role: ctx.role_def.name,
+            status,
+            summary,
+            modified_files,
+            verification,
+            risks,
+            steps,
+            elapsed_ms,
+            usage,
+            trace_path,
+        },
+        Some(trace),
     )
+}
+
+struct ToolExecResult {
+    output: String,
+    post_hook_blocked: Option<String>,
 }
 
 async fn execute_subagent_tool<C: LlmClient>(
     ctx: &UnitExecutionCtx<C>,
-    policy_mode: AgentMode,
     call: &ToolCall,
     recorded_modified: &mut BTreeSet<String>,
     last_bash_verification: &mut String,
-) -> String {
+) -> ToolExecResult {
     let tool_name = call.function.name.as_str();
     let args = call.function.arguments.as_str();
 
     // 1. 严禁递归派发子代理
     if is_forbidden_recursive_tool(tool_name) {
-        return format!("Error: 子代理内禁止递归调用 `{tool_name}`。");
+        return ToolExecResult {
+            output: format!("Error: 子代理内禁止递归调用 `{tool_name}`。"),
+            post_hook_blocked: None,
+        };
     }
 
     // 2. 严格遵循角色工具白名单
     if let Some(whitelist) = &ctx.role_def.allowed_tools
         && !whitelist.iter().any(|allowed| allowed.trim() == tool_name)
     {
-        return format!(
-            "Error: 角色 `{}` 的工具白名单不允许调用 `{tool_name}`。",
-            ctx.role_def.name
-        );
+        return ToolExecResult {
+            output: format!(
+                "Error: 角色 `{}` 的工具白名单不允许调用 `{tool_name}`。",
+                ctx.role_def.name
+            ),
+            post_hook_blocked: None,
+        };
     }
 
     // 3. 只读角色硬护栏（含 load_skill 与只读 MCP 元工具）
     if ctx.read_only && !ToolBox::is_parallel_safe_read_tool(tool_name) {
-        return format!(
-            "Error: 只读角色 `{}` 禁止调用非只读工具 `{tool_name}`。",
-            ctx.role_def.name
-        );
+        return ToolExecResult {
+            output: format!(
+                "Error: 只读角色 `{}` 禁止调用非只读工具 `{tool_name}`。",
+                ctx.role_def.name
+            ),
+            post_hook_blocked: None,
+        };
     }
 
-    // 4. 解析权限目标
+    // 4. 逻辑写隔离硬护栏：禁用无法静态证明写入范围的命令与外部调用工具
+    if ctx.restrict_to_owned_safe_tools && !is_owned_paths_safe_tool(tool_name) {
+        return ToolExecResult {
+            output: format!(
+                "Error: owned-paths 逻辑写隔离模式禁止调用 `{tool_name}`（仅允许只读工具及范围内的 write_file/edit_file）。"
+            ),
+            post_hook_blocked: None,
+        };
+    }
+
+    // 5. 解析权限目标
     let target = match resolve_any_tool_target(&ctx.tools, tool_name, args) {
         TargetResolution::Target(t) => t,
-        TargetResolution::ImmediateError(err) => return err,
+        TargetResolution::ImmediateError(err) => {
+            return ToolExecResult {
+                output: err,
+                post_hook_blocked: None,
+            };
+        }
     };
 
-    // 5. 权限裁决（含 owned_paths 硬拦截：不匹配范围的 write_file/edit_file 直接 Deny）
-    match ctx.permissions.evaluate(policy_mode, tool_name, &target) {
+    // 6. 物理隔离 worktree 模式下禁止调用工作目录落在 worktree 之外的 MCP 服务器副作用工具
+    if tool_name == "mcp_call"
+        && let Some(wt_root) = &ctx.worktree_root
+    {
+        let server = serde_json::from_str::<Value>(args)
+            .ok()
+            .and_then(|v| {
+                v.get("server")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if !ctx.mcp.server_cwd_within(&server, wt_root) {
+            return ToolExecResult {
+                output: format!(
+                    "Error: MCP 服务器 `{server}` 的工作目录不在隔离 worktree 内，禁止在 worktree 隔离模式下执行 `mcp_call`。"
+                ),
+                post_hook_blocked: None,
+            };
+        }
+    }
+
+    // 7. 在主代理 parent_mode 下做权限裁决（含 owned_paths 硬拦截）
+    match ctx.permissions.evaluate(ctx.parent_mode, tool_name, &target) {
         PermissionAction::Allow => {}
         PermissionAction::Deny => {
-            if ctx.enforce_owned_paths && matches!(tool_name, "write_file" | "edit_file") {
-                return format!(
+            let output = if ctx.enforce_owned_paths && matches!(tool_name, "write_file" | "edit_file")
+            {
+                format!(
                     "Error: 权限拒绝（owned_paths 写隔离）— 禁止修改 `{target}`，当前允许写入范围：[{}]。",
                     ctx.spec.owned_paths.join(", ")
-                );
-            }
-            return ToolBox::format_denied_message(policy_mode, tool_name, &target);
+                )
+            } else {
+                ToolBox::format_denied_message(ctx.parent_mode, tool_name, &target)
+            };
+            return ToolExecResult {
+                output,
+                post_hook_blocked: None,
+            };
         }
         PermissionAction::Ask => {
-            return format!(
-                "Error: 工具 `{tool_name}`（目标：`{target}`）在 {} 模式下需要交互审批，子代理无法发起交互确认。",
-                policy_mode.as_str()
-            );
+            return ToolExecResult {
+                output: format!(
+                    "Error: 工具 `{tool_name}`（目标：`{target}`）在 {} 模式下需要交互审批，子代理无法发起交互确认。",
+                    ctx.parent_mode.as_str()
+                ),
+                post_hook_blocked: None,
+            };
         }
     }
 
     let parsed_args = serde_json::from_str::<Value>(args).ok();
     let work_dir_str = ctx.tools.root().display().to_string();
 
-    // 6. PreToolUse 钩子
+    // 8. PreToolUse 钩子
     let mut pre_feedback: Option<String> = None;
     if ctx.hooks.has_hooks_for(HookEvent::PreToolUse) {
         let pre_input = HookInput {
             event: HookEvent::PreToolUse,
             session_id: Some(ctx.child_session_id.clone()),
-            mode: Some(policy_mode.as_str().to_string()),
+            mode: Some(ctx.parent_mode.as_str().to_string()),
             work_dir: work_dir_str.clone(),
             tool_name: Some(tool_name.to_string()),
             tool_target: Some(target.clone()),
@@ -1618,12 +1861,15 @@ async fn execute_subagent_tool<C: LlmClient>(
             HookOutcome::Allow => {}
             HookOutcome::Feedback(fb) => pre_feedback = Some(fb),
             HookOutcome::Block(reason) => {
-                return format!("Error: PreToolUse 钩子阻断了 `{tool_name}`: {reason}");
+                return ToolExecResult {
+                    output: format!("Error: PreToolUse 钩子阻断了 `{tool_name}`: {reason}"),
+                    post_hook_blocked: None,
+                };
             }
         }
     }
 
-    // 7. 实际执行工具
+    // 9. 实际执行工具
     let mut output = match tool_name {
         "load_skill" => {
             let skill_name = parsed_args
@@ -1653,8 +1899,8 @@ async fn execute_subagent_tool<C: LlmClient>(
         recorded_modified.insert(target.clone());
     }
     if tool_name == "bash" {
-        let preview = truncate_utf8(&normalize_one_line(&output), 300);
-        *last_bash_verification = format!("`{}` -> {preview}", truncate_utf8(&target, 160));
+        // 仅提取结构化验证状态（退出码/超时/结果分类），严禁回灌原始命令或过程输出
+        *last_bash_verification = parse_bash_verification_status(&output);
     }
 
     if let Some(fb) = pre_feedback {
@@ -1662,12 +1908,13 @@ async fn execute_subagent_tool<C: LlmClient>(
         output.push_str(&fb);
     }
 
-    // 8. PostToolUse 钩子
+    // 10. PostToolUse 钩子（Block 返回确定性阻断状态，阻止任务成功交付与合入）
+    let mut post_hook_blocked = None;
     if ctx.hooks.has_hooks_for(HookEvent::PostToolUse) {
         let post_input = HookInput {
             event: HookEvent::PostToolUse,
             session_id: Some(ctx.child_session_id.clone()),
-            mode: Some(policy_mode.as_str().to_string()),
+            mode: Some(ctx.parent_mode.as_str().to_string()),
             work_dir: work_dir_str,
             tool_name: Some(tool_name.to_string()),
             tool_target: Some(target),
@@ -1682,42 +1929,71 @@ async fn execute_subagent_tool<C: LlmClient>(
                 output.push_str(&fb);
             }
             HookOutcome::Block(reason) => {
-                output.push_str("\n\n[PostToolUse 阻断告警]\n");
+                output.push_str("\n\n[PostToolUse 阻断]\n");
                 output.push_str(&reason);
+                post_hook_blocked = Some(reason);
             }
         }
     }
 
-    output
+    ToolExecResult {
+        output,
+        post_hook_blocked,
+    }
 }
 
+fn parse_bash_verification_status(output: &str) -> String {
+    let trimmed = output.trim_start();
+    if let Some(err) = trimmed.strip_prefix("Error:") {
+        let msg = err.trim();
+        if msg.contains("强制终止") && msg.contains("秒") {
+            return "bash timed_out=true (failed)".to_string();
+        }
+        if msg.contains("中断") || msg.contains("取消") {
+            return "bash cancelled (failed)".to_string();
+        }
+        return "bash failed (error)".to_string();
+    }
+
+    for line in trimmed.lines().take(4) {
+        if let Some(rest) = line.trim().strip_prefix("exit_code:") {
+            let code_str = rest.trim();
+            if let Ok(code) = code_str.parse::<i32>() {
+                let verdict = if code == 0 { "ok" } else { "failed" };
+                return format!("bash exit_code={code} ({verdict})");
+            }
+            if code_str.contains("信号") {
+                return "bash exit_code=signal (failed)".to_string();
+            }
+        }
+    }
+
+    "bash completed (status_unknown)".to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_subagent_tool_definitions(
     tools: &ToolBox,
-    policy_mode: AgentMode,
+    parent_mode: AgentMode,
     permissions: &PermissionEngine,
     role_def: &AgentRoleDef,
     read_only: bool,
+    restrict_to_owned_safe_tools: bool,
     skills: &SkillRegistry,
     mcp: &McpManager,
 ) -> Vec<ToolDefinition> {
-    let mut defs = if read_only {
-        tools.read_only_definitions(permissions)
-    } else {
-        tools.definitions_for_policy(policy_mode, permissions)
-    };
+    // 始终基于主代理 parent_mode 生成可见工具，再叠加角色只读与 owned_paths 限制
+    let mut defs = tools.definitions_for_policy(parent_mode, permissions);
 
     if let Some(skill_def) = skills.tool_definition()
-        && !permissions.is_tool_totally_denied(policy_mode, &skill_def.function.name)
+        && !permissions.is_tool_totally_denied(parent_mode, &skill_def.function.name)
     {
         defs.push(skill_def);
     }
 
     for mcp_def in mcp.tool_definitions() {
         let name = mcp_def.function.name.as_str();
-        if read_only && !ToolBox::is_parallel_safe_read_tool(name) {
-            continue;
-        }
-        if !permissions.is_tool_totally_denied(policy_mode, name) {
+        if !permissions.is_tool_totally_denied(parent_mode, name) {
             defs.push(mcp_def);
         }
     }
@@ -1731,6 +2007,9 @@ fn build_subagent_tool_definitions(
             if read_only && !ToolBox::is_parallel_safe_read_tool(name) {
                 return false;
             }
+            if restrict_to_owned_safe_tools && !is_owned_paths_safe_tool(name) {
+                return false;
+            }
             if let Some(whitelist) = &role_def.allowed_tools {
                 return whitelist.iter().any(|allowed| allowed.trim() == name);
             }
@@ -1741,6 +2020,10 @@ fn build_subagent_tool_definitions(
 
 fn is_forbidden_recursive_tool(name: &str) -> bool {
     matches!(name, "spawn_subagent" | "dispatch_tasks")
+}
+
+fn is_owned_paths_safe_tool(name: &str) -> bool {
+    ToolBox::is_parallel_safe_read_tool(name) || matches!(name, "write_file" | "edit_file")
 }
 
 fn resolve_any_tool_target(
@@ -1830,38 +2113,105 @@ fn collect_allowed_roles<'a>(
         .collect()
 }
 
-fn build_workspace_write_policy<C: LlmClient>(env: &SubagentEnv<C>, work_dir: &Path) -> SandboxPolicy {
+/// 派生子代理进程沙箱策略：保留用户显式 `SandboxMode::ReadOnly` 与主代理 `Plan` 只读约束；
+/// 仅当角色自身为只读时额外强制收紧为 `ReadOnly` 并禁用网络。
+fn build_subagent_sandbox_policy<C: LlmClient>(
+    env: &SubagentEnv<C>,
+    work_dir: &Path,
+    read_only: bool,
+) -> SandboxPolicy {
+    let effective_mode = if read_only {
+        AgentMode::Plan
+    } else {
+        env.mode
+    };
     let mut policy = SandboxPolicy::from_config(
         &env.config.sandbox,
-        AgentMode::Build,
+        effective_mode,
         work_dir.to_path_buf(),
         None,
     );
-    policy.mode = SandboxMode::WorkspaceWrite;
+    if read_only {
+        policy.mode = SandboxMode::ReadOnly;
+        policy.allow_network = false;
+    }
     policy
 }
 
-fn resolve_worktree_subdir(tools_root: &Path, repo_root: &Path, wt_root: &Path) -> PathBuf {
-    tools_root
+fn resolve_worktree_relative_path(tools_root: &Path, repo_root: &Path) -> Result<PathBuf> {
+    let canon_root = tools_root
         .canonicalize()
-        .ok()
-        .and_then(|canon_root| {
-            let canon_repo = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
-            canon_root
-                .strip_prefix(canon_repo)
-                .ok()
-                .map(|rel| wt_root.join(rel))
-        })
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| wt_root.to_path_buf())
+        .with_context(|| format!("无法规范化工作目录: {}", tools_root.display()))?;
+    let canon_repo = repo_root
+        .canonicalize()
+        .with_context(|| format!("无法规范化仓库根目录: {}", repo_root.display()))?;
+    let rel = canon_root.strip_prefix(&canon_repo).with_context(|| {
+        format!(
+            "工作目录 {} 不在 Git 仓库根目录 {} 内，拒绝回退扩大范围",
+            canon_root.display(),
+            canon_repo.display()
+        )
+    })?;
+    Ok(rel.to_path_buf())
 }
 
+fn resolve_worktree_subdir(tools_root: &Path, repo_root: &Path, wt_root: &Path) -> Result<PathBuf> {
+    let rel = resolve_worktree_relative_path(tools_root, repo_root)?;
+    let canon_wt = wt_root
+        .canonicalize()
+        .with_context(|| format!("无法规范化 worktree 根目录: {}", wt_root.display()))?;
+    if rel.as_os_str().is_empty() {
+        return Ok(canon_wt);
+    }
+
+    let target = canon_wt.join(&rel);
+    // 若基线未包含该子目录（例如空目录），校验已存在祖先不逃逸后在 worktree 内创建对应子目录
+    let mut cursor = target.as_path();
+    while !cursor.exists() {
+        let Some(parent) = cursor.parent() else {
+            bail!("无法定位 worktree 子目录父路径: {}", target.display());
+        };
+        cursor = parent;
+    }
+    let canon_ancestor = cursor
+        .canonicalize()
+        .with_context(|| format!("无法规范化 worktree 祖先目录: {}", cursor.display()))?;
+    if !canon_ancestor.starts_with(&canon_wt) {
+        bail!(
+            "安全限制：worktree 相对路径 `{}` 经符号链接逃逸出 {}",
+            rel.display(),
+            canon_wt.display()
+        );
+    }
+
+    if !target.exists() {
+        fs::create_dir_all(&target)
+            .with_context(|| format!("创建 worktree 工作子目录失败: {}", target.display()))?;
+    }
+    let canon_target = target
+        .canonicalize()
+        .with_context(|| format!("无法规范化 worktree 工作子目录: {}", target.display()))?;
+    if !canon_target.starts_with(&canon_wt) {
+        bail!(
+            "安全限制：worktree 子目录 {} 超出根目录 {}",
+            canon_target.display(),
+            canon_wt.display()
+        );
+    }
+    if !canon_target.is_dir() {
+        bail!("worktree 子路径不是目录: {}", canon_target.display());
+    }
+    Ok(canon_target)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_subagent_system_prompt(
     work_dir: &Path,
     role_def: &AgentRoleDef,
     read_only: bool,
     owned_paths: &[String],
     enforce_owned_paths: bool,
+    restrict_to_owned_safe_tools: bool,
     project_guide: Option<&(PathBuf, String)>,
     skills_index: Option<&str>,
 ) -> String {
@@ -1875,8 +2225,13 @@ fn build_subagent_system_prompt(
     );
 
     if enforce_owned_paths && !owned_paths.is_empty() {
+        let extra = if restrict_to_owned_safe_tools {
+            "（当前逻辑隔离模式已禁用 bash/bash_bg/bg_kill/mcp_call）"
+        } else {
+            ""
+        };
         prompt.push_str(&format!(
-            "\n\n写入边界（owned_paths 硬隔离）：仅允许修改以下范围内的文件：[{}]。",
+            "\n\n写入边界（owned_paths 硬隔离）：仅允许修改以下范围内的文件：[{}]{extra}。",
             owned_paths.join(", ")
         ));
     }
@@ -2012,6 +2367,12 @@ fn build_topological_waves(specs: &[SubagentSpec]) -> Result<Vec<Vec<usize>>> {
             if dep_id.is_empty() {
                 bail!("DAG 校验失败：任务 `{}` 包含空的依赖 ID", spec.task_id);
             }
+            if dep_id != dep.as_str() {
+                bail!(
+                    "DAG 校验失败：任务 `{}` 的依赖 ID `{dep}` 不能包含首尾空白",
+                    spec.task_id
+                );
+            }
             if dep_id == spec.task_id {
                 bail!("DAG 校验失败：任务 `{}` 不能依赖自身", spec.task_id);
             }
@@ -2069,19 +2430,22 @@ fn record_unrun_report(
     summary: String,
     risks: Vec<String>,
 ) -> SubagentReport {
-    let trace_path = subagents_dir.join(format!("{safe_task_id}.jsonl"));
-    if let Ok(mut writer) = TraceWriter::create(&trace_path) {
-        writer.write_json(&json!({
-            "ts_ms": now_unix_millis(),
-            "role": "meta",
-            "event": "skipped_or_rejected",
-            "task_id": spec.task_id,
-            "agent_role": spec.role,
-            "status": status.as_str(),
-            "summary": summary,
-            "risks": risks,
-        }));
-    }
+    let trace_path = match TraceWriter::create_unique(subagents_dir, safe_task_id) {
+        Ok((mut writer, path)) => {
+            writer.write_json(&json!({
+                "ts_ms": now_unix_millis(),
+                "role": "meta",
+                "event": "skipped_or_rejected",
+                "task_id": spec.task_id,
+                "agent_role": spec.role,
+                "status": status.as_str(),
+                "summary": summary,
+                "risks": risks,
+            }));
+            path
+        }
+        Err(_) => subagents_dir.join(format!("{safe_task_id}.jsonl")),
+    };
     SubagentReport {
         task_id: spec.task_id.clone(),
         role: spec.role.clone(),
@@ -2102,18 +2466,41 @@ struct TraceWriter {
 }
 
 impl TraceWriter {
-    fn create(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("创建轨迹目录失败: {}", parent.display()))?;
+    /// 排他原子创建唯一轨迹文件，绝不截断或覆盖同会话历史尝试的 JSONL。
+    fn create_unique(dir: &Path, base_id: &str) -> Result<(Self, PathBuf)> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("创建轨迹目录失败: {}", dir.display()))?;
+
+        for attempt in 1..=MAX_UNIQUE_ATTEMPTS {
+            let name = if attempt == 1 {
+                format!("{base_id}.jsonl")
+            } else {
+                format!("{base_id}-r{attempt}.jsonl")
+            };
+            let path = dir.join(name);
+            match OpenOptions::new().create_new(true).write(true).open(&path) {
+                Ok(file) => return Ok((Self { file }, path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("创建轨迹文件失败: {}", path.display()));
+                }
+            }
         }
+
+        let seq = ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fallback_name = format!(
+            "{base_id}-{}-{}-{seq}.jsonl",
+            now_unix_millis(),
+            std::process::id()
+        );
+        let path = dir.join(fallback_name);
         let file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
-            .open(path)
-            .with_context(|| format!("打开轨迹文件失败: {}", path.display()))?;
-        Ok(Self { file })
+            .open(&path)
+            .with_context(|| format!("创建唯一轨迹文件失败: {}", path.display()))?;
+        Ok((Self { file }, path))
     }
 
     fn write_json(&mut self, value: &Value) {
@@ -2127,6 +2514,38 @@ impl TraceWriter {
         }
         let _ = self.file.flush();
     }
+}
+
+/// 排他原子创建波次补丁归档目录，避免同会话重复/重试波次覆盖旧 `.patch` 文件。
+fn allocate_unique_patch_dir(subagents_dir: &Path, wave_num: usize) -> Result<PathBuf> {
+    fs::create_dir_all(subagents_dir)
+        .with_context(|| format!("创建子代理轨迹目录失败: {}", subagents_dir.display()))?;
+
+    for attempt in 1..=MAX_UNIQUE_ATTEMPTS {
+        let name = if attempt == 1 {
+            format!("wave-{wave_num}-patches")
+        } else {
+            format!("wave-{wave_num}-r{attempt}-patches")
+        };
+        let path = subagents_dir.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("创建补丁归档目录失败: {}", path.display()));
+            }
+        }
+    }
+
+    let seq = ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = subagents_dir.join(format!(
+        "wave-{wave_num}-{}-{}-{seq}-patches",
+        now_unix_millis(),
+        std::process::id()
+    ));
+    fs::create_dir(&path).with_context(|| format!("创建唯一补丁归档目录失败: {}", path.display()))?;
+    Ok(path)
 }
 
 fn sanitize_task_id(raw: &str) -> String {
@@ -2533,11 +2952,10 @@ fn now_unix_millis() -> u64 {
 mod tests {
     use super::*;
     use crate::config::ModelProfile;
-    use crate::config_file::{FileHooksConfig, FileMcpConfig, FileHookRule};
+    use crate::config_file::{FileHookRule, FileHooksConfig, FileMcpConfig, FileMcpServerConfig};
     use crate::llm::{ChatOutcome, FunctionCall};
     use crate::permission::{PermissionConfig, PermissionRuleset};
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
     use tokio::sync::Barrier;
 
@@ -2794,7 +3212,12 @@ mod tests {
         }
     }
 
-    fn final_json_outcome(summary: &str, files: &[&str], verification: &str, risks: &[&str]) -> ChatOutcome {
+    fn final_json_outcome(
+        summary: &str,
+        files: &[&str],
+        verification: &str,
+        risks: &[&str],
+    ) -> ChatOutcome {
         ChatOutcome {
             message: Message::assistant(
                 json!({
@@ -2814,6 +3237,14 @@ mod tests {
         }
     }
 
+    fn read_jsonl_values(path: &Path) -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
     #[tokio::test]
     async fn parallel_git_worktree_workers_merge_cleanly_and_trace_is_externalized() {
         let root = TestDir::new("parallel_wt");
@@ -2826,7 +3257,6 @@ mod tests {
         let llm = MockLlm::new(move |sid, _target, msgs, tools, _cancel| {
             let barrier = Arc::clone(&barrier);
             async move {
-                // 子代理绝不能暴露 spawn_subagent / dispatch_tasks
                 assert!(tools.iter().all(|t| t.function.name != "spawn_subagent"));
                 assert!(tools.iter().all(|t| t.function.name != "dispatch_tasks"));
                 let tool_replies = msgs.iter().filter(|m| m.role == "tool").count();
@@ -2847,7 +3277,7 @@ mod tests {
                     }
                 } else if sid.ends_with("w1") {
                     Ok(final_json_outcome(
-                        &"完成模块 A。".repeat(800), // 故意制造超长摘要，验证 4KB 硬截断
+                        &"完成模块 A。".repeat(800),
                         &["a.rs"],
                         "ok",
                         &[],
@@ -2902,26 +3332,24 @@ mod tests {
             fs::read_to_string(repo.join("b.rs")).unwrap(),
             "pub fn b() -> u32 { 2 }\n"
         );
-
-        // 临时 worktree 必须零残留
         assert_eq!(list_git_worktrees(&repo).len(), 1);
 
-        // 验证轨迹 .jsonl 完整落盘且回传主代理文本严格 <= 4KB
         let r1 = report.reports.iter().find(|r| r.task_id == "w1").unwrap();
         assert_eq!(r1.status, SubagentStatus::Completed);
         assert_eq!(r1.steps, 2);
         assert_eq!(r1.usage.total_tokens, 45);
         assert_eq!(r1.modified_files, vec!["a.rs".to_string()]);
         assert_eq!(r1.trace_path, env.subagents_dir.join("w1.jsonl"));
-        let trace_text = fs::read_to_string(&r1.trace_path).unwrap();
-        let lines: Vec<Value> = trace_text
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let lines = read_jsonl_values(&r1.trace_path);
         assert!(lines.iter().any(|v| v["role"] == "meta" && v["event"] == "start"));
         assert!(lines.iter().any(|v| v["role"] == "assistant" && v["step"] == 1));
         assert!(lines.iter().any(|v| v["role"] == "tool" && v["tool_name"] == "write_file"));
-        assert!(lines.iter().any(|v| v["role"] == "meta" && v["event"] == "done"));
+        assert!(lines.iter().any(|v| v["role"] == "meta" && v["event"] == "llm_finished"));
+        assert!(
+            lines
+                .iter()
+                .any(|v| v["role"] == "meta" && v["event"] == "done" && v["status"] == "completed")
+        );
 
         let parent_text = r1.format_for_parent();
         assert!(parent_text.len() <= MAX_PARENT_REPORT_BYTES);
@@ -2930,10 +3358,15 @@ mod tests {
 
         assert!(events.iter().any(|e| matches!(e, SubagentProgress::WaveStart { wave: 1, total_waves: 1, .. })));
         assert!(events.iter().any(|e| matches!(e, SubagentProgress::WaveMerged { wave: 1, clean: true, .. })));
+        let done_w1: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, SubagentProgress::Done { task_id, ok: true, .. } if task_id == "w1"))
+            .collect();
+        assert_eq!(done_w1.len(), 1);
     }
 
     #[tokio::test]
-    async fn worktree_conflict_creates_checkpoint_pauses_downstream_and_archives_patch() {
+    async fn worktree_conflict_creates_checkpoint_pauses_downstream_and_syncs_done_state() {
         let root = TestDir::new("wt_conflict");
         let repo = root.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -2988,34 +3421,68 @@ mod tests {
             },
         ];
 
-        let report = run_subagent_dag(&env, specs, CancellationToken::new(), |_| {})
-            .await
-            .unwrap();
+        let mut events = Vec::new();
+        let report = run_subagent_dag(&env, specs.clone(), CancellationToken::new(), |e| {
+            events.push(e)
+        })
+        .await
+        .unwrap();
 
         assert_eq!(report.waves, 2);
-        // 冲突前必须已经生成 PreWaveMerge Checkpoint
         assert_eq!(report.checkpoint_ids.len(), 1);
         {
             let cp = env.checkpoints.as_ref().unwrap().lock().await;
             assert!(cp.get(&report.checkpoint_ids[0]).is_some());
         }
-
-        // 原始 shared.txt 未被盲目覆盖
         assert_eq!(fs::read_to_string(repo.join("shared.txt")).unwrap(), "base line\n");
 
-        // 校验 MergeOutcome::Conflict 与归档 .patch 文件存在
         assert_eq!(report.merge_outcomes.len(), 1);
         let (_, MergeOutcome::Conflict { conflicts, .. }) = &report.merge_outcomes[0] else {
             panic!("expected conflict outcome, got {:?}", report.merge_outcomes);
         };
         assert_eq!(conflicts.len(), 2);
+        let first_patch = conflicts[0].patch_path.clone().expect("patch must be archived");
+        let first_patch_bytes = fs::read(&first_patch).unwrap();
         for c in conflicts {
             assert_eq!(c.conflicting_files, vec!["shared.txt".to_string()]);
-            let patch_path = c.patch_path.as_ref().expect("patch must be archived");
-            assert!(patch_path.is_file());
+            assert!(c.patch_path.as_ref().unwrap().is_file());
         }
 
-        // u3 后续波次被暂停，且所有临时 worktree 已清理
+        // ISS-010: JSONL 中的 done 记录与 Done 事件必须反映最终合并冲突失败状态（仅发一次）
+        for id in ["u1", "u2"] {
+            let r = report.reports.iter().find(|r| r.task_id == id).unwrap();
+            assert_eq!(r.status, SubagentStatus::Failed);
+            let lines = read_jsonl_values(&r.trace_path);
+            let done_records: Vec<_> = lines
+                .iter()
+                .filter(|v| v["role"] == "meta" && v["event"] == "done")
+                .collect();
+            assert_eq!(done_records.len(), 1);
+            assert_eq!(done_records[0]["status"], "failed");
+            let done_events: Vec<_> = events
+                .iter()
+                .filter(|e| matches!(e, SubagentProgress::Done { task_id, .. } if task_id == id))
+                .collect();
+            assert_eq!(done_events.len(), 1);
+            assert!(matches!(done_events[0], SubagentProgress::Done { ok: false, .. }));
+        }
+
+        // ISS-009: 同会话再次派发相同 task_id 不得覆盖旧轨迹或旧补丁文件
+        let r1_first_trace = report.reports.iter().find(|r| r.task_id == "u1").unwrap().trace_path.clone();
+        let r1_first_content = fs::read_to_string(&r1_first_trace).unwrap();
+        let report2 = run_subagent_dag(&env, specs, CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        let r1_second_trace = report2.reports.iter().find(|r| r.task_id == "u1").unwrap().trace_path.clone();
+        assert_ne!(r1_first_trace, r1_second_trace);
+        assert_eq!(fs::read_to_string(&r1_first_trace).unwrap(), r1_first_content);
+        let (_, MergeOutcome::Conflict { conflicts: conflicts2, .. }) = &report2.merge_outcomes[0] else {
+            panic!("expected second conflict outcome");
+        };
+        let second_patch = conflicts2[0].patch_path.clone().unwrap();
+        assert_ne!(first_patch, second_patch);
+        assert_eq!(fs::read(&first_patch).unwrap(), first_patch_bytes);
+
         let u3 = report.reports.iter().find(|r| r.task_id == "u3").unwrap();
         assert_eq!(u3.status, SubagentStatus::Failed);
         assert!(u3.summary.contains("暂停"));
@@ -3023,18 +3490,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_git_owned_paths_precheck_and_hard_deny_out_of_scope_writes() {
+    async fn non_git_owned_paths_blocks_commands_direct_mix_and_out_of_scope_writes() {
         let root = TestDir::new("owned_paths");
         let work = root.path().join("project");
         fs::create_dir_all(work.join("dir_a")).unwrap();
         fs::create_dir_all(work.join("dir_b")).unwrap();
 
-        // 1. 重叠或缺失 owned_paths 在执行前被拒跑报错
         let noop_llm = MockLlm::new(|_, _, _, _, _| async {
             Ok(final_json_outcome("noop", &[], "", &[]))
         });
-        let env = make_env(root.path(), &work, noop_llm.clone(), false, FileHooksConfig::default());
+        let env = make_env(root.path(), &work, noop_llm, false, FileHooksConfig::default());
 
+        // 重叠 owned_paths 拒跑
         let overlap_specs = vec![
             SubagentSpec {
                 task_id: "o1".to_string(),
@@ -3055,11 +3522,15 @@ mod tests {
                 depends_on: vec![],
             },
         ];
-        let err = run_subagent_dag(&env, overlap_specs, CancellationToken::new(), |_| {})
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("重叠"));
+        assert!(
+            run_subagent_dag(&env, overlap_specs, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("重叠")
+        );
 
+        // 缺失 owned_paths（Auto）拒跑
         let missing_specs = vec![
             SubagentSpec {
                 task_id: "m1".to_string(),
@@ -3080,37 +3551,109 @@ mod tests {
                 depends_on: vec![],
             },
         ];
-        let err = run_subagent_dag(&env, missing_specs, CancellationToken::new(), |_| {})
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("缺少 owned_paths"));
+        assert!(
+            run_subagent_dag(&env, missing_specs, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("缺少 owned_paths")
+        );
 
-        // 2. 互不重叠的 owned_paths：允许写入范围内，硬拦截越界写入 dir_b/evil.txt
-        let llm = MockLlm::new(|sid, _target, msgs, _tools, _cancel| async move {
-            let tool_replies = msgs.iter().filter(|m| m.role == "tool").count();
+        // ISS-004 / ISS-014: Direct(none) 与 OwnedPaths 混合，或双 Direct 无 owned_paths 必须拒跑
+        let direct_mix = vec![
+            SubagentSpec {
+                task_id: "d1".to_string(),
+                role: "worker".to_string(),
+                prompt: "owned".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::OwnedPaths,
+                owned_paths: vec!["dir_a/**".to_string()],
+                depends_on: vec![],
+            },
+            SubagentSpec {
+                task_id: "d2".to_string(),
+                role: "worker".to_string(),
+                prompt: "unrestricted".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::None,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+        ];
+        assert!(
+            run_subagent_dag(&env, direct_mix, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("缺少 owned_paths")
+        );
+
+        let double_direct = vec![
+            SubagentSpec {
+                task_id: "dd1".to_string(),
+                role: "worker".to_string(),
+                prompt: "1".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::None,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            SubagentSpec {
+                task_id: "dd2".to_string(),
+                role: "worker".to_string(),
+                prompt: "2".to_string(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::None,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+        ];
+        assert!(
+            run_subagent_dag(&env, double_direct, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("缺少 owned_paths")
+        );
+
+        // ISS-003: OwnedPaths 模式隐藏并硬拦截 bash/bash_bg/bg_kill/mcp_call 及越界 write_file
+        let llm = MockLlm::new(|sid, _target, msgs, tools, _cancel| async move {
+            let tool_names: Vec<&str> = tools.iter().map(|t| t.function.name.as_str()).collect();
+            for forbidden in ["bash", "bash_bg", "bg_kill", "mcp_call"] {
+                assert!(
+                    !tool_names.contains(&forbidden),
+                    "owned-paths must hide {forbidden}, got {tool_names:?}"
+                );
+            }
+            let tool_replies: Vec<&str> = msgs
+                .iter()
+                .filter(|m| m.role == "tool")
+                .filter_map(|m| m.content.as_deref())
+                .collect();
             if sid.ends_with("p1") {
-                match tool_replies {
+                match tool_replies.len() {
                     0 => Ok(tool_call_outcome(
+                        "c0",
+                        "bash",
+                        json!({"command": "echo pwn > dir_b/bash_evil.txt"}),
+                    )),
+                    1 => Ok(tool_call_outcome(
                         "c1",
                         "write_file",
                         json!({"path": "dir_b/evil.txt", "content": "boom"}),
                     )),
-                    1 => Ok(tool_call_outcome(
+                    2 => Ok(tool_call_outcome(
                         "c2",
                         "write_file",
                         json!({"path": "dir_a/ok.txt", "content": "ok"}),
                     )),
                     _ => {
-                        let first_err = msgs
-                            .iter()
-                            .find(|m| m.role == "tool")
-                            .and_then(|m| m.content.as_deref())
-                            .unwrap_or("");
-                        assert!(first_err.contains("owned_paths"), "unexpected: {first_err}");
+                        assert!(tool_replies[0].contains("owned-paths"));
+                        assert!(tool_replies[1].contains("owned_paths"));
                         Ok(final_json_outcome("done p1", &["dir_a/ok.txt"], "", &[]))
                     }
                 }
-            } else if tool_replies == 0 {
+            } else if tool_replies.is_empty() {
                 Ok(tool_call_outcome(
                     "c3",
                     "write_file",
@@ -3127,7 +3670,7 @@ mod tests {
                 task_id: "p1".to_string(),
                 role: "worker".to_string(),
                 prompt: "work in dir_a".to_string(),
-                max_steps: Some(4),
+                max_steps: Some(5),
                 isolation: AgentIsolation::OwnedPaths,
                 owned_paths: vec!["dir_a/**".to_string()],
                 depends_on: vec![],
@@ -3148,13 +3691,451 @@ mod tests {
             .unwrap();
         assert_eq!(report.waves, 1);
         assert!(report.reports.iter().all(|r| r.status == SubagentStatus::Completed));
+        assert!(!work.join("dir_b/bash_evil.txt").exists());
         assert!(!work.join("dir_b/evil.txt").exists());
         assert_eq!(fs::read_to_string(work.join("dir_a/ok.txt")).unwrap(), "ok");
         assert_eq!(fs::read_to_string(work.join("dir_b/ok.txt")).unwrap(), "good");
     }
 
     #[tokio::test]
-    async fn dag_validation_rejects_cycles_missing_deps_and_skips_downstream_on_failure() {
+    async fn parent_mode_and_explicit_readonly_sandbox_are_preserved() {
+        let root = TestDir::new("parent_mode_sandbox");
+        let work = root.path().join("project");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("note.txt"), "secret").unwrap();
+
+        // 1. Plan 模式下显式放行 worker 角色，但仍禁止写入源码（仅放行 .happycode/plans/*.md）
+        let llm_plan = MockLlm::new(|_sid, _target, msgs, _tools, _cancel| async move {
+            let tool_replies: Vec<&str> = msgs
+                .iter()
+                .filter(|m| m.role == "tool")
+                .filter_map(|m| m.content.as_deref())
+                .collect();
+            match tool_replies.len() {
+                0 => Ok(tool_call_outcome(
+                    "c1",
+                    "write_file",
+                    json!({"path": "src/main.rs", "content": "hack"}),
+                )),
+                1 => {
+                    assert!(tool_replies[0].contains("plan 模式"));
+                    Ok(tool_call_outcome(
+                        "c2",
+                        "write_file",
+                        json!({"path": ".happycode/plans/p.md", "content": "# plan"}),
+                    ))
+                }
+                _ => Ok(final_json_outcome("done", &[".happycode/plans/p.md"], "", &[])),
+            }
+        });
+        let mut plan_rules = PermissionRuleset::default();
+        plan_rules.insert("task", "worker", PermissionAction::Allow);
+        let mut env_plan = make_env(root.path(), &work, llm_plan, false, FileHooksConfig::default());
+        env_plan.mode = AgentMode::Plan;
+        env_plan.permissions = PermissionEngine::new(PermissionConfig {
+            plan: plan_rules,
+            ..PermissionConfig::default()
+        });
+        let r = run_subagent(
+            &env_plan,
+            SubagentSpec {
+                task_id: "plan_worker".into(),
+                role: "worker".into(),
+                prompt: "try write src".into(),
+                max_steps: Some(4),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, SubagentStatus::Completed);
+        assert!(!work.join("src/main.rs").exists());
+        assert_eq!(fs::read_to_string(work.join(".happycode/plans/p.md")).unwrap(), "# plan");
+
+        // 2. Build 模式显式禁止 read_file 时，research 只读角色也不得读取或看到 read_file
+        let llm_ro = MockLlm::new(|_sid, _target, msgs, tools, _cancel| async move {
+            assert!(tools.iter().all(|t| t.function.name != "read_file"));
+            let tool_replies: Vec<&str> = msgs
+                .iter()
+                .filter(|m| m.role == "tool")
+                .filter_map(|m| m.content.as_deref())
+                .collect();
+            if tool_replies.is_empty() {
+                Ok(tool_call_outcome("c1", "read_file", json!({"path": "note.txt"})))
+            } else {
+                assert!(tool_replies[0].contains("权限规则拒绝"));
+                Ok(final_json_outcome("denied as expected", &[], "", &[]))
+            }
+        });
+        let mut build_rules = PermissionRuleset::default();
+        build_rules.insert("read_file", "*", PermissionAction::Deny);
+        let mut env_ro = make_env(root.path(), &work, llm_ro, false, FileHooksConfig::default());
+        env_ro.mode = AgentMode::Build;
+        env_ro.permissions = PermissionEngine::new(PermissionConfig {
+            build: build_rules,
+            ..PermissionConfig::default()
+        });
+        let r2 = run_subagent(
+            &env_ro,
+            SubagentSpec {
+                task_id: "build_ro_deny".into(),
+                role: "research".into(),
+                prompt: "try read note".into(),
+                max_steps: Some(3),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.status, SubagentStatus::Completed);
+
+        // 3. ISS-002: 显式配置 SandboxMode::ReadOnly 时，worker 沙箱策略绝不得被覆盖为 WorkspaceWrite
+        let mut env_sb = make_env(
+            root.path(),
+            &work,
+            MockLlm::new(|_, _, _, _, _| async { Ok(final_json_outcome("ok", &[], "", &[])) }),
+            false,
+            FileHooksConfig::default(),
+        );
+        let mut cfg = (*env_sb.config).clone();
+        cfg.sandbox.mode = Some(SandboxMode::ReadOnly);
+        cfg.sandbox.allow_network = Some(true);
+        env_sb.config = Arc::new(cfg);
+        let policy = build_subagent_sandbox_policy(&env_sb, &work, false);
+        assert_eq!(policy.mode, SandboxMode::ReadOnly);
+        assert!(!policy.allow_network);
+    }
+
+    #[tokio::test]
+    async fn worktree_isolates_hooks_mcp_and_preserves_missing_subdir() {
+        let root = TestDir::new("wt_hooks_subdir");
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        // 创建一个未进入基线 commit 的空子目录
+        let empty_sub = repo.join("empty_sub");
+        fs::create_dir_all(&empty_sub).unwrap();
+
+        // 相对路径 PostToolUse 钩子必须作用于 worktree 子目录，不能污染主工作区
+        let hooks = FileHooksConfig {
+            pre_tool_use: vec![],
+            post_tool_use: vec![FileHookRule {
+                matcher: "write_file".to_string(),
+                command: "echo hook-touched > hook_marker.txt".to_string(),
+                timeout_secs: Some(5),
+                strict: false,
+            }],
+            stop: vec![],
+        };
+
+        let llm = MockLlm::new(|_sid, _target, msgs, _tools, _cancel| async move {
+            let tool_replies: Vec<&str> = msgs
+                .iter()
+                .filter(|m| m.role == "tool")
+                .filter_map(|m| m.content.as_deref())
+                .collect();
+            match tool_replies.len() {
+                0 => Ok(tool_call_outcome(
+                    "c1",
+                    "write_file",
+                    json!({"path": "nested.txt", "content": "in-subdir\n"}),
+                )),
+                1 => Ok(tool_call_outcome(
+                    "c2",
+                    "mcp_call",
+                    json!({"server": "ext", "tool": "ping", "arguments": {}}),
+                )),
+                _ => {
+                    assert!(tool_replies[1].contains("不在隔离 worktree 内"));
+                    Ok(final_json_outcome("done", &["nested.txt"], "ok", &[]))
+                }
+            }
+        });
+
+        let mut env = make_env(root.path(), &empty_sub, llm, true, hooks);
+        let mut mcp_cfg = FileMcpConfig::default();
+        mcp_cfg.servers.insert(
+            "ext".to_string(),
+            FileMcpServerConfig {
+                command: "true".to_string(),
+                cwd: Some(root.path().display().to_string()),
+                ..FileMcpServerConfig::default()
+            },
+        );
+        env.mcp = Arc::new(McpManager::new(mcp_cfg, empty_sub.clone()));
+
+        let report = run_subagent(
+            &env,
+            SubagentSpec {
+                task_id: "sub_wt".into(),
+                role: "worker".into(),
+                prompt: "write inside empty_sub".into(),
+                max_steps: Some(4),
+                isolation: AgentIsolation::Worktree,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.status, SubagentStatus::Completed);
+        assert_eq!(fs::read_to_string(empty_sub.join("nested.txt")).unwrap(), "in-subdir\n");
+        assert!(empty_sub.join("hook_marker.txt").is_file());
+        // 绝不得错误写入仓库根目录
+        assert!(!repo.join("nested.txt").exists());
+        assert!(!repo.join("hook_marker.txt").exists());
+        assert_eq!(list_git_worktrees(&repo).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ask_role_missing_checkpoint_and_post_hook_block_fail_closed() {
+        let root = TestDir::new("fail_closed");
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+
+        // 1. ISS-006: Ask 角色在非交互批量调度中被拒绝且不调用 LLM，同波次 Allow 角色正常完成
+        let called = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let called_c = Arc::clone(&called);
+        let llm_ask = MockLlm::new(move |sid, _target, _msgs, _tools, _cancel| {
+            let called = Arc::clone(&called_c);
+            async move {
+                called.lock().unwrap().push(sid);
+                Ok(final_json_outcome("ok", &[], "", &[]))
+            }
+        });
+        let mut build_rules = PermissionRuleset::default();
+        build_rules.insert("task", "worker", PermissionAction::Ask);
+        let mut env_ask = make_env(root.path(), &repo, llm_ask, true, FileHooksConfig::default());
+        env_ask.permissions = PermissionEngine::new(PermissionConfig {
+            build: build_rules,
+            ..PermissionConfig::default()
+        });
+        let ask_report = run_subagent_dag(
+            &env_ask,
+            vec![
+                SubagentSpec {
+                    task_id: "ask_w".into(),
+                    role: "worker".into(),
+                    prompt: "needs approval".into(),
+                    max_steps: Some(2),
+                    isolation: AgentIsolation::Auto,
+                    owned_paths: vec![],
+                    depends_on: vec![],
+                },
+                SubagentSpec {
+                    task_id: "allow_r".into(),
+                    role: "research".into(),
+                    prompt: "allowed".into(),
+                    max_steps: Some(2),
+                    isolation: AgentIsolation::Auto,
+                    owned_paths: vec![],
+                    depends_on: vec![],
+                },
+            ],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let ask_w = ask_report.reports.iter().find(|r| r.task_id == "ask_w").unwrap();
+        assert_eq!(ask_w.status, SubagentStatus::Failed);
+        assert!(ask_w.summary.contains("需要人工审批"));
+        assert!(!called.lock().unwrap().iter().any(|s| s.ends_with("ask_w")));
+        assert_eq!(
+            ask_report.reports.iter().find(|r| r.task_id == "allow_r").unwrap().status,
+            SubagentStatus::Completed
+        );
+
+        // 2. ISS-007: checkpoints = None 时有改动不得合入主工作区
+        let llm_nocp = MockLlm::new(|_sid, _target, msgs, _tools, _cancel| async move {
+            if msgs.iter().any(|m| m.role == "tool") {
+                Ok(final_json_outcome("wrote", &["nocp.txt"], "", &[]))
+            } else {
+                Ok(tool_call_outcome(
+                    "c1",
+                    "write_file",
+                    json!({"path": "nocp.txt", "content": "should not merge"}),
+                ))
+            }
+        });
+        let mut env_nocp = make_env(root.path(), &repo, llm_nocp, true, FileHooksConfig::default());
+        env_nocp.checkpoints = None;
+        let nocp_report = run_subagent_dag(
+            &env_nocp,
+            vec![SubagentSpec {
+                task_id: "nocp_w".into(),
+                role: "worker".into(),
+                prompt: "write".into(),
+                max_steps: Some(3),
+                isolation: AgentIsolation::Worktree,
+                owned_paths: vec![],
+                depends_on: vec![],
+            }],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(nocp_report.reports[0].status, SubagentStatus::Failed);
+        assert!(nocp_report.reports[0].summary.contains("CheckpointStore"));
+        assert!(nocp_report.merge_outcomes.is_empty());
+        assert!(!repo.join("nocp.txt").exists());
+        assert_eq!(list_git_worktrees(&repo).len(), 1);
+
+        // 3. ISS-008: PostToolUse 退出码 2 阻断阻止任务标记 Completed 并阻止合入
+        let hooks_block = FileHooksConfig {
+            pre_tool_use: vec![],
+            post_tool_use: vec![FileHookRule {
+                matcher: "write_file".to_string(),
+                command: "echo lint-failed >&2; exit 2".to_string(),
+                timeout_secs: Some(5),
+                strict: false,
+            }],
+            stop: vec![],
+        };
+        let llm_post = MockLlm::new(|_sid, _target, msgs, _tools, _cancel| async move {
+            if msgs.iter().any(|m| m.role == "tool") {
+                Ok(final_json_outcome("pretend done", &["bad.txt"], "", &[]))
+            } else {
+                Ok(tool_call_outcome(
+                    "c1",
+                    "write_file",
+                    json!({"path": "bad.txt", "content": "bad"}),
+                ))
+            }
+        });
+        let env_post = make_env(root.path(), &repo, llm_post, true, hooks_block);
+        let post_report = run_subagent(
+            &env_post,
+            SubagentSpec {
+                task_id: "post_blk".into(),
+                role: "worker".into(),
+                prompt: "write bad".into(),
+                max_steps: Some(3),
+                isolation: AgentIsolation::Worktree,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(post_report.status, SubagentStatus::Failed);
+        assert!(post_report.summary.contains("PostToolUse 钩子阻断"));
+        assert!(!repo.join("bad.txt").exists());
+        assert_eq!(list_git_worktrees(&repo).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bash_verification_never_leaks_raw_output_and_preflight_is_atomic() {
+        let root = TestDir::new("verify_preflight");
+        let work = root.path().join("project");
+        fs::create_dir_all(work.join("dir_a")).unwrap();
+
+        // 1. ISS-011: 未填 verification 时仅回传结构化退出码，绝不泄露原始命令与过程输出
+        let llm_bash = MockLlm::new(|_sid, _target, msgs, _tools, _cancel| async move {
+            if msgs.iter().any(|m| m.role == "tool") {
+                Ok(ChatOutcome {
+                    message: Message::assistant("finished without explicit verification"),
+                    usage: None,
+                })
+            } else {
+                Ok(tool_call_outcome(
+                    "c1",
+                    "bash",
+                    json!({"command": "echo SECRET_RAW_PROC_OUT_999"}),
+                ))
+            }
+        });
+        let env_bash = make_env(root.path(), &work, llm_bash, false, FileHooksConfig::default());
+        let r = run_subagent(
+            &env_bash,
+            SubagentSpec {
+                task_id: "bash_task".into(),
+                role: "worker".into(),
+                prompt: "run bash".into(),
+                max_steps: Some(3),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, SubagentStatus::Completed);
+        assert_eq!(r.verification, "bash exit_code=0 (ok)");
+        let parent_text = r.format_for_parent();
+        assert!(parent_text.contains("bash exit_code=0 (ok)"));
+        assert!(!parent_text.contains("SECRET_RAW_PROC_OUT_999"));
+        assert!(!parent_text.contains("echo "));
+
+        // 2. ISS-015: 第 2 波次静态隔离错误在 Wave 1 执行前原子拒绝，Wave 1 零副作用
+        let wave1_ran = Arc::new(std::sync::Mutex::new(false));
+        let wave1_ran_c = Arc::clone(&wave1_ran);
+        let llm_pf = MockLlm::new(move |_sid, _target, _msgs, _tools, _cancel| {
+            let flag = Arc::clone(&wave1_ran_c);
+            async move {
+                *flag.lock().unwrap() = true;
+                Ok(final_json_outcome("ran", &[], "", &[]))
+            }
+        });
+        let env_pf = make_env(root.path(), &work, llm_pf, false, FileHooksConfig::default());
+        let bad_wave2 = vec![
+            SubagentSpec {
+                task_id: "w1_ok".into(),
+                role: "worker".into(),
+                prompt: "wave 1".into(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::OwnedPaths,
+                owned_paths: vec!["dir_a/**".into()],
+                depends_on: vec![],
+            },
+            SubagentSpec {
+                task_id: "w2_a".into(),
+                role: "worker".into(),
+                prompt: "wave 2 a".into(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::OwnedPaths,
+                owned_paths: vec!["dir_a".into()],
+                depends_on: vec!["w1_ok".into()],
+            },
+            SubagentSpec {
+                task_id: "w2_b".into(),
+                role: "worker".into(),
+                prompt: "wave 2 b".into(),
+                max_steps: Some(2),
+                isolation: AgentIsolation::OwnedPaths,
+                owned_paths: vec!["dir_a/sub.rs".into()],
+                depends_on: vec!["w1_ok".into()],
+            },
+        ];
+        assert!(
+            run_subagent_dag(&env_pf, bad_wave2, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("重叠")
+        );
+        assert!(!*wave1_ran.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn dag_validation_rejects_cycles_whitespace_deps_and_skips_downstream() {
         let root = TestDir::new("dag_sched");
         let work = root.path().join("project");
         fs::create_dir_all(&work).unwrap();
@@ -3213,6 +4194,35 @@ mod tests {
             .is_err()
         );
 
+        // ISS-013: 依赖 ID 首尾空白在校验阶段直接拒绝
+        let ws_dep = vec![
+            SubagentSpec {
+                task_id: "a".into(),
+                role: "research".into(),
+                prompt: "x".into(),
+                max_steps: None,
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            SubagentSpec {
+                task_id: "b".into(),
+                role: "research".into(),
+                prompt: "y".into(),
+                max_steps: None,
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![" a ".into()],
+            },
+        ];
+        assert!(
+            run_subagent_dag(&env, ws_dep, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("首尾空白")
+        );
+
         // 成环依赖
         let cycle = vec![
             SubagentSpec {
@@ -3234,12 +4244,14 @@ mod tests {
                 depends_on: vec!["a".into()],
             },
         ];
-        let err = run_subagent_dag(&env, cycle, CancellationToken::new(), |_| {})
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("循环依赖"));
+        assert!(
+            run_subagent_dag(&env, cycle, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("循环依赖")
+        );
 
-        // 多波次：ok_root 与 fail_root 在 wave 1；ok_child 依赖 ok_root 在 wave 2 成功；skip_child 依赖 fail_root 自动跳过
         let multi = vec![
             SubagentSpec {
                 task_id: "ok_root".into(),
@@ -3296,7 +4308,6 @@ mod tests {
                 .summary
                 .contains("前置依赖未成功完成")
         );
-        // skip_child 从未调用 LLM
         let called = order.lock().unwrap();
         assert!(!called.iter().any(|s| s.ends_with("skip_child")));
     }
@@ -3317,7 +4328,6 @@ mod tests {
 
         let roles = Arc::new(AgentRoleRegistry::load_in(&work, &hac_home));
 
-        // 验证动态 Schema：Plan 默认只暴露内置只读角色，不暴露 worker / 自定义未授权角色 / dispatch_tasks
         let perms = PermissionEngine::default();
         let plan_spawn = spawn_subagent_tool_definition(AgentMode::Plan, &perms, &roles).unwrap();
         let plan_roles = plan_spawn.function.parameters["properties"]["role"]["enum"]
@@ -3330,7 +4340,6 @@ mod tests {
         assert!(!plan_roles.iter().any(|v| v == "fast-reader"));
         assert!(dispatch_tasks_tool_definition(AgentMode::Plan, &perms, &roles).is_none());
 
-        // 若 [permission.plan] 显式放行自定义只读角色，则动态枚举包含它
         let mut plan_rules = PermissionRuleset::default();
         plan_rules.insert("task", "fast-reader", PermissionAction::Allow);
         let custom_perms = PermissionEngine::new(PermissionConfig {
@@ -3348,7 +4357,6 @@ mod tests {
         assert_eq!(build_dispatch.function.name, "dispatch_tasks");
         assert!(build_dispatch.function.parameters["properties"]["tasks"]["items"]["properties"]["depends_on"].is_object());
 
-        // PreToolUse 钩子阻断 read_file（退出码 2）
         let hooks = FileHooksConfig {
             pre_tool_use: vec![FileHookRule {
                 matcher: "read_file".to_string(),
@@ -3381,7 +4389,6 @@ mod tests {
 
         let mut env = make_env(root.path(), &work, llm.clone(), false, hooks);
         env.roles = roles;
-        // Build 模式下允许 custom fast-reader 角色
         let report = run_subagent(
             &env,
             SubagentSpec {
@@ -3389,7 +4396,7 @@ mod tests {
                 role: "fast-reader".to_string(),
                 prompt: "read note.txt".to_string(),
                 max_steps: None,
-                isolation: AgentIsolation::Worktree, // 只读角色禁止提权为 worktree
+                isolation: AgentIsolation::Worktree,
                 owned_paths: vec![],
                 depends_on: vec![],
             },
@@ -3476,7 +4483,6 @@ mod tests {
         assert!(!owned_patterns_overlap("src/a/**", "src/b/**"));
         assert!(owned_patterns_overlap(".", "anything.txt"));
         assert!(owned_patterns_overlap("src/foo", "src/**/*.rs"));
-        // 与 PermissionEngine::is_owned_write_target 的前缀语义严格一致：裸路径既匹配文件也匹配目录前缀
         assert!(owned_patterns_overlap("src/foo.txt", "src/**/*.rs"));
         assert!(!owned_patterns_overlap("docs/foo.txt", "src/**/*.rs"));
         assert!(!owned_patterns_overlap("src/foo.txt", "src/bar.rs"));
