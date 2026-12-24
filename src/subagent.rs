@@ -428,6 +428,19 @@ pub async fn run_subagent<C: LlmClient>(
         .context("内部错误：单任务执行未返回报告")
 }
 
+/// 仅执行完整 DAG 的拓扑分层与全波次静态隔离/路径预检，供编排器在逐波调度第 1 波前复用单一真值源。
+pub(crate) fn preflight_subagent_dag<C: LlmClient>(
+    env: &SubagentEnv<C>,
+    specs: &[SubagentSpec],
+) -> Result<Vec<Vec<usize>>> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let waves = build_topological_waves(specs)?;
+    preflight_all_waves(env, specs, &waves)?;
+    Ok(waves)
+}
+
 /// 对 `specs` 进行 DAG 校验、全波次静态预检、拓扑分层为 `Wave 1..K` 并按波次并行执行。
 ///
 /// - 前置校验：拒绝空 ID、首尾空白、重复 ID、未知依赖、成环、空 prompt、非法 `owned_paths`、
