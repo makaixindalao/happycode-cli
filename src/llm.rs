@@ -527,13 +527,17 @@ fn classify_http_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error
     }
 }
 
-fn error_from_stream_payload(payload: &str) -> anyhow::Error {
-    let message = format!("LLM 流式接口返回错误: {payload}");
+fn classify_error_payload(prefix: &str, payload: &str) -> anyhow::Error {
+    let message = format!("{prefix}: {payload}");
     if is_context_length_error(None, payload) {
         ContextLengthExceeded(message).into()
     } else {
         anyhow!(message)
     }
+}
+
+fn error_from_stream_payload(payload: &str) -> anyhow::Error {
+    classify_error_payload("LLM 流式接口返回错误", payload)
 }
 
 /// 对话消息（OpenAI Chat Completions 兼容协议，适用于 DeepSeek / OpenCode Go 等主流接口）
@@ -1142,7 +1146,7 @@ fn parse_chat_response(body: &str) -> Result<ChatOutcome> {
         .with_context(|| format!("解析 LLM 响应 JSON 失败，原始返回：{body}"))?;
 
     if let Some(err) = parsed.error {
-        bail!("LLM 接口返回错误: {err}");
+        return Err(classify_error_payload("LLM 接口返回错误", &err.to_string()));
     }
 
     let mut message = parsed
@@ -1230,6 +1234,267 @@ enum AttemptError {
 }
 
 impl OpenAiClient {
+    async fn run_with_retry<T>(
+        &self,
+        kind: &'static str,
+        session_id: &str,
+        target: &LlmTarget,
+        cancel: &CancellationToken,
+        on_retry: &mut (impl FnMut(RetryNotice<'_>) + Send),
+        mut attempt_fn: impl AsyncFnMut() -> std::result::Result<T, AttemptError>,
+    ) -> Result<T> {
+        let seed = fnv1a_seed(session_id, &target.model);
+        let max_retries = self.retry_policy.max_retries;
+        let mut retries_done = 0u32;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
+
+            match attempt_fn().await {
+                Ok(outcome) => return Ok(outcome),
+                Err(AttemptError::Fatal(err)) => return Err(err),
+                Err(AttemptError::Retryable {
+                    err,
+                    reason,
+                    retry_after,
+                }) => {
+                    if cancel.is_cancelled() {
+                        return Err(Cancelled.into());
+                    }
+                    if retries_done >= max_retries {
+                        tracing::warn!(
+                            kind,
+                            session_id,
+                            model = %target.model,
+                            endpoint = %target.endpoint,
+                            retries_done,
+                            reason = %reason,
+                            "LLM 请求重试次数耗尽"
+                        );
+                        return Err(err);
+                    }
+
+                    retries_done += 1;
+                    let delay =
+                        self.retry_policy
+                            .delay_for_attempt(retries_done, retry_after, seed);
+                    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    tracing::warn!(
+                        kind,
+                        session_id,
+                        model = %target.model,
+                        endpoint = %target.endpoint,
+                        attempt = retries_done,
+                        max_attempts = max_retries,
+                        delay_ms,
+                        reason = %reason,
+                        "LLM 请求失败，准备退避重试"
+                    );
+                    on_retry(RetryNotice {
+                        attempt: retries_done,
+                        max_attempts: max_retries,
+                        delay_ms,
+                        reason: &reason,
+                    });
+
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            tracing::debug!(
+                                kind,
+                                session_id,
+                                model = %target.model,
+                                attempt = retries_done,
+                                "LLM 请求在退避等待期间被取消"
+                            );
+                            return Err(Cancelled.into());
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_cancellable(
+        &self,
+        kind: &'static str,
+        session_id: &str,
+        target: &LlmTarget,
+        payload: &ChatRequest<'_>,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        started_at: Instant,
+    ) -> std::result::Result<reqwest::Response, AttemptError> {
+        let request = self.build_request(target, session_id, payload);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tracing::debug!(
+                    kind,
+                    session_id,
+                    model = %target.model,
+                    elapsed_ms = elapsed_millis(started_at),
+                    "LLM 请求在建立连接阶段被取消"
+                );
+                Err(AttemptError::Fatal(Cancelled.into()))
+            }
+            res = tokio::time::timeout(timeout, request.send()) => {
+                match res {
+                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            kind,
+                            session_id,
+                            model = %target.model,
+                            endpoint = %target.endpoint,
+                            elapsed_ms = elapsed_millis(started_at),
+                            error = %err,
+                            "LLM 请求发送失败"
+                        );
+                        let retryable = is_retryable_reqwest_error(&err);
+                        let reason = if err.is_timeout() {
+                            "请求超时".to_string()
+                        } else if err.is_connect() {
+                            "连接失败".to_string()
+                        } else {
+                            "请求发送失败".to_string()
+                        };
+                        let wrapped = anyhow::Error::new(err).context(format!(
+                            "请求 LLM 接口失败: {}",
+                            target.endpoint
+                        ));
+                        if retryable {
+                            Err(AttemptError::Retryable {
+                                err: wrapped,
+                                reason,
+                                retry_after: None,
+                            })
+                        } else {
+                            Err(AttemptError::Fatal(wrapped))
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            kind,
+                            session_id,
+                            model = %target.model,
+                            endpoint = %target.endpoint,
+                            elapsed_ms = elapsed_millis(started_at),
+                            "LLM 请求超时"
+                        );
+                        Err(AttemptError::Retryable {
+                            err: anyhow!("请求 LLM 接口超时: {}", target.endpoint),
+                            reason: "请求超时".to_string(),
+                            retry_after: None,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    async fn classify_non_success_response(
+        &self,
+        kind: &'static str,
+        session_id: &str,
+        target: &LlmTarget,
+        response: reqwest::Response,
+        cancel: &CancellationToken,
+        started_at: Instant,
+    ) -> AttemptError {
+        let status = response.status();
+        let retryable_status = is_retryable_status(status);
+        let retry_after = if retryable_status {
+            extract_retry_after(response.headers(), self.retry_policy.max_retry_after)
+        } else {
+            None
+        };
+        let body = match read_text_cancellable(response, cancel).await {
+            Ok(text) => text,
+            Err(err) if is_cancelled_error(&err) => {
+                return AttemptError::Fatal(err);
+            }
+            Err(err) if retryable_status => {
+                tracing::warn!(
+                    kind,
+                    session_id,
+                    model = %target.model,
+                    endpoint = %target.endpoint,
+                    status = status.as_u16(),
+                    elapsed_ms = elapsed_millis(started_at),
+                    error = %err,
+                    "读取可重试非成功响应体失败，按状态码继续重试"
+                );
+                return AttemptError::Retryable {
+                    err: anyhow!("LLM 接口返回错误 ({status}): 读取响应体失败"),
+                    reason: retry_reason_for_status(status),
+                    retry_after,
+                };
+            }
+            Err(err) => return AttemptError::Fatal(err),
+        };
+
+        let classified = classify_http_error(status, &body);
+        if is_context_length_exceeded(&classified) {
+            tracing::warn!(
+                kind,
+                session_id,
+                model = %target.model,
+                endpoint = %target.endpoint,
+                status = status.as_u16(),
+                elapsed_ms = elapsed_millis(started_at),
+                "LLM 接口返回上下文超限错误"
+            );
+            return AttemptError::Fatal(classified);
+        }
+        if retryable_status {
+            tracing::warn!(
+                kind,
+                session_id,
+                model = %target.model,
+                endpoint = %target.endpoint,
+                status = status.as_u16(),
+                elapsed_ms = elapsed_millis(started_at),
+                "LLM 接口返回可重试状态"
+            );
+            return AttemptError::Retryable {
+                err: classified,
+                reason: retry_reason_for_status(status),
+                retry_after,
+            };
+        }
+
+        tracing::warn!(
+            kind,
+            session_id,
+            model = %target.model,
+            endpoint = %target.endpoint,
+            status = status.as_u16(),
+            elapsed_ms = elapsed_millis(started_at),
+            "LLM 接口返回非成功状态"
+        );
+        AttemptError::Fatal(classified)
+    }
+
+    async fn read_success_body_cancellable(
+        response: reqwest::Response,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<String, AttemptError> {
+        match read_text_cancellable(response, cancel).await {
+            Ok(text) => Ok(text),
+            Err(err) if is_cancelled_error(&err) => Err(AttemptError::Fatal(err)),
+            Err(err) => Err(AttemptError::Retryable {
+                err,
+                reason: "读取响应体失败".to_string(),
+                retry_after: None,
+            }),
+        }
+    }
+
     /// 针对显式 `target` 发起流式请求，并内置指数退避重试、`Retry-After` 与取消支持。
     /// 调用期间不读写全局 `active_target`，便于多个子代理并发调用不同模型预设。
     #[allow(clippy::too_many_arguments)]
@@ -1243,79 +1508,18 @@ impl OpenAiClient {
         on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
         on_retry: &mut (impl FnMut(RetryNotice<'_>) + Send),
     ) -> Result<ChatOutcome> {
-        let seed = fnv1a_seed(session_id, &target.model);
-        let max_retries = self.retry_policy.max_retries;
-        let mut retries_done = 0u32;
-
-        loop {
-            if cancel.is_cancelled() {
-                return Err(Cancelled.into());
-            }
-
-            match self
-                .chat_stream_target_once(session_id, target, messages, tools, cancel, on_delta)
-                .await
-            {
-                Ok(outcome) => return Ok(outcome),
-                Err(AttemptError::Fatal(err)) => return Err(err),
-                Err(AttemptError::Retryable {
-                    err,
-                    reason,
-                    retry_after,
-                }) => {
-                    if cancel.is_cancelled() {
-                        return Err(Cancelled.into());
-                    }
-                    if retries_done >= max_retries {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            retries_done,
-                            reason = %reason,
-                            "LLM 流式请求重试次数耗尽"
-                        );
-                        return Err(err);
-                    }
-
-                    retries_done += 1;
-                    let delay =
-                        self.retry_policy
-                            .delay_for_attempt(retries_done, retry_after, seed);
-                    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-                    tracing::warn!(
-                        session_id,
-                        model = %target.model,
-                        endpoint = %target.endpoint,
-                        attempt = retries_done,
-                        max_attempts = max_retries,
-                        delay_ms,
-                        reason = %reason,
-                        "LLM 流式请求失败，准备退避重试"
-                    );
-                    on_retry(RetryNotice {
-                        attempt: retries_done,
-                        max_attempts: max_retries,
-                        delay_ms,
-                        reason: &reason,
-                    });
-
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            tracing::debug!(
-                                session_id,
-                                model = %target.model,
-                                attempt = retries_done,
-                                "LLM 流式请求在退避等待期间被取消"
-                            );
-                            return Err(Cancelled.into());
-                        }
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                }
-            }
-        }
+        self.run_with_retry(
+            "chat_stream",
+            session_id,
+            target,
+            cancel,
+            on_retry,
+            async || {
+                self.chat_stream_target_once(session_id, target, messages, tools, cancel, on_delta)
+                    .await
+            },
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1349,69 +1553,17 @@ impl OpenAiClient {
             reasoning_effort: target.reasoning_effort.as_deref(),
         };
 
-        let request = self.build_request(target, session_id, &payload);
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id,
-                    model = %target.model,
-                    elapsed_ms = elapsed_millis(started_at),
-                    "LLM 流式请求在建立连接阶段被取消"
-                );
-                return Err(AttemptError::Fatal(Cancelled.into()));
-            }
-            res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, request.send()) => {
-                match res {
-                    Ok(Ok(resp)) => resp,
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            elapsed_ms = elapsed_millis(started_at),
-                            error = %err,
-                            "LLM 流式请求发送失败"
-                        );
-                        let retryable = is_retryable_reqwest_error(&err);
-                        let reason = if err.is_timeout() {
-                            "请求超时".to_string()
-                        } else if err.is_connect() {
-                            "连接失败".to_string()
-                        } else {
-                            "请求发送失败".to_string()
-                        };
-                        let wrapped = anyhow::Error::new(err).context(format!(
-                            "请求 LLM 接口失败: {}",
-                            target.endpoint
-                        ));
-                        return if retryable {
-                            Err(AttemptError::Retryable {
-                                err: wrapped,
-                                reason,
-                                retry_after: None,
-                            })
-                        } else {
-                            Err(AttemptError::Fatal(wrapped))
-                        };
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            elapsed_ms = elapsed_millis(started_at),
-                            "LLM 流式请求超时"
-                        );
-                        return Err(AttemptError::Retryable {
-                            err: anyhow!("请求 LLM 接口超时: {}", target.endpoint),
-                            reason: "请求超时".to_string(),
-                            retry_after: None,
-                        });
-                    }
-                }
-            }
-        };
+        let response = self
+            .send_cancellable(
+                "chat_stream",
+                session_id,
+                target,
+                &payload,
+                STREAM_IDLE_TIMEOUT,
+                cancel,
+                started_at,
+            )
+            .await?;
 
         let status = response.status();
         tracing::debug!(
@@ -1423,73 +1575,16 @@ impl OpenAiClient {
         );
 
         if !status.is_success() {
-            let retryable_status = is_retryable_status(status);
-            let retry_after = if retryable_status {
-                extract_retry_after(response.headers(), self.retry_policy.max_retry_after)
-            } else {
-                None
-            };
-            let body = match read_text_cancellable(response, cancel).await {
-                Ok(text) => text,
-                Err(err) if is_cancelled_error(&err) => {
-                    return Err(AttemptError::Fatal(err));
-                }
-                Err(err) if retryable_status => {
-                    tracing::warn!(
-                        session_id,
-                        model = %target.model,
-                        endpoint = %target.endpoint,
-                        status = status.as_u16(),
-                        elapsed_ms = elapsed_millis(started_at),
-                        error = %err,
-                        "读取可重试非成功响应体失败，按状态码继续重试"
-                    );
-                    return Err(AttemptError::Retryable {
-                        err: anyhow!("LLM 接口返回错误 ({status}): 读取响应体失败"),
-                        reason: retry_reason_for_status(status),
-                        retry_after,
-                    });
-                }
-                Err(err) => return Err(AttemptError::Fatal(err)),
-            };
-
-            let classified = classify_http_error(status, &body);
-            if is_context_length_exceeded(&classified) {
-                tracing::warn!(
+            return Err(self
+                .classify_non_success_response(
+                    "chat_stream",
                     session_id,
-                    model = %target.model,
-                    endpoint = %target.endpoint,
-                    status = status.as_u16(),
-                    elapsed_ms = elapsed_millis(started_at),
-                    "LLM 流式接口返回上下文超限错误"
-                );
-                return Err(AttemptError::Fatal(classified));
-            }
-            if retryable_status {
-                tracing::warn!(
-                    session_id,
-                    model = %target.model,
-                    endpoint = %target.endpoint,
-                    status = status.as_u16(),
-                    elapsed_ms = elapsed_millis(started_at),
-                    "LLM 流式接口返回可重试状态"
-                );
-                return Err(AttemptError::Retryable {
-                    err: classified,
-                    reason: retry_reason_for_status(status),
-                    retry_after,
-                });
-            }
-
-            tracing::warn!(
-                session_id,
-                model = %target.model,
-                endpoint = %target.endpoint,
-                status = status.as_u16(),
-                elapsed_ms = elapsed_millis(started_at),
-                "LLM 流式接口返回非成功状态"
-            );
-            return Err(AttemptError::Fatal(classified));
+                    target,
+                    response,
+                    cancel,
+                    started_at,
+                )
+                .await);
         }
 
         // 兜底兼容：若服务端忽略 stream=true 直接返回 application/json，按普通响应解析并补发回调
@@ -1509,17 +1604,7 @@ impl OpenAiClient {
                 model = %target.model,
                 "服务端返回 application/json，回退为非流式解析"
             );
-            let body = match read_text_cancellable(response, cancel).await {
-                Ok(text) => text,
-                Err(err) if is_cancelled_error(&err) => return Err(AttemptError::Fatal(err)),
-                Err(err) => {
-                    return Err(AttemptError::Retryable {
-                        err,
-                        reason: "读取响应体失败".to_string(),
-                        retry_after: None,
-                    });
-                }
-            };
+            let body = Self::read_success_body_cancellable(response, cancel).await?;
             let outcome = parse_chat_response(&body).map_err(AttemptError::Fatal)?;
             if let Some(reasoning) = outcome
                 .message
@@ -1662,6 +1747,78 @@ impl OpenAiClient {
         );
         Ok(outcome)
     }
+
+    async fn chat_once_target_once(
+        &self,
+        session_id: &str,
+        target: &LlmTarget,
+        messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> std::result::Result<ChatOutcome, AttemptError> {
+        let started_at = Instant::now();
+        tracing::info!(
+            session_id,
+            model = %target.model,
+            endpoint = %target.endpoint,
+            messages = messages.len(),
+            "发起 LLM 单次请求"
+        );
+
+        let payload = ChatRequest {
+            model: &target.model,
+            messages,
+            tools: &[],
+            stream: false,
+            stream_options: None,
+            reasoning_effort: target.reasoning_effort.as_deref(),
+        };
+
+        let response = self
+            .send_cancellable(
+                "chat_once",
+                session_id,
+                target,
+                &payload,
+                REQUEST_TIMEOUT,
+                cancel,
+                started_at,
+            )
+            .await?;
+
+        let status = response.status();
+        tracing::debug!(
+            session_id,
+            model = %target.model,
+            status = status.as_u16(),
+            elapsed_ms = elapsed_millis(started_at),
+            "收到 LLM 单次响应头"
+        );
+
+        if !status.is_success() {
+            return Err(self
+                .classify_non_success_response(
+                    "chat_once",
+                    session_id,
+                    target,
+                    response,
+                    cancel,
+                    started_at,
+                )
+                .await);
+        }
+
+        let body = Self::read_success_body_cancellable(response, cancel).await?;
+        let outcome = parse_chat_response(&body).map_err(AttemptError::Fatal)?;
+        log_chat_outcome(
+            "chat_once",
+            session_id,
+            target,
+            status.as_u16(),
+            started_at,
+            &outcome,
+        );
+        Ok(outcome)
+    }
 }
 
 impl LlmClient for OpenAiClient {
@@ -1723,105 +1880,17 @@ impl LlmClient for OpenAiClient {
         messages: &[Message],
         cancel: &CancellationToken,
     ) -> Result<ChatOutcome> {
-        if cancel.is_cancelled() {
-            return Err(Cancelled.into());
-        }
-
         let target = self.active_target();
-        let started_at = Instant::now();
-        tracing::info!(
-            session_id,
-            model = %target.model,
-            endpoint = %target.endpoint,
-            messages = messages.len(),
-            "发起 LLM 单次请求"
-        );
-
-        let payload = ChatRequest {
-            model: &target.model,
-            messages,
-            tools: &[],
-            stream: false,
-            stream_options: None,
-            reasoning_effort: target.reasoning_effort.as_deref(),
-        };
-
-        let request = self.build_request(&target, session_id, &payload);
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                tracing::debug!(
-                    session_id,
-                    model = %target.model,
-                    elapsed_ms = elapsed_millis(started_at),
-                    "LLM 单次请求被取消"
-                );
-                return Err(Cancelled.into());
-            }
-            res = tokio::time::timeout(REQUEST_TIMEOUT, request.send()) => {
-                match res {
-                    Ok(Ok(resp)) => resp,
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            elapsed_ms = elapsed_millis(started_at),
-                            error = %err,
-                            "LLM 单次请求发送失败"
-                        );
-                        return Err(anyhow::Error::new(err).context(format!(
-                            "请求 LLM 接口失败: {}",
-                            target.endpoint
-                        )));
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            session_id,
-                            model = %target.model,
-                            endpoint = %target.endpoint,
-                            elapsed_ms = elapsed_millis(started_at),
-                            "LLM 单次请求超时"
-                        );
-                        bail!("请求 LLM 接口超时: {}", target.endpoint);
-                    }
-                }
-            }
-        };
-
-        let status = response.status();
-        tracing::debug!(
-            session_id,
-            model = %target.model,
-            status = status.as_u16(),
-            elapsed_ms = elapsed_millis(started_at),
-            "收到 LLM 单次响应头"
-        );
-
-        let body = read_text_cancellable(response, cancel).await?;
-
-        if !status.is_success() {
-            tracing::warn!(
-                session_id,
-                model = %target.model,
-                endpoint = %target.endpoint,
-                status = status.as_u16(),
-                elapsed_ms = elapsed_millis(started_at),
-                "LLM 单次接口返回非成功状态"
-            );
-            return Err(classify_http_error(status, &body));
-        }
-
-        let outcome = parse_chat_response(&body)?;
-        log_chat_outcome(
+        let mut ignore_retry = |_notice: RetryNotice<'_>| {};
+        self.run_with_retry(
             "chat_once",
             session_id,
             &target,
-            status.as_u16(),
-            started_at,
-            &outcome,
-        );
-        Ok(outcome)
+            cancel,
+            &mut ignore_retry,
+            async || self.chat_once_target_once(session_id, &target, messages, cancel).await,
+        )
+        .await
     }
 
     fn switch_target(&self, target: LlmTarget) {
@@ -3141,5 +3210,184 @@ mod tests {
             cached_tokens: 250,
         });
         assert_eq!(clamped.cache_hit_rate(), Some(1.0));
+    }
+
+    fn json_chat_response(content: &str) -> MockHttpAction {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": content
+                }
+            }]
+        })
+        .to_string();
+        MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_once_retries_on_429_retry_after_and_503_and_transient_errors() {
+        let cancel = CancellationToken::new();
+
+        // 1. 429 + Retry-After: 1 -> 退避至少 ~900ms 后重试成功
+        let (base_url, server) = serve_sequence(vec![
+            MockHttpAction::Full {
+                status: "429 Too Many Requests",
+                headers: vec![("Retry-After", "1")],
+                body: r#"{"error":{"message":"rate limited"}}"#.to_string(),
+            },
+            json_chat_response("429恢复"),
+        ]);
+        let client = client_for(base_url);
+        let started = Instant::now();
+        let outcome = client
+            .chat_once("sess-once-429", &[Message::user("hi")], &cancel)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.message.content.as_deref(), Some("429恢复"));
+        assert!(elapsed >= Duration::from_millis(900), "实际耗时 {elapsed:?}");
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        // 2. 建连断开 + 503 + 读响应体中断 -> 自动退避重试成功
+        let (base_url, server) = serve_sequence(vec![
+            MockHttpAction::DropBeforeHeaders,
+            MockHttpAction::Full {
+                status: "503 Service Unavailable",
+                headers: vec![],
+                body: "busy".to_string(),
+            },
+            MockHttpAction::Full {
+                status: "500 Internal Server Error",
+                headers: vec![],
+                body: "boom".to_string(),
+            },
+            MockHttpAction::Full {
+                status: "502 Bad Gateway",
+                headers: vec![],
+                body: "bad gw".to_string(),
+            },
+            MockHttpAction::Full {
+                status: "529 Overloaded",
+                headers: vec![],
+                body: "overloaded".to_string(),
+            },
+            json_chat_response("全部恢复"),
+        ]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(5));
+        let outcome = client
+            .chat_once("sess-once-503", &[Message::user("hi")], &cancel)
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("全部恢复"));
+        assert_eq!(server.join().unwrap().len(), 6);
+
+        // 3. 200 OK 响应体按声明长度截断导致读响应体失败 -> 自动重试成功
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut s1);
+            let partial = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"choices\":[";
+            let _ = s1.write_all(partial.as_bytes());
+            let _ = s1.flush();
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut s2);
+            write_mock_action(&mut s2, json_chat_response("读体恢复"));
+        });
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(2));
+        let outcome = client
+            .chat_once("sess-once-body", &[Message::user("hi")], &cancel)
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("读体恢复"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_once_cancels_immediately_during_retry_backoff() {
+        let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
+            status: "429 Too Many Requests",
+            headers: vec![("Retry-After", "30")],
+            body: "rate limit".to_string(),
+        }]);
+        let client = client_for(base_url);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let err = client
+            .chat_once("sess-once-cancel", &[Message::user("hi")], &cancel)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(is_cancelled_error(&err), "应返回取消哨兵，实际: {err:#}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "退避等待应秒断，实际耗时 {elapsed:?}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn parse_chat_response_and_chat_once_classify_context_length_error_payloads() {
+        let body_code = r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 128000 tokens."}}"#;
+        let err = parse_chat_response(body_code).unwrap_err();
+        assert!(is_context_length_exceeded(&err), "实际错误: {err:#}");
+
+        let body_msg = r#"{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#;
+        let err = parse_chat_response(body_msg).unwrap_err();
+        assert!(is_context_length_exceeded(&err), "实际错误: {err:#}");
+
+        let body_rate = r#"{"error":{"code":"rate_limit_exceeded","message":"Token limit exceeded for tokens per minute"}}"#;
+        let err = parse_chat_response(body_rate).unwrap_err();
+        assert!(!is_context_length_exceeded(&err), "不应误判限流为超限: {err:#}");
+
+        // HTTP 200 返回上下文超限 JSON error 时 chat_once 应直接返回 ContextLengthExceeded 且不重试
+        let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: body_code.to_string(),
+        }]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(3));
+        let err = client
+            .chat_once(
+                "sess-once-200-ctx",
+                &[Message::user("too long")],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_context_length_exceeded(&err), "实际错误: {err:#}");
+        assert_eq!(server.join().unwrap().len(), 1);
+
+        // HTTP 500 携带上下文超限错误码时也不应重试
+        let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
+            status: "500 Internal Server Error",
+            headers: vec![("Content-Type", "application/json")],
+            body: body_code.to_string(),
+        }]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(3));
+        let err = client
+            .chat_once(
+                "sess-once-500-ctx",
+                &[Message::user("too long")],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_context_length_exceeded(&err), "实际错误: {err:#}");
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 }

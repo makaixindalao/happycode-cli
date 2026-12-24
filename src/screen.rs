@@ -708,7 +708,7 @@ pub fn terminal_size() -> Option<(usize, usize)> {
     None
 }
 
-/// 底栏显示期间关闭终端回显与行缓冲，由底栏自行处理按键；保留信号键，Ctrl+C 仍可中断
+/// 底栏显示期间关闭终端回显、行缓冲与 ICRNL 转换，由底栏自行区分 Enter 与 Ctrl+J；保留信号键，Ctrl+C 仍可中断
 #[cfg(unix)]
 struct QuietTty(Option<rustix::termios::Termios>);
 
@@ -722,8 +722,9 @@ impl QuietTty {
 
     fn silence(&self) {
         if let Some(original) = &self.0 {
-            use rustix::termios::{LocalModes, SpecialCodeIndex};
+            use rustix::termios::{InputModes, LocalModes, SpecialCodeIndex};
             let mut quiet = original.clone();
+            quiet.input_modes.remove(InputModes::ICRNL);
             quiet
                 .local_modes
                 .remove(LocalModes::ECHO | LocalModes::ICANON | LocalModes::IEXTEN);
@@ -808,7 +809,10 @@ mod tests {
             frame: 0,
             size,
             parked: None,
+            #[cfg(unix)]
             tty: QuietTty(None),
+            #[cfg(not(unix))]
+            tty: QuietTty,
         }
     }
 

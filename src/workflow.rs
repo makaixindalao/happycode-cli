@@ -150,6 +150,7 @@ impl WorkflowDef {
                     tier_name
                 );
             }
+            let mut seen_stage_ids: BTreeSet<&str> = BTreeSet::new();
             let mut produced: BTreeSet<&str> = BTreeSet::new();
             for stage_id in stage_list {
                 let Some(stage) = stage_by_id.get(stage_id.as_str()) else {
@@ -160,6 +161,14 @@ impl WorkflowDef {
                         stage_id
                     );
                 };
+                if !seen_stage_ids.insert(stage_id.as_str()) {
+                    bail!(
+                        "工作流 `{}` 的 tier `{}` 重复引用了 stage `{}`",
+                        self.name,
+                        tier_name,
+                        stage_id
+                    );
+                }
                 for artifact in &stage.input_artifacts {
                     if !produced.contains(artifact.as_str()) {
                         bail!(
@@ -1337,5 +1346,63 @@ input_artifacts = ["plan.md"]
         assert!(by_id["u4"].error.is_none());
         assert!(by_id["u4"].summary.is_none());
         assert_eq!(by_id["u5"].status, UnitStatus::Skipped);
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_stage_in_same_tier_and_allows_cross_tier_reuse() {
+        let make_def = |tiers: BTreeMap<String, Vec<String>>| WorkflowDef {
+            name: "dup_check".to_string(),
+            description: "校验同档重复阶段".to_string(),
+            default_tier: WorkflowTier::Auto,
+            tiers,
+            stages: vec![
+                WorkflowStageDef {
+                    id: "plan".to_string(),
+                    title: "规划".to_string(),
+                    kind: WorkflowStageKind::Subagent,
+                    role: Some("architect".to_string()),
+                    require_approval: false,
+                    input_artifacts: Vec::new(),
+                    optional_input_artifacts: Vec::new(),
+                    output_artifact: Some("plan.md".to_string()),
+                    prompt_template: String::new(),
+                },
+                WorkflowStageDef {
+                    id: "build".to_string(),
+                    title: "构建".to_string(),
+                    kind: WorkflowStageKind::MainTurn,
+                    role: None,
+                    require_approval: false,
+                    input_artifacts: Vec::new(),
+                    optional_input_artifacts: vec!["plan.md".to_string()],
+                    output_artifact: Some("build.md".to_string()),
+                    prompt_template: String::new(),
+                },
+            ],
+            source_path: None,
+        };
+
+        let mut dup_tiers = BTreeMap::new();
+        dup_tiers.insert(
+            "standard".to_string(),
+            vec!["plan".to_string(), "build".to_string(), "build".to_string()],
+        );
+        let err = make_def(dup_tiers)
+            .validate()
+            .expect_err("same tier duplicate stage_id must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("standard"), "got: {msg}");
+        assert!(msg.contains("build"), "got: {msg}");
+        assert!(msg.contains("重复"), "got: {msg}");
+
+        let mut shared_tiers = BTreeMap::new();
+        shared_tiers.insert("fast".to_string(), vec!["build".to_string()]);
+        shared_tiers.insert(
+            "standard".to_string(),
+            vec!["plan".to_string(), "build".to_string()],
+        );
+        make_def(shared_tiers)
+            .validate()
+            .expect("reusing stage_id across different tiers must succeed");
     }
 }
