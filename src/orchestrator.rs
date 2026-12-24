@@ -1323,6 +1323,25 @@ fn recover_completed_single_stage(
     store: &WorkflowStore,
 ) -> std::result::Result<StageOutcome, StageExecError> {
     if let Some(output_name) = &stage_def.output_artifact {
+        // 优先刷写独立内部目录中属于当前尝试的未落盘恢复副本，绝不因残留旧正式产物而静默回退到旧结果
+        if let Some(recovered) = read_internal_recover(store, &state.run_id, &stage_def.id)
+            .map_err(StageExecError::StageFailed)?
+        {
+            return match store.write_artifact(&state.run_id, output_name, &recovered) {
+                Ok(path) => {
+                    remove_internal_recover(store, &state.run_id, &stage_def.id);
+                    Ok(StageOutcome::Completed {
+                        artifact_path: Some(path),
+                        artifact_content: recovered,
+                    })
+                }
+                Err(err) => Ok(StageOutcome::ArtifactSaveFailed {
+                    artifact_name: output_name.clone(),
+                    error: err,
+                }),
+            };
+        }
+
         match read_optional_artifact(store, &state.run_id, output_name)
             .map_err(StageExecError::StageFailed)?
         {
@@ -1337,26 +1356,6 @@ fn recover_completed_single_stage(
                 });
             }
             None => {
-                // 优先从独立内部目录的恢复副本重建，与用户声明的产物命名空间完全隔离
-                if let Some(recovered) =
-                    read_internal_recover(store, &state.run_id, &stage_def.id)
-                        .map_err(StageExecError::StageFailed)?
-                {
-                    return match store.write_artifact(&state.run_id, output_name, &recovered) {
-                        Ok(path) => {
-                            remove_internal_recover(store, &state.run_id, &stage_def.id);
-                            Ok(StageOutcome::Completed {
-                                artifact_path: Some(path),
-                                artifact_content: recovered,
-                            })
-                        }
-                        Err(err) => Ok(StageOutcome::ArtifactSaveFailed {
-                            artifact_name: output_name.clone(),
-                            error: err,
-                        }),
-                    };
-                }
-
                 if stage_def.kind == WorkflowStageKind::Subagent
                     && let Some(trace_path) = &unit.trace_path
                     && let Some(raw_assistant) = extract_last_assistant_content_from_trace(trace_path)
@@ -2262,12 +2261,35 @@ fn invalidate_downstream_stages(
         .iter()
         .map(|s| (s.id.as_str(), s))
         .collect();
-    // 清理被重置阶段自身的旧门禁备注与内部恢复副本，防止过期意见/副本污染新执行结果
-    let cur_id = state.stages[from_stage_idx].stage_id.clone();
-    remove_internal_recover(store, &state.run_id, &cur_id);
-    if let Ok(dir) = store.artifacts_dir(&state.run_id) {
-        let _ = fs::remove_file(dir.join(gate_note_artifact_name(&cur_id)));
-    }
+    let preserved_outputs: BTreeSet<String> = state.stages[..from_stage_idx]
+        .iter()
+        .filter_map(|s| s.output_artifact.clone())
+        .collect();
+    let artifacts_dir = store.artifacts_dir(&state.run_id).ok();
+
+    let cleanup_stage_files = |stage: &StageRunState| {
+        remove_internal_recover(store, &state.run_id, &stage.stage_id);
+        let Some(dir) = &artifacts_dir else {
+            return;
+        };
+        // 清理仅属于被失效阶段的旧正式产物，跳过仍由前序保留阶段产出的同名文件
+        if let Some(output_name) = &stage.output_artifact
+            && !preserved_outputs.contains(output_name)
+        {
+            let _ = fs::remove_file(dir.join(output_name));
+        }
+        let note_name = gate_note_artifact_name(&stage.stage_id);
+        if !preserved_outputs.contains(&note_name) {
+            let _ = fs::remove_file(dir.join(note_name));
+        }
+        let preview_name = gate_preview_artifact_name(&stage.stage_id);
+        if !preserved_outputs.contains(&preview_name) {
+            let _ = fs::remove_file(dir.join(preview_name));
+        }
+    };
+
+    // 清理被重置阶段自身以及全部下游阶段的旧产物、门禁备注/预览与内部恢复副本
+    cleanup_stage_files(&state.stages[from_stage_idx]);
     for stage in state.stages.iter_mut().skip(from_stage_idx + 1) {
         let require_approval = stage_def_map
             .get(stage.stage_id.as_str())
@@ -2277,10 +2299,7 @@ fn invalidate_downstream_stages(
         stage.error = None;
         stage.units.clear();
         stage.updated_at_secs = now;
-        remove_internal_recover(store, &state.run_id, &stage.stage_id);
-        if let Ok(dir) = store.artifacts_dir(&state.run_id) {
-            let _ = fs::remove_file(dir.join(gate_note_artifact_name(&stage.stage_id)));
-        }
+        cleanup_stage_files(stage);
     }
 }
 
@@ -2501,21 +2520,22 @@ fn find_downstream_dag_consumer(
             continue;
         }
         let prior_stages = &state_stages[..later_idx];
-        let candidate_list: &[String] = if !later_def.input_artifacts.is_empty() {
-            &later_def.input_artifacts
-        } else {
-            &later_def.optional_input_artifacts
-        };
-        let produced_candidates: Vec<&str> = candidate_list
+        // 与 load_and_parse_dag_units 保持一致：合并 input_artifacts 与 optional_input_artifacts 并去重，
+        // 避免混合必需与可选输入时把普通调研产物误判为唯一 DAG 规划者
+        let mut produced_candidates: BTreeSet<&str> = BTreeSet::new();
+        for name in later_def
+            .input_artifacts
             .iter()
-            .filter(|name| {
-                prior_stages
-                    .iter()
-                    .any(|s| s.output_artifact.as_deref() == Some(name.as_str()))
-            })
-            .map(String::as_str)
-            .collect();
-        if produced_candidates.contains(&output_name) {
+            .chain(later_def.optional_input_artifacts.iter())
+        {
+            if prior_stages
+                .iter()
+                .any(|s| s.output_artifact.as_deref() == Some(name.as_str()))
+            {
+                produced_candidates.insert(name.as_str());
+            }
+        }
+        if produced_candidates.contains(output_name) {
             let role = later_def
                 .role
                 .as_deref()
@@ -6010,5 +6030,164 @@ output_artifact = "review.md"
         assert_eq!(u2_c.load(Ordering::SeqCst), 2);
         assert_eq!(u3_c.load(Ordering::SeqCst), 1);
         assert_eq!(v_c.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn recover_prefers_internal_copy_over_stale_artifact_and_invalidation_removes_stale_outputs()
+    {
+        let root = TestDir::new("recover_priority");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let dev = WorkflowRegistry::builtin().get("dev").unwrap().clone();
+        let llm = MockLlm::new(|sid, _, _, _, _| async move {
+            if sid.contains("architect") {
+                Ok(assistant_outcome("# 方案 V1"))
+            } else {
+                Ok(assistant_outcome("verify-v1"))
+            }
+        });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        let completed = WorkflowOrchestrator::start_run(
+            &dev,
+            "重构接口",
+            WorkflowTier::Standard,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok("IMPL-V1".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(completed.status, UnitStatus::Completed);
+
+        // 模拟强制重跑 implement 时旧正式产物被清理，前序 plan.md 保留（ISS-034）
+        let mut invalidated = completed.clone();
+        reset_targeted_for_rerun(&mut invalidated, "implement", true, &dev, &store).unwrap();
+        assert_eq!(
+            store.read_artifact(&completed.run_id, "plan.md").unwrap(),
+            "# 方案 V1"
+        );
+        assert!(
+            !store
+                .artifacts_dir(&completed.run_id)
+                .unwrap()
+                .join("implementation.md")
+                .exists()
+        );
+        assert!(
+            !store
+                .artifacts_dir(&completed.run_id)
+                .unwrap()
+                .join("review.md")
+                .exists()
+        );
+
+        // 模拟残留旧正式产物 `STALE-OLD-REVIEW` 与属于当前尝试的新内部恢复副本 `FRESH-VERIFY-V2` 并存：
+        // recover 必须优先刷写内部恢复副本，绝不静默返回旧产物（ISS-032 / ISS-034）
+        store
+            .write_artifact(&completed.run_id, "review.md", "STALE-OLD-REVIEW")
+            .unwrap();
+        write_internal_recover(&store, &completed.run_id, "verify", "FRESH-VERIFY-V2").unwrap();
+        let mut stale_case = completed.clone();
+        stale_case.status = UnitStatus::Failed;
+        stale_case.stages[2].status = UnitStatus::Failed;
+        stale_case.stages[2].units[0].status = UnitStatus::Completed;
+        stale_case.stages[2].error = Some(format!("{ARTIFACT_SAVE_ERR_PREFIX} `review.md` 失败"));
+        store.save(&stale_case).unwrap();
+
+        let recovered = WorkflowOrchestrator::retry_run(
+            &completed.run_id,
+            Some("verify"),
+            &dev,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| panic!("不应重复执行"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.status, UnitStatus::Completed);
+        assert_eq!(
+            store.read_artifact(&completed.run_id, "review.md").unwrap(),
+            "FRESH-VERIFY-V2"
+        );
+        assert!(
+            read_internal_recover(&store, &completed.run_id, "verify")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_required_and_optional_dag_inputs_do_not_force_research_dag() {
+        let root = TestDir::new("mixed_inputs");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let def: WorkflowDef = toml::from_str(
+            r#"
+name = "mixed_req_opt"
+[tiers]
+fast = ["research", "plan", "wave"]
+[[stages]]
+id = "research"
+title = "调研"
+kind = "subagent"
+role = "research"
+output_artifact = "research.md"
+[[stages]]
+id = "plan"
+title = "规划"
+kind = "subagent"
+role = "architect"
+output_artifact = "plan.md"
+[[stages]]
+id = "wave"
+title = "波次"
+kind = "dag_wave"
+role = "worker"
+input_artifacts = ["research.md"]
+optional_input_artifacts = ["plan.md"]
+"#,
+        )
+        .unwrap();
+
+        let llm = MockLlm::new(|sid, _, _, _, _| async move {
+            if sid.contains("-research") {
+                Ok(assistant_outcome("普通调研文本（无 DAG）"))
+            } else if sid.contains("-plan") {
+                Ok(assistant_outcome(
+                    r#"<dag-units>{"units":[{"unit_id":"u1","prompt":"do u1","owned_paths":["u1.txt"]}]}</dag-units>"#,
+                ))
+            } else {
+                Ok(assistant_outcome("u1 done"))
+            }
+        });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        let done = WorkflowOrchestrator::start_run(
+            &def,
+            "混合必需与可选 DAG 输入",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| panic!("无 main_turn"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.status, UnitStatus::Completed);
+        assert_eq!(
+            store.read_artifact(&done.run_id, "research.md").unwrap(),
+            "普通调研文本（无 DAG）"
+        );
     }
 }
