@@ -196,6 +196,19 @@ impl Screen {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn init_live_for_test(&self) {
+        self.lock().live = Some(tests::live((80, 24)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_progress_for_test(&self) -> Option<String> {
+        self.lock()
+            .live
+            .as_ref()
+            .and_then(|l| l.status.active_progress.clone())
+    }
+
     /// 设置或清除底栏 `LlmRetry` 退避倒计时（随每次 `tick()` 实时刷新剩余秒数；无变更时不重绘）
     pub fn set_retry_countdown(&self, countdown: Option<(u32, u32, u64)>) {
         let mut inner = self.lock();
@@ -782,7 +795,7 @@ mod tests {
     use crate::permission::AgentMode;
     use crate::status::sample_status;
 
-    fn live(size: (usize, usize)) -> Live {
+    pub(super) fn live(size: (usize, usize)) -> Live {
         Live {
             status: sample_status(AgentMode::Build),
             activity: "正在执行 bash".to_string(),

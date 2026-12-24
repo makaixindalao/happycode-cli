@@ -1789,6 +1789,30 @@ impl LocalStreamState {
                 }
             }
         }
+
+        // 每次读取后立即刷出已完整解码的无换行内容（仅暂存末尾未闭合 ANSI 转义序列），确保低速进度与就绪提示实时可见
+        self.flush_partial(emit, capture);
+    }
+
+    fn flush_partial(
+        &mut self,
+        emit: &mut impl FnMut(&str, bool),
+        capture: &mut impl FnMut(&str),
+    ) {
+        if self.line_buf.is_empty() {
+            return;
+        }
+        let (ready, rest) = split_unterminated_escape(&self.line_buf);
+        if ready.is_empty() {
+            return;
+        }
+        let clean = strip_control(ready);
+        let tail = rest.to_string();
+        if !clean.is_empty() {
+            emit(&clean, false);
+            capture(&clean);
+        }
+        self.line_buf = tail;
     }
 
     fn push_text(
@@ -1829,6 +1853,28 @@ impl LocalStreamState {
             self.line_buf.clear();
         }
     }
+}
+
+fn split_unterminated_escape(s: &str) -> (&str, &str) {
+    let Some(esc_pos) = s.rfind('\x1b') else {
+        return (s, "");
+    };
+    let tail = &s[esc_pos..];
+    if tail.len() == 1 {
+        return (&s[..esc_pos], tail);
+    }
+    if let Some(rest) = tail.strip_prefix("\x1b[") {
+        let terminated = rest.bytes().any(|b| (0x40..=0x7E).contains(&b));
+        if !terminated && tail.len() <= 64 {
+            return (&s[..esc_pos], tail);
+        }
+    } else if let Some(rest) = tail.strip_prefix("\x1b]") {
+        let terminated = rest.contains('\x07') || rest.contains("\x1b\\");
+        if !terminated && tail.len() <= 256 {
+            return (&s[..esc_pos], tail);
+        }
+    }
+    (s, "")
 }
 
 async fn read_pipe_chunk<R: AsyncRead + Unpin>(
@@ -2219,6 +2265,7 @@ fn handle_workflow_event(
             total,
         } => {
             let label = format!("工作流 {}/{total} · {stage_id}", index + 1);
+            screen.set_progress(None);
             screen.set_stage_progress(Some(label));
             screen.set_activity(&format!("阶段 {}/{total}：{title}", index + 1));
             let mut out = screen.clone();
@@ -2236,6 +2283,7 @@ fn handle_workflow_event(
         WorkflowEvent::StageGatePrompt {
             stage_id, title, ..
         } => {
+            screen.set_progress(None);
             screen.set_stage_progress(Some(format!("等待门禁 {stage_id} · {title}")));
         }
         WorkflowEvent::StageCompleted {
@@ -2243,6 +2291,7 @@ fn handle_workflow_event(
             ok,
             artifact_path,
         } => {
+            screen.set_progress(None);
             let kind = if ok { Notice::Done } else { Notice::Fail };
             let mut msg = format!(
                 "阶段 {stage_id} {}",
@@ -3733,8 +3782,95 @@ mod tests {
         assert_eq!(emitted[1].0.len(), LOCAL_STREAM_CHUNK_BYTES);
         assert!(!emitted[1].1);
         assert_eq!(emitted[2].0.len(), 10);
-        assert!(emitted[2].1);
+        assert!(!emitted[2].1);
         assert!(captured.starts_with("中\u{FFFD}\n"));
+
+        // 低速无换行输出在未达 4 KiB 且未 finish() 时即刻以 newline=false 刷出；未闭合 ANSI 转义安全暂存
+        let mut live_state = LocalStreamState::new();
+        let mut live_emitted = Vec::new();
+        let mut live_cap = String::new();
+        live_state.push_bytes(
+            b"ready> \x1b[32",
+            &mut |chunk, nl| live_emitted.push((chunk.to_string(), nl)),
+            &mut |chunk| live_cap.push_str(chunk),
+        );
+        assert_eq!(live_emitted, vec![("ready> ".to_string(), false)]);
+        live_state.push_bytes(
+            b"mok",
+            &mut |chunk, nl| live_emitted.push((chunk.to_string(), nl)),
+            &mut |chunk| live_cap.push_str(chunk),
+        );
+        assert_eq!(
+            live_emitted,
+            vec![
+                ("ready> ".to_string(), false),
+                ("ok".to_string(), false),
+            ]
+        );
+        assert_eq!(live_cap, "ready> ok");
+        assert!(!live_cap.contains('\x1b'));
+    }
+
+    #[test]
+    fn workflow_events_clear_unit_progress_before_gate_and_next_stage() {
+        let screen = Screen::new(false);
+        screen.init_live_for_test();
+        let active_run_id = std::sync::Mutex::new(None);
+
+        handle_workflow_event(
+            &screen,
+            false,
+            &active_run_id,
+            WorkflowEvent::UnitProgress {
+                stage_id: "architect",
+                summary: "单元 arch 完成",
+            },
+        );
+        assert_eq!(
+            screen.active_progress_for_test().as_deref(),
+            Some("工作流 architect · 单元 arch 完成")
+        );
+
+        handle_workflow_event(
+            &screen,
+            false,
+            &active_run_id,
+            WorkflowEvent::StageCompleted {
+                stage_id: "architect",
+                ok: true,
+                artifact_path: None,
+            },
+        );
+        handle_workflow_event(
+            &screen,
+            false,
+            &active_run_id,
+            WorkflowEvent::StageGatePrompt {
+                stage_id: "architect",
+                title: "架构设计",
+                artifact_preview: "plan",
+            },
+        );
+        assert_eq!(
+            screen.active_progress_for_test().as_deref(),
+            Some("等待门禁 architect · 架构设计")
+        );
+
+        handle_workflow_event(
+            &screen,
+            false,
+            &active_run_id,
+            WorkflowEvent::StageStarted {
+                stage_id: "implement",
+                title: "实现",
+                index: 2,
+                total: 4,
+            },
+        );
+        assert_eq!(
+            screen.active_progress_for_test().as_deref(),
+            Some("工作流 3/4 · implement")
+        );
     }
 
     #[test]
