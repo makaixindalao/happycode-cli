@@ -9791,4 +9791,109 @@ for line in sys.stdin:
         let _ = fs::remove_dir_all(agent.subagents_dir());
         fs::remove_dir_all(base).unwrap();
     }
+
+    #[tokio::test]
+    async fn rewind_first_restore_pre_commit_failure_preserves_read_tracker() {
+        let base = make_temp_dir("rewind_pre_commit_tracker");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a.txt"), "v0_a\n").unwrap();
+
+        let store =
+            SessionStore::create(sessions_dir, "sess_precommit".into(), &work, "mock").unwrap();
+        let cp = CheckpointStore::open(work.clone(), store.checkpoints_dir()).unwrap();
+
+        let mock = MockLlm::with_stream(vec![
+            // Turn 1: 修改 a.txt（创建 cp1 保存 v0_a）
+            tool_calls_reply(vec![(
+                "w1",
+                "write_file",
+                r#"{"path":"a.txt","content":"v1_a\n"}"#,
+            )]),
+            text_reply("t1 done"),
+            // Turn 2: 读取 a.txt 记录 v1_a 摘要
+            tool_calls_reply(vec![("r1", "read_file", r#"{"path":"a.txt"}"#)]),
+            text_reply("t2 read"),
+            // Turn 3: 首次恢复在原子提交前中止后，write_file 必须仍被 read_tracker 拦截
+            tool_calls_reply(vec![(
+                "w_overwrite",
+                "write_file",
+                r#"{"path":"a.txt","content":"overwrite_user\n"}"#,
+            )]),
+            text_reply("t3 done"),
+        ]);
+
+        let mut agent = Agent::new(
+            mock,
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp),
+                ..AgentOptions::default()
+            },
+            Some(store),
+            Vec::new(),
+        );
+        let cancel = CancellationToken::new();
+
+        let mut cp1 = String::new();
+        agent
+            .run_turn(
+                "turn 1",
+                &cancel,
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        cp1 = id.to_string();
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        agent
+            .run_turn("turn 2", &cancel, |_| {}, |_| ApprovalDecision::AllowOnce)
+            .await
+            .unwrap();
+
+        // 在外层预检通过、临时文件已暂存后，atomic_replace_from_blob 原子提交前注入并发外部写入
+        {
+            let cp_arc = agent.checkpoints.as_ref().unwrap().clone();
+            let mut cp_guard = cp_arc.lock().await;
+            cp_guard.set_before_atomic_commit_hook(|w, rel| {
+                if rel == "a.txt" {
+                    fs::write(w.join("a.txt"), "concurrent_a\n").unwrap();
+                }
+            });
+        }
+        let err = agent.rewind(&cp1, RewindScope::Both).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("原子替换前检测到目标文件外部变更"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "concurrent_a\n");
+
+        let mut t3_outputs = Vec::new();
+        agent
+            .run_turn(
+                "turn 3",
+                &cancel,
+                |ev| {
+                    if let AgentEvent::ToolResult { output, .. } = ev {
+                        t3_outputs.push(output.to_string());
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert_eq!(t3_outputs.len(), 1);
+        assert!(
+            t3_outputs[0].contains("已被外部修改"),
+            "首次原子恢复提交前失败不得清空 read_tracker: {t3_outputs:?}"
+        );
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "concurrent_a\n");
+
+        let _ = fs::remove_dir_all(agent.subagents_dir());
+        fs::remove_dir_all(base).unwrap();
+    }
 }
