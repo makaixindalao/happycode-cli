@@ -610,13 +610,44 @@ impl<C: LlmClient> Agent<C> {
             .unwrap_or_default()
     }
 
-    /// 判断指定快照是否存在于当前会话的 Checkpoint 存储中（不区分对话绑定与文件保护快照）
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 判断指定快照是否存在于当前会话的 Checkpoint 存储中（不区分对话绑定与文件保护快照）。
+    /// 内存索引未命中时通过索引锁刷新磁盘索引；若内存互斥锁正忙则直接走磁盘索引锁查询，
+    /// 避免把其他实例新建快照或短暂锁竞争误判为不存在。
     pub fn has_checkpoint(&self, checkpoint_id: &str) -> bool {
-        self.checkpoints
-            .as_ref()
-            .and_then(|cp| cp.try_lock().ok())
-            .is_some_and(|store| store.get(checkpoint_id).is_some())
+        let Some(cp_arc) = self.checkpoints.as_ref() else {
+            return false;
+        };
+        match cp_arc.try_lock() {
+            Ok(mut store) => match store.contains_refreshing(checkpoint_id) {
+                Ok(exists) => exists,
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        checkpoint_id,
+                        error = %err,
+                        "刷新快照索引校验存在性失败，交由后续 rewind 处理"
+                    );
+                    true
+                }
+            },
+            Err(_) => {
+                let Some(store_dir) = self.checkpoints_store_dir.as_deref() else {
+                    return true;
+                };
+                match CheckpointStore::contains_id_in_store(store_dir, checkpoint_id) {
+                    Ok(exists) => exists,
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %self.session_id,
+                            checkpoint_id,
+                            error = %err,
+                            "快照锁正忙且读取磁盘索引失败，交由后续 rewind 处理"
+                        );
+                        true
+                    }
+                }
+            }
+        }
     }
 
     /// 判断指定快照是否仍绑定有效的对话历史边界（支持 `ChatOnly` / `Both` 回滚）
@@ -665,6 +696,25 @@ impl<C: LlmClient> Agent<C> {
         Ok(mapped_idx)
     }
 
+    fn rewind_files_clearing_tracker(
+        tools: &ToolBox,
+        cp: &mut CheckpointStore,
+        checkpoint_id: &str,
+    ) -> Result<RewindReport> {
+        match cp.rewind_files_tracking_mutation(checkpoint_id) {
+            Ok(report) => {
+                tools.clear_read_tracker();
+                Ok(report)
+            }
+            Err((err, mutated)) => {
+                if mutated {
+                    tools.clear_read_tracker();
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn finish_chat_rewind_state(&mut self) {
         self.last_usage = None;
         if self.history.settled_len() == 0 {
@@ -697,9 +747,7 @@ impl<C: LlmClient> Agent<C> {
         };
         if scope == RewindScope::Both {
             if let Some(safety_id) = report.safety_checkpoint_id.as_deref() {
-                let comp_res = cp.rewind_files(safety_id);
-                self.tools.clear_read_tracker();
-                match comp_res {
+                match Self::rewind_files_clearing_tracker(&self.tools, cp, safety_id) {
                     Ok(_) => {
                         bail!(
                             "对话日志写入失败（{log_err:#}），工作区已通过保护快照 `{safety_id}` 自动恢复"
@@ -727,9 +775,7 @@ impl<C: LlmClient> Agent<C> {
 
         if scope == RewindScope::FilesOnly {
             let mut cp = cp_arc.lock().await;
-            let report = cp.rewind_files(checkpoint_id)?;
-            self.tools.clear_read_tracker();
-            return Ok(report);
+            return Self::rewind_files_clearing_tracker(&self.tools, &mut cp, checkpoint_id);
         }
 
         let expected_epoch = self.bindings_epoch;
@@ -738,9 +784,7 @@ impl<C: LlmClient> Agent<C> {
         let Some(store_dir) = self.checkpoints_store_dir.clone() else {
             let keep_settled = self.resolve_chat_rewind_index(checkpoint_id, &cp)?;
             let report = if scope == RewindScope::Both {
-                let rep = cp.rewind_files(checkpoint_id)?;
-                self.tools.clear_read_tracker();
-                rep
+                Self::rewind_files_clearing_tracker(&self.tools, &mut cp, checkpoint_id)?
             } else {
                 empty_rewind_report(checkpoint_id)
             };
@@ -781,9 +825,7 @@ impl<C: LlmClient> Agent<C> {
             };
             let keep_settled = self.resolve_chat_rewind_index(checkpoint_id, &cp)?;
             let report = if scope == RewindScope::Both {
-                let rep = cp.rewind_files(checkpoint_id)?;
-                self.tools.clear_read_tracker();
-                rep
+                Self::rewind_files_clearing_tracker(&self.tools, &mut cp, checkpoint_id)?
             } else {
                 empty_rewind_report(checkpoint_id)
             };
@@ -9488,5 +9530,265 @@ for line in sys.stdin:
 
         let _ = fs::remove_dir_all(agent.subagents_dir());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn has_checkpoint_refreshes_disk_index_and_handles_lock_contention() {
+        let base = make_temp_dir("has_cp_refresh");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), "v0\n").unwrap();
+
+        let store_a =
+            SessionStore::create(sessions_dir.clone(), "sess_cp_sync".into(), &work, "mock")
+                .unwrap();
+        let (store_b, _, _, _) =
+            SessionStore::open_existing_with_version(sessions_dir, "sess_cp_sync").unwrap();
+
+        let cp_a = CheckpointStore::open(work.clone(), store_a.checkpoints_dir()).unwrap();
+        let cp_b = CheckpointStore::open(work.clone(), store_b.checkpoints_dir()).unwrap();
+
+        let mut agent_a = Agent::new(
+            MockLlm::with_stream(vec![
+                tool_calls_reply(vec![(
+                    "w1",
+                    "write_file",
+                    r#"{"path":"f.txt","content":"v1\n"}"#,
+                )]),
+                text_reply("done"),
+            ]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_a),
+                ..AgentOptions::default()
+            },
+            Some(store_a),
+            Vec::new(),
+        );
+        let agent_b = Agent::new(
+            MockLlm::with_stream(vec![]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_b),
+                ..AgentOptions::default()
+            },
+            Some(store_b),
+            Vec::new(),
+        );
+
+        // 实例 A 新建快照前，实例 B 校验不存在
+        let mut cp_from_a = String::new();
+        agent_a
+            .run_turn(
+                "edit from a",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        cp_from_a = id.to_string();
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert!(!cp_from_a.is_empty());
+
+        // 实例 B 内存索引未更新，仍应通过磁盘索引锁刷新命中实例 A 新建的快照
+        assert!(agent_b.has_checkpoint(&cp_from_a));
+        assert!(!agent_b.has_checkpoint("cp-never-existed"));
+
+        // 模拟内存互斥锁竞争：try_lock 失败时仍应经磁盘索引锁返回真实存在性而非误判为 false
+        let _held = agent_b.checkpoints.as_ref().unwrap().lock().await;
+        assert!(agent_b.has_checkpoint(&cp_from_a));
+        assert!(!agent_b.has_checkpoint("cp-never-existed"));
+        drop(_held);
+
+        let _ = fs::remove_dir_all(agent_a.subagents_dir());
+        let _ = fs::remove_dir_all(agent_b.subagents_dir());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewind_both_partial_failure_clears_read_tracker_and_preflight_failure_preserves_it() {
+        let base = make_temp_dir("rewind_partial_tracker");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("a.txt"), "v0_a\n").unwrap();
+        fs::write(work.join("b.txt"), "v0_b\n").unwrap();
+
+        let store =
+            SessionStore::create(sessions_dir, "sess_partial".into(), &work, "mock").unwrap();
+        let store_dir = store.checkpoints_dir();
+        let cp = CheckpointStore::open(work.clone(), store_dir.clone()).unwrap();
+
+        let mock = MockLlm::with_stream(vec![
+            // Turn 1: 修改 a.txt、b.txt（创建 cp1 保存 v0_a/v0_b）
+            tool_calls_reply(vec![
+                (
+                    "w_a",
+                    "write_file",
+                    r#"{"path":"a.txt","content":"v1_a\n"}"#,
+                ),
+                (
+                    "w_b",
+                    "write_file",
+                    r#"{"path":"b.txt","content":"v1_b\n"}"#,
+                ),
+            ]),
+            text_reply("t1 done"),
+            // Turn 2: 读取 a.txt、b.txt 记录 v1 摘要
+            tool_calls_reply(vec![
+                ("r_a1", "read_file", r#"{"path":"a.txt"}"#),
+                ("r_b1", "read_file", r#"{"path":"b.txt"}"#),
+            ]),
+            text_reply("t2 read"),
+            // Turn 3 (纯预检失败 + 外部修改 a.txt 后): 仍应拒绝覆盖并提示外部修改
+            tool_calls_reply(vec![(
+                "e_fail",
+                "edit_file",
+                r#"{"path":"a.txt","old_string":"ext_a","new_string":"bad"}"#,
+            )]),
+            text_reply("t3 done"),
+            // Turn 4: 重新读取 v1 摘要
+            tool_calls_reply(vec![
+                ("r_a2", "read_file", r#"{"path":"a.txt"}"#),
+                ("r_b2", "read_file", r#"{"path":"b.txt"}"#),
+            ]),
+            text_reply("t4 read"),
+            // Turn 5 (Both 中途失败已恢复 a.txt 后): 编辑 a.txt 应成功，不再误判外部修改
+            tool_calls_reply(vec![(
+                "e_ok",
+                "edit_file",
+                r#"{"path":"a.txt","old_string":"v0_a","new_string":"after_partial"}"#,
+            )]),
+            text_reply("t5 done"),
+        ]);
+
+        let mut agent = Agent::new(
+            mock,
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp),
+                ..AgentOptions::default()
+            },
+            Some(store),
+            Vec::new(),
+        );
+        let cancel = CancellationToken::new();
+
+        let mut cp1 = String::new();
+        agent
+            .run_turn(
+                "turn 1",
+                &cancel,
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        cp1 = id.to_string();
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        agent
+            .run_turn("turn 2", &cancel, |_| {}, |_| ApprovalDecision::AllowOnce)
+            .await
+            .unwrap();
+
+        // 1) 纯预检失败（损坏 b.txt 对应的目标 blob，尚未改动任何工作区文件）：保留 read_tracker
+        let blobs_dir = store_dir.join("blobs");
+        let (blob_b_path, orig_blob_b) = fs::read_dir(&blobs_dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .find_map(|p| {
+                let bytes = fs::read(&p).ok()?;
+                (bytes == b"v0_b\n").then_some((p, bytes))
+            })
+            .expect("should find blob for v0_b");
+        fs::write(&blob_b_path, b"corrupt_blob").unwrap();
+
+        let preflight_err = agent.rewind(&cp1, RewindScope::Both).await.unwrap_err();
+        assert!(preflight_err.to_string().contains("Blob") || preflight_err.to_string().contains("校验") || preflight_err.to_string().contains("哈希"), "{preflight_err:#}");
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "v1_a\n");
+        assert_eq!(fs::read_to_string(work.join("b.txt")).unwrap(), "v1_b\n");
+        fs::write(&blob_b_path, &orig_blob_b).unwrap();
+
+        fs::write(work.join("a.txt"), "ext_a\n").unwrap();
+        let mut t3_outputs = Vec::new();
+        agent
+            .run_turn(
+                "turn 3",
+                &cancel,
+                |ev| {
+                    if let AgentEvent::ToolResult { output, .. } = ev {
+                        t3_outputs.push(output.to_string());
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert_eq!(t3_outputs.len(), 1);
+        assert!(
+            t3_outputs[0].contains("已被外部修改"),
+            "纯预检失败应保留 read_tracker: {t3_outputs:?}"
+        );
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "ext_a\n");
+
+        // 2) Both 部分恢复失败：恢复 a.txt 成功后，b.txt 因并发外部变更中止 -> 清空 read_tracker
+        fs::write(work.join("a.txt"), "v1_a\n").unwrap();
+        agent
+            .run_turn("turn 4", &cancel, |_| {}, |_| ApprovalDecision::AllowOnce)
+            .await
+            .unwrap();
+        {
+            let cp_arc = agent.checkpoints.as_ref().unwrap().clone();
+            let mut cp_guard = cp_arc.lock().await;
+            cp_guard.set_before_restore_hook(|w, rel| {
+                if rel == "b.txt" {
+                    fs::write(w.join("b.txt"), "concurrent_b\n").unwrap();
+                }
+            });
+        }
+        let partial_err = agent.rewind(&cp1, RewindScope::Both).await.unwrap_err();
+        assert!(
+            partial_err.to_string().contains("b.txt"),
+            "{partial_err:#}"
+        );
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "v0_a\n");
+        assert_eq!(
+            fs::read_to_string(work.join("b.txt")).unwrap(),
+            "concurrent_b\n"
+        );
+
+        let mut t5_outputs = Vec::new();
+        agent
+            .run_turn(
+                "turn 5",
+                &cancel,
+                |ev| {
+                    if let AgentEvent::ToolResult { output, .. } = ev {
+                        t5_outputs.push(output.to_string());
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert_eq!(t5_outputs.len(), 1);
+        assert!(
+            !t5_outputs[0].starts_with("Error:"),
+            "部分回滚失败后编辑已恢复文件不得误判外部修改: {t5_outputs:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("a.txt")).unwrap(),
+            "after_partial\n"
+        );
+
+        let _ = fs::remove_dir_all(agent.subagents_dir());
+        fs::remove_dir_all(base).unwrap();
     }
 }

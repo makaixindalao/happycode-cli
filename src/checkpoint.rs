@@ -96,6 +96,8 @@ type StatCacheEntry = (i128, u64, String);
 
 #[cfg(test)]
 type PostPreRewindHook = Box<dyn FnOnce(&Path)>;
+#[cfg(test)]
+type BeforeRestoreHook = Box<dyn FnMut(&Path, &str) + Send>;
 
 /// 用于在 `PreRewind` 与实际写入/删除之间核对文件未被外部并发修改
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,6 +381,8 @@ pub struct CheckpointStore {
     last_capture_hashed_files: usize,
     #[cfg(test)]
     after_pre_rewind_hook: Option<PostPreRewindHook>,
+    #[cfg(test)]
+    before_restore_hook: Option<BeforeRestoreHook>,
 }
 
 impl CheckpointStore {
@@ -430,6 +434,8 @@ impl CheckpointStore {
             last_capture_hashed_files: 0,
             #[cfg(test)]
             after_pre_rewind_hook: None,
+            #[cfg(test)]
+            before_restore_hook: None,
         })
     }
 
@@ -461,8 +467,52 @@ impl CheckpointStore {
             .and_then(|&idx| self.records.get(idx))
     }
 
+    /// 查询快照 ID 是否存在；内存索引未命中时加索引锁刷新磁盘索引，避免遗漏其他实例新建的快照
+    pub fn contains_refreshing(&mut self, id: &str) -> Result<bool> {
+        if self.get(id).is_some() {
+            return Ok(true);
+        }
+        self.reload_from_disk_locked()?;
+        Ok(self.get(id).is_some())
+    }
+
+    /// 在不持有内存 `CheckpointStore` 互斥锁的情况下，通过索引文件锁直接查询磁盘 `index.jsonl` 是否包含目标 ID
+    pub fn contains_id_in_store(store_dir: &Path, id: &str) -> Result<bool> {
+        let lock_path = store_dir.join(INDEX_LOCK_FILE_NAME);
+        let index_path = store_dir.join(INDEX_FILE_NAME);
+        with_index_lock(&lock_path, || {
+            let (_records, index_by_id) = load_index_jsonl_unlocked(&index_path)?;
+            Ok(index_by_id.contains_key(id))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_restore_hook(
+        &mut self,
+        hook: impl FnMut(&Path, &str) + Send + 'static,
+    ) {
+        self.before_restore_hook = Some(Box::new(hook));
+    }
+
     /// 将受管工作区文件精确回滚至目标快照，并在执行前自动创建 `PreRewind` 安全快照
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn rewind_files(&mut self, id: &str) -> Result<RewindReport> {
+        let mut mutated = false;
+        self.rewind_files_inner(id, &mut mutated)
+    }
+
+    /// 与 [`Self::rewind_files`] 语义相同，但额外返回本次失败前是否已开始修改工作区文件
+    /// （供编排层在部分回滚失败时清理失效的读取摘要，同时在纯预检失败时保留读取保护）。
+    pub fn rewind_files_tracking_mutation(
+        &mut self,
+        id: &str,
+    ) -> std::result::Result<RewindReport, (anyhow::Error, bool)> {
+        let mut mutated = false;
+        self.rewind_files_inner(id, &mut mutated)
+            .map_err(|err| (err, mutated))
+    }
+
+    fn rewind_files_inner(&mut self, id: &str, mutated: &mut bool) -> Result<RewindReport> {
         let target = match self.get(id) {
             Some(record) => record.clone(),
             None => {
@@ -515,6 +565,7 @@ impl CheckpointStore {
                 .with_context(|| format!("回滚删除前检测到外部变更，已中止: {rel_key}"))?;
             fs::remove_file(abs_path)
                 .with_context(|| format!("删除快照后新增文件失败: {rel_key}"))?;
+            *mutated = true;
             self.stat_cache.remove(abs_path);
             if let Some(parent) = abs_path.parent() {
                 cleanup_dirs.insert(parent.to_path_buf());
@@ -549,6 +600,10 @@ impl CheckpointStore {
         // 5. 恢复目标快照中被修改、被删除或权限变化的文件（执行前再次核对版本/缺失状态）
         let mut restored_files = Vec::new();
         for (rel_key, abs_path, spec) in &to_restore {
+            #[cfg(test)]
+            if let Some(hook) = self.before_restore_hook.as_mut() {
+                hook(&self.work_dir, rel_key);
+            }
             ensure_no_symlink_ancestors(&self.work_dir, rel_key)?;
             match spec {
                 RestoreSpec::OverwriteExisting {
@@ -559,6 +614,7 @@ impl CheckpointStore {
                 } => {
                     verify_file_matches_version(abs_path, expected_current)
                         .with_context(|| format!("回滚覆盖前检测到外部变更，已中止: {rel_key}"))?;
+                    *mutated = true;
                     let blob = self.blob_path(sha256);
                     atomic_replace_from_blob(
                         &blob,
@@ -583,6 +639,7 @@ impl CheckpointStore {
                                 .with_context(|| format!("检查待恢复路径失败: {rel_key}"));
                         }
                     }
+                    *mutated = true;
                     let blob = self.blob_path(sha256);
                     atomic_create_from_blob(&blob, abs_path, sha256, *len, *executable)
                         .with_context(|| format!("恢复已删除快照文件失败: {rel_key}"))?;

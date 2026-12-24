@@ -876,7 +876,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         if let Some(cmd) = Command::parse(trimmed) {
             match cmd {
                 Command::Rewind(arg) => {
-                    let (mut target_id, mut scope) = match parse_rewind_args(&arg) {
+                    let (mut target_id, scope) = match parse_rewind_args(&arg) {
                         Ok(parsed) => parsed,
                         Err(err) => {
                             notice(Notice::Fail, &format!("{err:#}"));
@@ -937,66 +937,23 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         }
                     }
                     let target_id = target_id.expect("已选择目标 Checkpoint");
-                    if scope.is_none() {
-                        if !agent.is_chat_checkpoint(&target_id) {
-                            if is_tty {
-                                let scope_items = vec![(
-                                    "files".to_string(),
-                                    "仅回滚工作区文件（该快照无有效对话边界，保留对话）"
-                                        .to_string(),
-                                )];
-                                match select_interactive("选择回滚范围", &scope_items, use_color) {
-                                    Ok(Some(0)) => scope = Some(RewindScope::FilesOnly),
-                                    Ok(_) => {
-                                        notice(Notice::Info, "已取消回滚");
-                                        continue;
-                                    }
-                                    Err(err) => {
-                                        notice(
-                                            Notice::Fail,
-                                            &format!("回滚范围选择器异常：{err:#}"),
-                                        );
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                notice(
-                                    Notice::Fail,
-                                    "该快照仅支持文件回滚，请显式指定 --files",
-                                );
-                                continue;
-                            }
-                        } else if is_tty {
-                            let scope_items = vec![
-                                ("both".to_string(), "同时回滚对话历史与工作区文件".to_string()),
-                                ("chat".to_string(), "仅回滚对话历史".to_string()),
-                                (
-                                    "files".to_string(),
-                                    "仅回滚工作区文件（保留对话）".to_string(),
-                                ),
-                            ];
-                            match select_interactive("选择回滚范围", &scope_items, use_color) {
-                                Ok(Some(0)) => scope = Some(RewindScope::Both),
-                                Ok(Some(1)) => scope = Some(RewindScope::ChatOnly),
-                                Ok(Some(2)) => scope = Some(RewindScope::FilesOnly),
-                                Ok(_) => {
-                                    notice(Notice::Info, "已取消回滚");
-                                    continue;
-                                }
-                                Err(err) => {
-                                    notice(Notice::Fail, &format!("回滚范围选择器异常：{err:#}"));
-                                    continue;
-                                }
-                            }
-                        } else {
-                            notice(
-                                Notice::Fail,
-                                "非交互模式下请显式指定回滚范围：--chat、--files 或 --both",
-                            );
+                    let scope = match resolve_rewind_target_and_scope(
+                        &agent,
+                        &target_id,
+                        scope,
+                        is_tty,
+                        use_color,
+                    ) {
+                        RewindScopeResolution::Selected(s) => s,
+                        RewindScopeResolution::Cancel => {
+                            notice(Notice::Info, "已取消回滚");
                             continue;
                         }
-                    }
-                    let scope = scope.expect("已选择回滚范围");
+                        RewindScopeResolution::Fail(msg) => {
+                            notice(Notice::Fail, &msg);
+                            continue;
+                        }
+                    };
                     match agent.rewind(&target_id, scope).await {
                         Ok(report) => {
                             input_box.refresh_file_index();
@@ -2036,6 +1993,60 @@ async fn run_local_command(
 
     ui::print_local_command_status(use_color, exit_code, cancelled);
     (captured, exit_code, cancelled)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RewindScopeResolution {
+    Selected(RewindScope),
+    Cancel,
+    Fail(String),
+}
+
+fn resolve_rewind_target_and_scope<C: LlmClient>(
+    agent: &Agent<C>,
+    target_id: &str,
+    scope: Option<RewindScope>,
+    is_tty: bool,
+    use_color: bool,
+) -> RewindScopeResolution {
+    if !agent.has_checkpoint(target_id) {
+        return RewindScopeResolution::Fail(format!("未找到指定快照：{target_id}"));
+    }
+    if let Some(explicit) = scope {
+        return RewindScopeResolution::Selected(explicit);
+    }
+    if !agent.is_chat_checkpoint(target_id) {
+        if is_tty {
+            let scope_items = vec![(
+                "files".to_string(),
+                "仅回滚工作区文件（该快照无有效对话边界，保留对话）".to_string(),
+            )];
+            match select_interactive("选择回滚范围", &scope_items, use_color) {
+                Ok(Some(0)) => RewindScopeResolution::Selected(RewindScope::FilesOnly),
+                Ok(_) => RewindScopeResolution::Cancel,
+                Err(err) => RewindScopeResolution::Fail(format!("回滚范围选择器异常：{err:#}")),
+            }
+        } else {
+            RewindScopeResolution::Fail("该快照仅支持文件回滚，请显式指定 --files".to_string())
+        }
+    } else if is_tty {
+        let scope_items = vec![
+            ("both".to_string(), "同时回滚对话历史与工作区文件".to_string()),
+            ("chat".to_string(), "仅回滚对话历史".to_string()),
+            ("files".to_string(), "仅回滚工作区文件（保留对话）".to_string()),
+        ];
+        match select_interactive("选择回滚范围", &scope_items, use_color) {
+            Ok(Some(0)) => RewindScopeResolution::Selected(RewindScope::Both),
+            Ok(Some(1)) => RewindScopeResolution::Selected(RewindScope::ChatOnly),
+            Ok(Some(2)) => RewindScopeResolution::Selected(RewindScope::FilesOnly),
+            Ok(_) => RewindScopeResolution::Cancel,
+            Err(err) => RewindScopeResolution::Fail(format!("回滚范围选择器异常：{err:#}")),
+        }
+    } else {
+        RewindScopeResolution::Fail(
+            "非交互模式下请显式指定回滚范围：--chat、--files 或 --both".to_string(),
+        )
+    }
 }
 
 fn parse_rewind_args(arg: &str) -> Result<(Option<String>, Option<RewindScope>)> {
@@ -4156,5 +4167,76 @@ mod tests {
         );
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_rewind_scope_checks_existence_before_scope_prompt() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_rewind_exists_{nanos}"));
+        let work = base.join("work");
+        let sessions = base.join("sessions");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("seed.txt"), "hello\n").unwrap();
+
+        let store = SessionStore::create(sessions, "s_rw".into(), &work, "m1").unwrap();
+        let mut cp_store =
+            crate::checkpoint::CheckpointStore::open(work.clone(), store.checkpoints_dir())
+                .unwrap();
+        let protect_id = cp_store
+            .capture(
+                crate::checkpoint::CheckpointTrigger::PreWaveMerge,
+                "protect",
+                0,
+            )
+            .unwrap()
+            .id;
+
+        let cfg = Config::default();
+        let opts =
+            build_agent_options(&cfg, &work, &store, DEFAULT_LIMITS, AgentMode::Build, Some(0));
+        let agent = Agent::new(
+            OpenAiClient::new(&cfg).unwrap(),
+            ToolBox::new(work.clone()).unwrap(),
+            opts,
+            Some(store),
+            Vec::new(),
+        );
+
+        // 不存在的快照 ID：无论是否传入 scope，均直接报未找到，不进入 --files 提示
+        assert_eq!(
+            resolve_rewind_target_and_scope(&agent, "cp-missing", None, false, false),
+            RewindScopeResolution::Fail("未找到指定快照：cp-missing".to_string())
+        );
+        assert_eq!(
+            resolve_rewind_target_and_scope(
+                &agent,
+                "cp-missing",
+                Some(RewindScope::FilesOnly),
+                false,
+                false
+            ),
+            RewindScopeResolution::Fail("未找到指定快照：cp-missing".to_string())
+        );
+
+        // 真实存在的仅文件保护快照：无 scope 时才进入 --files 提示，显式 --files 时放行
+        assert_eq!(
+            resolve_rewind_target_and_scope(&agent, &protect_id, None, false, false),
+            RewindScopeResolution::Fail("该快照仅支持文件回滚，请显式指定 --files".to_string())
+        );
+        assert_eq!(
+            resolve_rewind_target_and_scope(
+                &agent,
+                &protect_id,
+                Some(RewindScope::FilesOnly),
+                false,
+                false
+            ),
+            RewindScopeResolution::Selected(RewindScope::FilesOnly)
+        );
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
