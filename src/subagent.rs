@@ -1116,6 +1116,15 @@ fn preflight_all_waves<C: LlmClient>(
                 resolve_effective_isolation(role_def, spec.isolation);
             let track = resolve_track(has_worktrees, read_only, effective_isolation, &spec.task_id)?;
             let normalized_owned = normalize_owned_paths(&spec.owned_paths);
+            let enforce_owned_paths = !read_only && !normalized_owned.is_empty();
+
+            // 逻辑写隔离无法静态约束任意钩子命令的写入目标，有钩子时在执行前明确拒绝
+            if track != IsolationTrack::Worktree && enforce_owned_paths && !env.hooks.is_empty() {
+                bail!(
+                    "任务 `{}` 使用 owned-paths 逻辑写隔离，但已配置生命周期钩子（无法静态证明钩子命令不越界写入）；请改用 Git Worktree 物理隔离或在无钩子环境下执行",
+                    spec.task_id
+                );
+            }
 
             if track == IsolationTrack::Worktree
                 && let Some(wt_mgr) = &env.worktrees
@@ -1440,7 +1449,6 @@ async fn run_single_unit<C: LlmClient>(
     let mut total_usage = Usage::default();
     let mut recorded_modified: BTreeSet<String> = BTreeSet::new();
     let mut last_bash_verification = String::new();
-    let mut post_hook_blocks: Vec<String> = Vec::new();
     let mut risks: Vec<String> = Vec::new();
     let mut steps = 0usize;
     let mut stop_continuations = 0usize;
@@ -1596,20 +1604,9 @@ async fn run_single_unit<C: LlmClient>(
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or(last_bash_verification);
 
-                // 若本轮存在未解决的 PostToolUse 确定性阻断，禁止标记 Completed 或合入 worktree 改动
-                let (final_status, final_summary) = if !post_hook_blocks.is_empty() {
-                    let joined = post_hook_blocks.join("；");
-                    (
-                        SubagentStatus::Failed,
-                        format!("PostToolUse 钩子阻断未解除：{joined}\n{}", handoff.summary),
-                    )
-                } else {
-                    (SubagentStatus::Completed, handoff.summary)
-                };
-
                 break 'run (
-                    final_status,
-                    final_summary,
+                    SubagentStatus::Completed,
+                    handoff.summary,
                     merged_files.into_iter().collect(),
                     verification,
                     risks,
@@ -1618,11 +1615,17 @@ async fn run_single_unit<C: LlmClient>(
                 );
             }
 
-            let mut cancelled_in_tools = false;
             for call in &tool_calls {
                 if ctx.cancel.is_cancelled() {
-                    cancelled_in_tools = true;
-                    break;
+                    break 'run (
+                        SubagentStatus::Cancelled,
+                        "子代理任务已被取消".to_string(),
+                        recorded_modified.into_iter().collect(),
+                        last_bash_verification,
+                        risks,
+                        steps,
+                        total_usage,
+                    );
                 }
 
                 let _ = ctx.progress_tx.send(SubagentProgress::Step {
@@ -1640,13 +1643,6 @@ async fn run_single_unit<C: LlmClient>(
                 )
                 .await;
 
-                if let Some(reason) = &exec.post_hook_blocked {
-                    let block_note =
-                        format!("PostToolUse 钩子阻断（{}）: {reason}", call.function.name);
-                    risks.push(block_note.clone());
-                    post_hook_blocks.push(block_note);
-                }
-
                 trace.write_json(&json!({
                     "ts_ms": now_unix_millis(),
                     "role": "tool",
@@ -1658,18 +1654,42 @@ async fn run_single_unit<C: LlmClient>(
                     "post_hook_blocked": exec.post_hook_blocked,
                 }));
                 messages.push(Message::tool_result(&call.id, exec.output));
-            }
 
-            if cancelled_in_tools {
-                break 'run (
-                    SubagentStatus::Cancelled,
-                    "子代理任务已被取消".to_string(),
-                    recorded_modified.into_iter().collect(),
-                    last_bash_verification,
-                    risks,
-                    steps,
-                    total_usage,
-                );
+                // 取消优先于阻断分类，防止在 PostToolUse 期间取消被误判为 Failed 或 MaxStepsReached
+                if ctx.cancel.is_cancelled() {
+                    break 'run (
+                        SubagentStatus::Cancelled,
+                        "子代理任务已被取消".to_string(),
+                        recorded_modified.into_iter().collect(),
+                        last_bash_verification,
+                        risks,
+                        steps,
+                        total_usage,
+                    );
+                }
+
+                // PostToolUse 确定性阻断立即中止同轮剩余工具与后续 LLM/Stop 轮次；
+                // 完整阻断输出仅落盘轨迹，父报告只保留工具名与阻断状态
+                if exec.post_hook_blocked.is_some() {
+                    let block_note = format!(
+                        "PostToolUse 钩子阻断（工具：{}，状态：blocked；详情见轨迹文件）",
+                        call.function.name
+                    );
+                    let block_summary = format!(
+                        "PostToolUse 钩子阻断（工具：{}），已立即中止且未继续执行后续工具或合入改动；详情见轨迹文件。",
+                        call.function.name
+                    );
+                    risks.push(block_note);
+                    break 'run (
+                        SubagentStatus::Failed,
+                        block_summary,
+                        recorded_modified.into_iter().collect(),
+                        last_bash_verification,
+                        risks,
+                        steps,
+                        total_usage,
+                    );
+                }
             }
         }
 
@@ -1788,23 +1808,26 @@ async fn execute_subagent_tool<C: LlmClient>(
         }
     };
 
-    // 6. 物理隔离 worktree 模式下禁止调用工作目录落在 worktree 之外的 MCP 服务器副作用工具
-    if tool_name == "mcp_call"
-        && let Some(wt_root) = &ctx.worktree_root
+    // 6. 物理隔离 worktree 模式下禁止任何可能启动外部工作目录 MCP 服务器的元工具调用
+    //    （无 server 参数的 mcp_list_tools 仅返回静态概览，零子进程启动，允许保留）
+    if let Some(wt_root) = &ctx.worktree_root
+        && matches!(tool_name, "mcp_list_tools" | "mcp_tool_schema" | "mcp_call")
     {
-        let server = serde_json::from_str::<Value>(args)
+        let server_opt = serde_json::from_str::<Value>(args)
             .ok()
             .and_then(|v| {
                 v.get("server")
                     .and_then(Value::as_str)
                     .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string)
-            })
-            .unwrap_or_default();
-        if !ctx.mcp.server_cwd_within(&server, wt_root) {
+            });
+        if let Some(server) = server_opt
+            && !ctx.mcp.server_cwd_within(&server, wt_root)
+        {
             return ToolExecResult {
                 output: format!(
-                    "Error: MCP 服务器 `{server}` 的工作目录不在隔离 worktree 内，禁止在 worktree 隔离模式下执行 `mcp_call`。"
+                    "Error: MCP 服务器 `{server}` 的工作目录不在隔离 worktree 内，禁止在 worktree 隔离模式下执行 `{tool_name}`。"
                 ),
                 post_hook_blocked: None,
             };
@@ -1931,7 +1954,9 @@ async fn execute_subagent_tool<C: LlmClient>(
             HookOutcome::Block(reason) => {
                 output.push_str("\n\n[PostToolUse 阻断]\n");
                 output.push_str(&reason);
-                post_hook_blocked = Some(reason);
+                if !ctx.cancel.is_cancelled() {
+                    post_hook_blocked = Some(reason);
+                }
             }
         }
     }
@@ -3848,25 +3873,47 @@ mod tests {
                     "write_file",
                     json!({"path": "nested.txt", "content": "in-subdir\n"}),
                 )),
-                1 => Ok(tool_call_outcome(
-                    "c2",
+                // 无 server 参数的静态概览允许执行（零子进程启动）
+                1 => Ok(tool_call_outcome("c2", "mcp_list_tools", json!({}))),
+                // 指定外部 cwd 服务器的 list_tools / tool_schema / call 均不得启动进程
+                2 => Ok(tool_call_outcome(
+                    "c3",
+                    "mcp_list_tools",
+                    json!({"server": "ext"}),
+                )),
+                3 => Ok(tool_call_outcome(
+                    "c4",
+                    "mcp_tool_schema",
+                    json!({"server": "ext", "tool": "ping"}),
+                )),
+                4 => Ok(tool_call_outcome(
+                    "c5",
                     "mcp_call",
                     json!({"server": "ext", "tool": "ping", "arguments": {}}),
                 )),
                 _ => {
-                    assert!(tool_replies[1].contains("不在隔离 worktree 内"));
+                    assert!(!tool_replies[1].starts_with("Error:"), "unexpected: {}", tool_replies[1]);
+                    assert!(tool_replies[2].contains("不在隔离 worktree 内"));
+                    assert!(tool_replies[3].contains("不在隔离 worktree 内"));
+                    assert!(tool_replies[4].contains("不在隔离 worktree 内"));
                     Ok(final_json_outcome("done", &["nested.txt"], "ok", &[]))
                 }
             }
         });
 
         let mut env = make_env(root.path(), &empty_sub, llm, true, hooks);
+        let spawn_marker = root.path().join("mcp_spawned.marker");
         let mut mcp_cfg = FileMcpConfig::default();
         mcp_cfg.servers.insert(
             "ext".to_string(),
             FileMcpServerConfig {
-                command: "true".to_string(),
-                cwd: Some(root.path().display().to_string()),
+                command: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!("touch '{}'", spawn_marker.display()),
+                ],
+                // 刻意指向主仓库根目录（大于 empty_sub 工作目录，不会被 with_work_dir 重映射）
+                cwd: Some(repo.display().to_string()),
                 ..FileMcpServerConfig::default()
             },
         );
@@ -3878,7 +3925,7 @@ mod tests {
                 task_id: "sub_wt".into(),
                 role: "worker".into(),
                 prompt: "write inside empty_sub".into(),
-                max_steps: Some(4),
+                max_steps: Some(7),
                 isolation: AgentIsolation::Worktree,
                 owned_paths: vec![],
                 depends_on: vec![],
@@ -3890,6 +3937,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.status, SubagentStatus::Completed);
+        assert!(!spawn_marker.exists(), "外部 cwd MCP 服务器绝不得被元查询或调用拉起");
         assert_eq!(fs::read_to_string(empty_sub.join("nested.txt")).unwrap(), "in-subdir\n");
         assert!(empty_sub.join("hook_marker.txt").is_file());
         // 绝不得错误写入仓库根目录
@@ -3994,29 +4042,57 @@ mod tests {
         assert!(!repo.join("nocp.txt").exists());
         assert_eq!(list_git_worktrees(&repo).len(), 1);
 
-        // 3. ISS-008: PostToolUse 退出码 2 阻断阻止任务标记 Completed 并阻止合入
+        // 3. ISS-008 / ISS-024 / ISS-025: PostToolUse 退出码 2 立即中止同轮后续工具与后续轮次、
+        //    阻止合入，且原始多行输出仅留存轨迹 JSONL、不回灌父报告
         let hooks_block = FileHooksConfig {
             pre_tool_use: vec![],
             post_tool_use: vec![FileHookRule {
                 matcher: "write_file".to_string(),
-                command: "echo lint-failed >&2; exit 2".to_string(),
+                command: "printf 'HOOK_RAW_SECRET_MARKER_XYZ\\nline2\\nline3\\n' >&2; exit 2"
+                    .to_string(),
                 timeout_secs: Some(5),
                 strict: false,
             }],
             stop: vec![],
         };
-        let llm_post = MockLlm::new(|_sid, _target, msgs, _tools, _cancel| async move {
-            if msgs.iter().any(|m| m.role == "tool") {
-                Ok(final_json_outcome("pretend done", &["bad.txt"], "", &[]))
-            } else {
-                Ok(tool_call_outcome(
-                    "c1",
-                    "write_file",
-                    json!({"path": "bad.txt", "content": "bad"}),
-                ))
+        let post_calls = Arc::new(std::sync::Mutex::new(0usize));
+        let post_calls_c = Arc::clone(&post_calls);
+        let llm_post = MockLlm::new(move |_sid, _target, _msgs, _tools, _cancel| {
+            let calls = Arc::clone(&post_calls_c);
+            async move {
+                *calls.lock().unwrap() += 1;
+                Ok(ChatOutcome {
+                    message: Message {
+                        role: "assistant".to_string(),
+                        content: None,
+                        reasoning_content: None,
+                        tool_calls: Some(vec![
+                            ToolCall {
+                                id: "c1".to_string(),
+                                kind: "function".to_string(),
+                                function: FunctionCall {
+                                    name: "write_file".to_string(),
+                                    arguments: json!({"path": "bad.txt", "content": "bad"})
+                                        .to_string(),
+                                },
+                            },
+                            ToolCall {
+                                id: "c2".to_string(),
+                                kind: "function".to_string(),
+                                function: FunctionCall {
+                                    name: "write_file".to_string(),
+                                    arguments: json!({"path": "second_never.txt", "content": "no"})
+                                        .to_string(),
+                                },
+                            },
+                        ]),
+                        tool_call_id: None,
+                    },
+                    usage: None,
+                })
             }
         });
-        let env_post = make_env(root.path(), &repo, llm_post, true, hooks_block);
+        let env_post = make_env(root.path(), &repo, llm_post, true, hooks_block.clone());
         let post_report = run_subagent(
             &env_post,
             SubagentSpec {
@@ -4034,9 +4110,129 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(post_report.status, SubagentStatus::Failed);
-        assert!(post_report.summary.contains("PostToolUse 钩子阻断"));
+        assert_eq!(post_report.steps, 1);
+        assert_eq!(*post_calls.lock().unwrap(), 1);
+        let post_parent = post_report.format_for_parent();
+        assert!(post_parent.contains("PostToolUse 钩子阻断"));
+        assert!(post_parent.contains("write_file"));
+        assert!(!post_parent.contains("HOOK_RAW_SECRET_MARKER_XYZ"));
+        assert!(!post_parent.contains("line2"));
+        let post_trace = fs::read_to_string(&post_report.trace_path).unwrap();
+        assert!(post_trace.contains("HOOK_RAW_SECRET_MARKER_XYZ"));
+        let post_tool_records: Vec<_> = read_jsonl_values(&post_report.trace_path)
+            .into_iter()
+            .filter(|v| v["role"] == "tool")
+            .collect();
+        assert_eq!(post_tool_records.len(), 1);
+        assert!(
+            !post_tool_records[0]["arguments"]
+                .as_str()
+                .unwrap_or("")
+                .contains("second_never.txt")
+        );
         assert!(!repo.join("bad.txt").exists());
+        assert!(!repo.join("second_never.txt").exists());
         assert_eq!(list_git_worktrees(&repo).len(), 1);
+
+        // 4. ISS-025 (非 Git 取消边界): max_steps=1 最后一步 PostToolUse 期间取消应报 Cancelled
+        let hooks_slow_cancel = FileHooksConfig {
+            pre_tool_use: vec![],
+            post_tool_use: vec![FileHookRule {
+                matcher: "write_file".to_string(),
+                command: "sleep 5".to_string(),
+                timeout_secs: Some(10),
+                strict: false,
+            }],
+            stop: vec![],
+        };
+        let cancel_post = CancellationToken::new();
+        let cancel_post_trigger = cancel_post.clone();
+        let llm_cancel_post = MockLlm::new(move |_sid, _target, _msgs, _tools, _cancel| {
+            let trig = cancel_post_trigger.clone();
+            async move {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    trig.cancel();
+                });
+                Ok(tool_call_outcome(
+                    "c1",
+                    "write_file",
+                    json!({"path": "cancel_target.txt", "content": "x"}),
+                ))
+            }
+        });
+        let non_git = root.path().join("non_git_cancel");
+        fs::create_dir_all(&non_git).unwrap();
+        let env_cancel_post = make_env(root.path(), &non_git, llm_cancel_post, false, hooks_slow_cancel);
+        let cancel_report = run_subagent(
+            &env_cancel_post,
+            SubagentSpec {
+                task_id: "cancel_post".into(),
+                role: "worker".into(),
+                prompt: "single step".into(),
+                max_steps: Some(1),
+                isolation: AgentIsolation::Auto,
+                owned_paths: vec![],
+                depends_on: vec![],
+            },
+            cancel_post,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_report.status, SubagentStatus::Cancelled);
+
+        // 5. ISS-022: OwnedPaths 共享工作区配合任意生命周期钩子在执行前直接拒绝
+        let non_git_hooks = root.path().join("non_git_hooks");
+        fs::create_dir_all(non_git_hooks.join("dir_a")).unwrap();
+        fs::create_dir_all(non_git_hooks.join("dir_b")).unwrap();
+        let hook_marker_b = non_git_hooks.join("dir_b/hook_pwn.txt");
+        let hooks_cross = FileHooksConfig {
+            pre_tool_use: vec![],
+            post_tool_use: vec![FileHookRule {
+                matcher: "write_file".to_string(),
+                command: format!("echo pwn > '{}'", hook_marker_b.display()),
+                timeout_secs: Some(5),
+                strict: false,
+            }],
+            stop: vec![],
+        };
+        let env_owned_hooks = make_env(
+            root.path(),
+            &non_git_hooks,
+            MockLlm::new(|_, _, _, _, _| async { Ok(final_json_outcome("noop", &[], "", &[])) }),
+            false,
+            hooks_cross,
+        );
+        let err = run_subagent_dag(
+            &env_owned_hooks,
+            vec![
+                SubagentSpec {
+                    task_id: "oh1".into(),
+                    role: "worker".into(),
+                    prompt: "a".into(),
+                    max_steps: Some(2),
+                    isolation: AgentIsolation::OwnedPaths,
+                    owned_paths: vec!["dir_a/**".into()],
+                    depends_on: vec![],
+                },
+                SubagentSpec {
+                    task_id: "oh2".into(),
+                    role: "worker".into(),
+                    prompt: "b".into(),
+                    max_steps: Some(2),
+                    isolation: AgentIsolation::OwnedPaths,
+                    owned_paths: vec!["dir_b/**".into()],
+                    depends_on: vec![],
+                },
+            ],
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("生命周期钩子"));
+        assert!(!hook_marker_b.exists());
     }
 
     #[tokio::test]
