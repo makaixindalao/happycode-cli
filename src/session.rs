@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -126,13 +126,21 @@ impl SessionStore {
 
         let mut file = OpenOptions::new()
             .create_new(true)
+            .read(true)
             .write(true)
             .open(&file_path)
             .with_context(|| format!("创建会话文件失败: {}", file_path.display()))?;
-        file.write_all(line.as_bytes())
-            .with_context(|| format!("写入会话元数据失败: {}", file_path.display()))?;
-        file.flush()
-            .with_context(|| format!("刷新会话文件失败: {}", file_path.display()))?;
+        file.lock()
+            .with_context(|| format!("获取会话文件互斥锁失败: {}", file_path.display()))?;
+        let res = (|| -> Result<()> {
+            file.write_all(line.as_bytes())
+                .with_context(|| format!("写入会话元数据失败: {}", file_path.display()))?;
+            file.flush()
+                .with_context(|| format!("刷新会话文件失败: {}", file_path.display()))?;
+            Ok(())
+        })();
+        let _ = file.unlock();
+        res?;
 
         Ok(Self {
             base_dir,
@@ -175,69 +183,167 @@ impl SessionStore {
         base_dir: PathBuf,
         session_id: &str,
     ) -> Result<(Self, SessionMeta, Vec<Message>, u64)> {
+        Self::open_existing_with_version_impl(
+            base_dir,
+            session_id,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn open_existing_with_version_impl(
+        base_dir: PathBuf,
+        session_id: &str,
+        #[cfg(test)] after_read: Option<&dyn Fn()>,
+    ) -> Result<(Self, SessionMeta, Vec<Message>, u64)> {
         validate_session_id(session_id)?;
         let file_path = base_dir.join(format!("{session_id}.jsonl"));
-        let file = File::open(&file_path)
-            .with_context(|| format!("打开会话文件失败: {}", file_path.display()))?;
-
-        let mut meta: Option<SessionMeta> = None;
-        let mut active_messages: Vec<Message> = Vec::new();
-        let mut structural_version: u64 = 0;
-        // 仅当解析失败的行是文件最后一条非空行（例如进程崩溃导致的半行截断）时允许优雅忽略
-        let mut pending_err: Option<(usize, serde_json::Error)> = None;
-
-        for (idx, line_res) in BufReader::new(file).lines().enumerate() {
-            let line_no = idx + 1;
-            let raw = line_res.with_context(|| {
-                format!("读取会话文件第 {line_no} 行失败: {}", file_path.display())
-            })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
+        let (mut file, can_write) = match OpenOptions::new().read(true).write(true).open(&file_path)
+        {
+            Ok(f) => (f, true),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                let f = File::open(&file_path)
+                    .with_context(|| format!("打开会话文件失败: {}", file_path.display()))?;
+                (f, false)
             }
-
-            if let Some((prev_line, err)) = pending_err.take() {
-                return Err(err).with_context(|| {
-                    format!(
-                        "解析会话文件第 {prev_line} 行失败: {}",
-                        file_path.display()
-                    )
-                });
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("打开会话文件失败: {}", file_path.display()));
             }
-
-            match serde_json::from_str::<SessionEntry>(trimmed) {
-                Ok(SessionEntry::Meta(m)) => {
-                    meta.get_or_insert(m);
-                }
-                Ok(SessionEntry::Message { message, .. }) => {
-                    active_messages.push(message);
-                }
-                Ok(SessionEntry::Compaction(rec)) => {
-                    structural_version = structural_version.saturating_add(1);
-                    let rec = *rec;
-                    active_messages.clear();
-                    active_messages.push(rec.summary_message);
-                    active_messages.push(rec.ack_message);
-                    active_messages.extend(rec.kept_messages);
-                }
-                Ok(SessionEntry::Rewind { keep_messages, .. }) => {
-                    structural_version = structural_version.saturating_add(1);
-                    active_messages.truncate(keep_messages);
-                }
-                Err(err) => {
-                    pending_err = Some((line_no, err));
-                }
-            }
-        }
-
-        let Some(meta) = meta else {
-            if let Some((line_no, err)) = pending_err {
-                return Err(err).with_context(|| {
-                    format!("解析会话文件第 {line_no} 行失败: {}", file_path.display())
-                });
-            }
-            bail!("会话文件缺少元数据头: {}", file_path.display());
         };
+        // 直接锁住会话 .jsonl 本身：不产生额外 .lock 文件，并保证读取、截断/补换行刷盘与 append_entry 严格互斥
+        let lock_res = if can_write {
+            file.lock()
+        } else {
+            file.lock_shared()
+        };
+        lock_res.with_context(|| format!("获取会话文件互斥锁失败: {}", file_path.display()))?;
+
+        let result = (|| -> Result<(SessionMeta, Vec<Message>, u64)> {
+            let mut reader = BufReader::new(&file);
+            let mut buf: Vec<u8> = Vec::new();
+            let mut line_no = 0usize;
+            let mut offset = 0u64;
+            let mut last_valid_end = 0u64;
+            let mut last_valid_had_newline = true;
+            let mut meta: Option<SessionMeta> = None;
+            let mut active_messages: Vec<Message> = Vec::new();
+            let mut structural_version: u64 = 0;
+            // 按字节读取并仅容忍最后一条非空行的损坏/截断（含 UTF-8 多字节字符中途截断）
+            let mut pending_err: Option<(usize, serde_json::Error)> = None;
+
+            loop {
+                buf.clear();
+                let bytes_read = reader
+                    .read_until(b'\n', &mut buf)
+                    .with_context(|| format!("读取会话文件失败: {}", file_path.display()))?;
+                if bytes_read == 0 {
+                    break;
+                }
+                line_no += 1;
+                offset += bytes_read as u64;
+
+                let trimmed = buf.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                if let Some((prev_line, err)) = pending_err.take() {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "解析会话文件第 {prev_line} 行失败: {}",
+                            file_path.display()
+                        )
+                    });
+                }
+
+                match serde_json::from_slice::<SessionEntry>(trimmed) {
+                    Ok(entry) => {
+                        match entry {
+                            SessionEntry::Meta(m) => {
+                                meta.get_or_insert(m);
+                            }
+                            SessionEntry::Message { message, .. } => {
+                                active_messages.push(message);
+                            }
+                            SessionEntry::Compaction(rec) => {
+                                structural_version = structural_version.saturating_add(1);
+                                let rec = *rec;
+                                active_messages.clear();
+                                active_messages.push(rec.summary_message);
+                                active_messages.push(rec.ack_message);
+                                active_messages.extend(rec.kept_messages);
+                            }
+                            SessionEntry::Rewind { keep_messages, .. } => {
+                                structural_version = structural_version.saturating_add(1);
+                                active_messages.truncate(keep_messages);
+                            }
+                        }
+                        last_valid_end = offset;
+                        last_valid_had_newline = buf.ends_with(b"\n");
+                    }
+                    Err(err) => {
+                        pending_err = Some((line_no, err));
+                    }
+                }
+            }
+
+            drop(reader);
+
+            let Some(meta) = meta else {
+                if let Some((line_no, err)) = pending_err {
+                    return Err(err).with_context(|| {
+                        format!("解析会话文件第 {line_no} 行失败: {}", file_path.display())
+                    });
+                }
+                bail!("会话文件缺少元数据头: {}", file_path.display());
+            };
+
+            #[cfg(test)]
+            if let Some(hook) = after_read {
+                hook();
+            }
+
+            let mut needs_sync = false;
+            if let Some((bad_line, err)) = pending_err {
+                if !can_write {
+                    bail!(
+                        "会话文件只读，无法截断损坏末行（第 {bad_line} 行）: {} ({err})",
+                        file_path.display()
+                    );
+                }
+                tracing::warn!(
+                    "检测到会话文件损坏末行（第 {bad_line} 行），已忽略并截断修复: {} ({err})",
+                    file_path.display()
+                );
+                file.set_len(last_valid_end).with_context(|| {
+                    format!("截断会话文件损坏末行失败: {}", file_path.display())
+                })?;
+                needs_sync = true;
+            }
+
+            if last_valid_end > 0 && !last_valid_had_newline {
+                if !can_write {
+                    bail!("会话文件只读，无法补齐末尾换行: {}", file_path.display());
+                }
+                file.seek(SeekFrom::Start(last_valid_end))
+                    .with_context(|| format!("定位会话文件末尾失败: {}", file_path.display()))?;
+                file.write_all(b"\n")
+                    .with_context(|| format!("写入会话文件换行失败: {}", file_path.display()))?;
+                needs_sync = true;
+            }
+
+            if needs_sync {
+                file.sync_all().with_context(|| {
+                    format!("刷盘修复后的会话文件失败: {}", file_path.display())
+                })?;
+            }
+
+            Ok((meta, active_messages, structural_version))
+        })();
+
+        let _ = file.unlock();
+        let (meta, active_messages, structural_version) = result?;
 
         let store = Self {
             base_dir,
@@ -251,37 +357,48 @@ impl SessionStore {
     pub fn structural_version(&self) -> Result<u64> {
         let file = File::open(&self.file_path)
             .with_context(|| format!("打开会话文件失败: {}", self.file_path.display()))?;
-        let mut version: u64 = 0;
-        let mut pending_err: Option<(usize, serde_json::Error)> = None;
-        for (idx, line_res) in BufReader::new(file).lines().enumerate() {
-            let line_no = idx + 1;
-            let raw = line_res.with_context(|| {
-                format!(
-                    "读取会话文件第 {line_no} 行失败: {}",
-                    self.file_path.display()
-                )
-            })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some((prev_line, err)) = pending_err.take() {
-                return Err(err).with_context(|| {
-                    format!(
-                        "解析会话文件第 {prev_line} 行失败: {}",
-                        self.file_path.display()
-                    )
-                });
-            }
-            match serde_json::from_str::<SessionEntry>(trimmed) {
-                Ok(SessionEntry::Compaction(_) | SessionEntry::Rewind { .. }) => {
-                    version = version.saturating_add(1);
+        // 获取共享锁，避免 Windows 下与独占恢复/追加发生锁定冲突，并防止 Unix 读到并发修复中的拼接脏行
+        file.lock_shared()
+            .with_context(|| format!("获取会话文件共享锁失败: {}", self.file_path.display()))?;
+        let res = (|| -> Result<u64> {
+            let mut reader = BufReader::new(&file);
+            let mut buf: Vec<u8> = Vec::new();
+            let mut line_no = 0usize;
+            let mut version: u64 = 0;
+            let mut pending_err: Option<(usize, serde_json::Error)> = None;
+            loop {
+                buf.clear();
+                let bytes_read = reader
+                    .read_until(b'\n', &mut buf)
+                    .with_context(|| format!("读取会话文件失败: {}", self.file_path.display()))?;
+                if bytes_read == 0 {
+                    break;
                 }
-                Ok(SessionEntry::Meta(_) | SessionEntry::Message { .. }) => {}
-                Err(err) => pending_err = Some((line_no, err)),
+                line_no += 1;
+                let trimmed = buf.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((prev_line, err)) = pending_err.take() {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "解析会话文件第 {prev_line} 行失败: {}",
+                            self.file_path.display()
+                        )
+                    });
+                }
+                match serde_json::from_slice::<SessionEntry>(trimmed) {
+                    Ok(SessionEntry::Compaction(_) | SessionEntry::Rewind { .. }) => {
+                        version = version.saturating_add(1);
+                    }
+                    Ok(SessionEntry::Meta(_) | SessionEntry::Message { .. }) => {}
+                    Err(err) => pending_err = Some((line_no, err)),
+                }
             }
-        }
-        Ok(version)
+            Ok(version)
+        })();
+        let _ = file.unlock();
+        res
     }
 
     /// 查找最近更新的会话 ID（可选按工作目录过滤）
@@ -450,14 +567,21 @@ impl SessionStore {
 
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.file_path)
             .with_context(|| format!("打开会话文件失败: {}", self.file_path.display()))?;
-        file.write_all(line.as_bytes())
-            .with_context(|| format!("写入会话文件失败: {}", self.file_path.display()))?;
-        file.flush()
-            .with_context(|| format!("刷新会话文件失败: {}", self.file_path.display()))?;
-        Ok(())
+        file.lock()
+            .with_context(|| format!("获取会话文件互斥锁失败: {}", self.file_path.display()))?;
+        let res = (|| -> Result<()> {
+            file.write_all(line.as_bytes())
+                .with_context(|| format!("写入会话文件失败: {}", self.file_path.display()))?;
+            file.flush()
+                .with_context(|| format!("刷新会话文件失败: {}", self.file_path.display()))?;
+            Ok(())
+        })();
+        let _ = file.unlock();
+        res
     }
 }
 
@@ -468,92 +592,104 @@ struct IndexedSummary {
 
 fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
     let file = File::open(path).ok()?;
-    let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
+    // 与写/修复端共享同一把会话文件锁，防止并发恢复期间读取冲突或静默漏掉活跃会话
+    file.lock_shared().ok()?;
+    let res = (|| -> Option<IndexedSummary> {
+        let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
 
-    let mut meta: Option<SessionMeta> = None;
-    let mut updated_at_secs: u64 = 0;
-    let mut message_count: usize = 0;
-    // 与 active_messages 位置对齐的用户消息预览槽位；压缩摘要槽位为 None，避免污染预览
-    let mut active_previews: Vec<Option<String>> = Vec::new();
-    let mut fallback_preview: Option<String> = None;
-    let mut compaction_len: Option<usize> = None;
-    let mut pending_parse_failed = false;
+        let mut reader = BufReader::new(&file);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut meta: Option<SessionMeta> = None;
+        let mut updated_at_secs: u64 = 0;
+        let mut message_count: usize = 0;
+        // 与 active_messages 位置对齐的用户消息预览槽位；压缩摘要槽位为 None，避免污染预览
+        let mut active_previews: Vec<Option<String>> = Vec::new();
+        let mut fallback_preview: Option<String> = None;
+        let mut compaction_len: Option<usize> = None;
+        let mut pending_parse_failed = false;
 
-    for line_res in BufReader::new(file).lines() {
-        let raw = line_res.ok()?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // 仅容忍尾部半行截断；中间行损坏则忽略该损坏文件以免阻断会话列表
-        if pending_parse_failed {
-            return None;
-        }
-
-        match serde_json::from_str::<SessionEntry>(trimmed) {
-            Ok(SessionEntry::Meta(m)) => {
-                updated_at_secs = updated_at_secs.max(m.created_at_secs);
-                meta.get_or_insert(m);
+        loop {
+            buf.clear();
+            let bytes_read = reader.read_until(b'\n', &mut buf).ok()?;
+            if bytes_read == 0 {
+                break;
             }
-            Ok(SessionEntry::Message { message, ts }) => {
-                message_count += 1;
-                updated_at_secs = updated_at_secs.max(ts);
-                active_previews.push(message_preview(&message));
+            let trimmed = buf.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
             }
-            Ok(SessionEntry::Compaction(rec)) => {
-                updated_at_secs = updated_at_secs.max(rec.created_at_secs);
-                if fallback_preview.is_none() {
-                    fallback_preview = active_previews.iter().flatten().next().cloned();
+            // 仅容忍尾部半行截断（含 UTF-8 多字节中途截断）；中间行损坏则忽略该损坏文件以免阻断会话列表
+            if pending_parse_failed {
+                return None;
+            }
+
+            match serde_json::from_slice::<SessionEntry>(trimmed) {
+                Ok(SessionEntry::Meta(m)) => {
+                    updated_at_secs = updated_at_secs.max(m.created_at_secs);
+                    meta.get_or_insert(m);
                 }
-                // 仅为摘要和确认消息保留空槽位；kept_messages 按实际角色与内容保留预览
-                active_previews.clear();
-                active_previews.push(None);
-                active_previews.push(None);
-                for kept in &rec.kept_messages {
-                    active_previews.push(message_preview(kept));
+                Ok(SessionEntry::Message { message, ts }) => {
+                    message_count += 1;
+                    updated_at_secs = updated_at_secs.max(ts);
+                    active_previews.push(message_preview(&message));
                 }
-                compaction_len = Some(active_previews.len());
-            }
-            Ok(SessionEntry::Rewind {
-                keep_messages, ts, ..
-            }) => {
-                updated_at_secs = updated_at_secs.max(ts);
-                message_count = message_count.min(keep_messages);
-                active_previews.truncate(keep_messages);
-                if keep_messages == 0
-                    || compaction_len.is_some_and(|len| keep_messages < len)
-                {
-                    fallback_preview = None;
-                    compaction_len = None;
+                Ok(SessionEntry::Compaction(rec)) => {
+                    updated_at_secs = updated_at_secs.max(rec.created_at_secs);
+                    if fallback_preview.is_none() {
+                        fallback_preview = active_previews.iter().flatten().next().cloned();
+                    }
+                    // 仅为摘要和确认消息保留空槽位；kept_messages 按实际角色与内容保留预览
+                    active_previews.clear();
+                    active_previews.push(None);
+                    active_previews.push(None);
+                    for kept in &rec.kept_messages {
+                        active_previews.push(message_preview(kept));
+                    }
+                    compaction_len = Some(active_previews.len());
                 }
-            }
-            Err(_) => {
-                pending_parse_failed = true;
+                Ok(SessionEntry::Rewind {
+                    keep_messages, ts, ..
+                }) => {
+                    updated_at_secs = updated_at_secs.max(ts);
+                    message_count = message_count.min(keep_messages);
+                    active_previews.truncate(keep_messages);
+                    if keep_messages == 0
+                        || compaction_len.is_some_and(|len| keep_messages < len)
+                    {
+                        fallback_preview = None;
+                        compaction_len = None;
+                    }
+                }
+                Err(_) => {
+                    pending_parse_failed = true;
+                }
             }
         }
-    }
 
-    let meta = meta?;
-    let updated_at_secs = updated_at_secs.max(meta.created_at_secs);
-    let preview = active_previews
-        .into_iter()
-        .flatten()
-        .next()
-        .or(fallback_preview)
-        .unwrap_or_default();
+        let meta = meta?;
+        let updated_at_secs = updated_at_secs.max(meta.created_at_secs);
+        let preview = active_previews
+            .into_iter()
+            .flatten()
+            .next()
+            .or(fallback_preview)
+            .unwrap_or_default();
 
-    Some(IndexedSummary {
-        summary: SessionSummary {
-            session_id: meta.session_id,
-            work_dir: meta.work_dir,
-            model: meta.model,
-            created_at_secs: meta.created_at_secs,
-            updated_at_secs,
-            message_count,
-            preview,
-        },
-        mtime,
-    })
+        Some(IndexedSummary {
+            summary: SessionSummary {
+                session_id: meta.session_id,
+                work_dir: meta.work_dir,
+                model: meta.model,
+                created_at_secs: meta.created_at_secs,
+                updated_at_secs,
+                message_count,
+                preview,
+            },
+            mtime,
+        })
+    })();
+    let _ = file.unlock();
+    res
 }
 
 fn validate_session_id(session_id: &str) -> Result<()> {
@@ -1151,5 +1287,435 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn heals_torn_json_tail_and_allows_subsequent_appends() {
+        let dir = TestDir::new("torn_json_tail");
+        let work_dir = dir.path().join("repo");
+        let sid = "sess_torn_json".to_string();
+        let store = SessionStore::create(
+            dir.path().to_path_buf(),
+            sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let m1 = Message::user("原始消息");
+        store.append_message(&m1).unwrap();
+
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.file_path())
+            .unwrap();
+        f.write_all(br#"{"type":"message","message":{"role":"user","content":"half"#)
+            .unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let (repaired, _, loaded, version) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(version, 0);
+        assert_eq!(loaded.len(), 1);
+        assert_message_eq(&loaded[0], &m1);
+        assert!(fs::read(repaired.file_path()).unwrap().ends_with(b"\n"));
+
+        let m2 = assistant_msg("恢复后回复 1");
+        let m3 = Message::user("恢复后追问 2");
+        repaired.append_message(&m2).unwrap();
+        repaired.append_message(&m3).unwrap();
+
+        let (_, _, reloaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert_message_eq(&reloaded[0], &m1);
+        assert_message_eq(&reloaded[1], &m2);
+        assert_message_eq(&reloaded[2], &m3);
+
+        let summaries = SessionStore::list_sessions(dir.path(), None, 10).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].session_id, sid);
+        assert_eq!(summaries[0].message_count, 3);
+    }
+
+    #[test]
+    fn heals_torn_utf8_multibyte_tail_and_preserves_visibility_before_repair() {
+        let dir = TestDir::new("torn_utf8_tail");
+        let work_dir = dir.path().join("repo");
+        let sid = "sess_torn_utf8".to_string();
+        let store = SessionStore::create(
+            dir.path().to_path_buf(),
+            sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let m1 = Message::user("修复前可见消息");
+        store.append_message(&m1).unwrap();
+
+        let mut torn = br#"{"type":"message","message":{"role":"user","content":""#.to_vec();
+        torn.extend_from_slice(&"中文".as_bytes()[..2]);
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.file_path())
+            .unwrap();
+        f.write_all(&torn).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        // 修复前 list_sessions 与 structural_version 均须兼容 UTF-8 多字节半行截断
+        let before_repair = SessionStore::list_sessions(dir.path(), None, 10).unwrap();
+        assert_eq!(before_repair.len(), 1);
+        assert_eq!(before_repair[0].session_id, sid);
+        assert_eq!(before_repair[0].message_count, 1);
+        assert_eq!(before_repair[0].preview, "修复前可见消息");
+        assert_eq!(store.structural_version().unwrap(), 0);
+
+        // 经 open_existing_with_version 修复后连续追加两次
+        let (repaired, _, loaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_message_eq(&loaded[0], &m1);
+
+        let m2 = assistant_msg("修复后回复");
+        let m3 = Message::user("继续对话");
+        repaired.append_message(&m2).unwrap();
+        repaired.append_message(&m3).unwrap();
+
+        let (_, _, reloaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert_message_eq(&reloaded[0], &m1);
+        assert_message_eq(&reloaded[1], &m2);
+        assert_message_eq(&reloaded[2], &m3);
+
+        let after_repair = SessionStore::list_sessions(dir.path(), None, 10).unwrap();
+        assert_eq!(after_repair.len(), 1);
+        assert_eq!(after_repair[0].session_id, sid);
+        assert_eq!(after_repair[0].message_count, 3);
+    }
+
+    #[test]
+    fn appends_missing_trailing_newline_on_last_valid_entry() {
+        let dir = TestDir::new("missing_newline");
+        let work_dir = dir.path().join("repo");
+        let sid = "sess_no_nl".to_string();
+        let store = SessionStore::create(
+            dir.path().to_path_buf(),
+            sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let m1 = Message::user("无换行末行");
+        store.append_message(&m1).unwrap();
+
+        let mut bytes = fs::read(store.file_path()).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        fs::write(store.file_path(), &bytes).unwrap();
+
+        let (repaired, _, loaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_message_eq(&loaded[0], &m1);
+        assert!(fs::read(repaired.file_path()).unwrap().ends_with(b"\n"));
+
+        let m2 = assistant_msg("不粘连");
+        repaired.append_message(&m2).unwrap();
+        let (_, _, reloaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_message_eq(&reloaded[0], &m1);
+        assert_message_eq(&reloaded[1], &m2);
+    }
+
+    #[test]
+    fn rejects_middle_corrupt_line_and_missing_meta_without_mutating_file() {
+        let dir = TestDir::new("bad_mid_and_no_meta");
+        let work_dir = dir.path().join("repo");
+
+        let mid_sid = "sess_bad_mid".to_string();
+        let mid_store = SessionStore::create(
+            dir.path().to_path_buf(),
+            mid_sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let mut mid_file = OpenOptions::new()
+            .append(true)
+            .open(mid_store.file_path())
+            .unwrap();
+        mid_file.write_all(b"{corrupt_middle\n").unwrap();
+        mid_file.flush().unwrap();
+        drop(mid_file);
+        mid_store.append_message(&Message::user("后续合法行")).unwrap();
+        let mid_raw_before = fs::read(mid_store.file_path()).unwrap();
+
+        assert!(
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &mid_sid).is_err()
+        );
+        assert!(mid_store.structural_version().is_err());
+        assert_eq!(fs::read(mid_store.file_path()).unwrap(), mid_raw_before);
+        assert!(
+            SessionStore::list_sessions(dir.path(), None, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        let no_meta_sid = "sess_no_meta";
+        let no_meta_path = dir.path().join(format!("{no_meta_sid}.jsonl"));
+        let mut bad_bytes = br#"{"type":"message",""#.to_vec();
+        bad_bytes.extend_from_slice(&"中".as_bytes()[..2]);
+        fs::write(&no_meta_path, &bad_bytes).unwrap();
+
+        assert!(
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), no_meta_sid)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(&no_meta_path).unwrap(),
+            bad_bytes,
+            "无有效 Meta 头时不得改动磁盘文件"
+        );
+    }
+
+    #[test]
+    fn concurrent_recovery_and_append_are_serialized_without_losing_messages() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 场景 A：实例 A 读到损坏末行并持有锁期间，实例 B 的恢复 + 追加必须阻塞至 A 截断完成，不得丢失 B 的消息
+        let dir_a = TestDir::new("concurrent_recover_append");
+        let work_dir_a = dir_a.path().join("repo");
+        let sid_a = "sess_concurrent_ab".to_string();
+        let seed_a = SessionStore::create(
+            dir_a.path().to_path_buf(),
+            sid_a.clone(),
+            &work_dir_a,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let m1 = Message::user("历史消息");
+        let m2 = assistant_msg("实例 B 追加消息");
+        seed_a.append_message(&m1).unwrap();
+        let mut raw_a = OpenOptions::new()
+            .append(true)
+            .open(seed_a.file_path())
+            .unwrap();
+        raw_a
+            .write_all(br#"{"type":"message","message":{"role":"user","content":"torn"#)
+            .unwrap();
+        raw_a.flush().unwrap();
+        drop(raw_a);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (b_done_tx, b_done_rx) = mpsc::channel();
+        let base_a = dir_a.path().to_path_buf();
+        let sid_a_clone = sid_a.clone();
+        let m2_clone = m2.clone();
+        let base_a_for_a = base_a.clone();
+        let sid_a_for_a = sid_a.clone();
+        std::thread::scope(|s| {
+            let handle_a = s.spawn(move || {
+                let hook = || {
+                    entered_tx.send(()).unwrap();
+                    let finished_while_locked = b_done_rx
+                        .recv_timeout(Duration::from_millis(150))
+                        .is_ok();
+                    assert!(
+                        !finished_while_locked,
+                        "实例 B 的恢复与追加必须在实例 A 持有修复锁期间阻塞"
+                    );
+                };
+                SessionStore::open_existing_with_version_impl(
+                    base_a_for_a,
+                    &sid_a_for_a,
+                    Some(&hook),
+                )
+                .unwrap()
+            });
+
+            entered_rx.recv().unwrap();
+            let handle_b = s.spawn(|| {
+                let (store_b, _, loaded_b, _) =
+                    SessionStore::open_existing_with_version(base_a.clone(), &sid_a_clone).unwrap();
+                store_b.append_message(&m2_clone).unwrap();
+                let _ = b_done_tx.send(());
+                loaded_b
+            });
+
+            let (_, _, loaded_a, _) = handle_a.join().unwrap();
+            let loaded_b = handle_b.join().unwrap();
+            assert_eq!(loaded_a.len(), 1);
+            assert_message_eq(&loaded_a[0], &m1);
+            assert_eq!(loaded_b.len(), 1);
+            assert_message_eq(&loaded_b[0], &m1);
+        });
+
+        let (_, _, final_a, _) =
+            SessionStore::open_existing_with_version(dir_a.path().to_path_buf(), &sid_a).unwrap();
+        assert_eq!(final_a.len(), 2);
+        assert_message_eq(&final_a[0], &m1);
+        assert_message_eq(&final_a[1], &m2);
+        let sum_a = SessionStore::list_sessions(dir_a.path(), None, 10).unwrap();
+        assert_eq!(sum_a.len(), 1);
+        assert_eq!(sum_a[0].message_count, 2);
+
+        // 场景 B：实例 A 读到损坏末行并持有锁期间，实例 C 直接 append_message 必须阻塞至 A 截断完成后再追加
+        let dir_b = TestDir::new("concurrent_recover_direct_append");
+        let work_dir_b = dir_b.path().join("repo");
+        let sid_b = "sess_concurrent_ac".to_string();
+        let store_c = SessionStore::create(
+            dir_b.path().to_path_buf(),
+            sid_b.clone(),
+            &work_dir_b,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let m3 = Message::user("实例 C 直写消息");
+        store_c.append_message(&m1).unwrap();
+        let mut raw_b = OpenOptions::new()
+            .append(true)
+            .open(store_c.file_path())
+            .unwrap();
+        raw_b
+            .write_all(br#"{"type":"message","message":{"role":"user","content":"torn"#)
+            .unwrap();
+        raw_b.flush().unwrap();
+        drop(raw_b);
+
+        let (entered_c_tx, entered_c_rx) = mpsc::channel();
+        let (c_done_tx, c_done_rx) = mpsc::channel();
+        let base_b_for_a = dir_b.path().to_path_buf();
+        let sid_b_for_a = sid_b.clone();
+        std::thread::scope(|s| {
+            let handle_a = s.spawn(move || {
+                let hook = || {
+                    entered_c_tx.send(()).unwrap();
+                    let finished_while_locked = c_done_rx
+                        .recv_timeout(Duration::from_millis(150))
+                        .is_ok();
+                    assert!(
+                        !finished_while_locked,
+                        "实例 C 的 append_message 必须在实例 A 持有修复锁期间阻塞，防止新消息被旧偏移截断"
+                    );
+                };
+                SessionStore::open_existing_with_version_impl(
+                    base_b_for_a,
+                    &sid_b_for_a,
+                    Some(&hook),
+                )
+                .unwrap()
+            });
+
+            entered_c_rx.recv().unwrap();
+            let handle_c = s.spawn(|| {
+                store_c.append_message(&m3).unwrap();
+                let _ = c_done_tx.send(());
+            });
+
+            handle_a.join().unwrap();
+            handle_c.join().unwrap();
+        });
+
+        let (_, _, final_b, _) =
+            SessionStore::open_existing_with_version(dir_b.path().to_path_buf(), &sid_b).unwrap();
+        assert_eq!(final_b.len(), 2);
+        assert_message_eq(&final_b[0], &m1);
+        assert_message_eq(&final_b[1], &m3);
+        assert!(fs::read(store_c.file_path()).unwrap().ends_with(b"\n"));
+        let sum_b = SessionStore::list_sessions(dir_b.path(), None, 10).unwrap();
+        assert_eq!(sum_b.len(), 1);
+        assert_eq!(sum_b[0].message_count, 2);
+    }
+
+    #[test]
+    fn concurrent_summary_and_structural_version_wait_for_exclusive_repair_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TestDir::new("concurrent_readers_shared_lock");
+        let work_dir = dir.path().join("repo");
+        let sid = "sess_readers_lock".to_string();
+        let store = SessionStore::create(
+            dir.path().to_path_buf(),
+            sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        store
+            .append_compaction(&CompactionRecord {
+                summary_message: Message::user("【压缩摘要】"),
+                ack_message: assistant_msg("明白"),
+                kept_messages: vec![Message::user("保留问题")],
+                read_files: Vec::new(),
+                modified_files: Vec::new(),
+                created_at_secs: now_unix_secs(),
+            })
+            .unwrap();
+        let mut raw = OpenOptions::new()
+            .append(true)
+            .open(store.file_path())
+            .unwrap();
+        raw.write_all(br#"{"type":"message","message":{"role":"user","content":"torn"#)
+            .unwrap();
+        raw.flush().unwrap();
+        drop(raw);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (ver_done_tx, ver_done_rx) = mpsc::channel();
+        let (list_done_tx, list_done_rx) = mpsc::channel();
+        let base_for_a = dir.path().to_path_buf();
+        let sid_for_a = sid.clone();
+        let base_for_list = dir.path().to_path_buf();
+        let (observed_version, observed_summaries) = std::thread::scope(|s| {
+            let handle_a = s.spawn(move || {
+                let hook = || {
+                    entered_tx.send(()).unwrap();
+                    assert!(
+                        ver_done_rx
+                            .recv_timeout(Duration::from_millis(150))
+                            .is_err(),
+                        "structural_version 必须在独占修复锁释放前阻塞等待共享锁"
+                    );
+                    assert!(
+                        list_done_rx
+                            .recv_timeout(Duration::from_millis(50))
+                            .is_err(),
+                        "list_sessions 必须在独占修复锁释放前阻塞等待共享锁"
+                    );
+                };
+                SessionStore::open_existing_with_version_impl(
+                    base_for_a,
+                    &sid_for_a,
+                    Some(&hook),
+                )
+                .unwrap()
+            });
+
+            entered_rx.recv().unwrap();
+            let handle_ver = s.spawn(|| {
+                let ver = store.structural_version().unwrap();
+                let _ = ver_done_tx.send(());
+                ver
+            });
+            let handle_list = s.spawn(move || {
+                let summaries = SessionStore::list_sessions(&base_for_list, None, 10).unwrap();
+                let _ = list_done_tx.send(());
+                summaries
+            });
+
+            let (_, _, _, repair_ver) = handle_a.join().unwrap();
+            assert_eq!(repair_ver, 1);
+            (handle_ver.join().unwrap(), handle_list.join().unwrap())
+        });
+
+        assert_eq!(observed_version, 1);
+        assert_eq!(observed_summaries.len(), 1);
+        assert_eq!(observed_summaries[0].session_id, sid);
+        assert_eq!(observed_summaries[0].preview, "保留问题");
+        assert!(fs::read(store.file_path()).unwrap().ends_with(b"\n"));
     }
 }

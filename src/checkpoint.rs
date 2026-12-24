@@ -91,8 +91,34 @@ pub struct RewindReport {
     pub unchanged_count: usize,
 }
 
-/// 内存 stat 缓存条目：`(mtime_nanos, len, sha256)`
-type StatCacheEntry = (i128, u64, String);
+/// 内存 stat 缓存条目：常规捕获用于跳过未变更文件的重复流式哈希
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatCacheEntry {
+    mtime_nanos: i128,
+    len: u64,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(unix)]
+    ctime_nanos: i128,
+    sha256: String,
+}
+
+impl StatCacheEntry {
+    fn matches_metadata(&self, mtime_nanos: i128, len: u64, metadata: &fs::Metadata) -> bool {
+        if self.mtime_nanos != mtime_nanos || self.len != len {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.dev_ino != metadata_dev_ino(metadata)
+            || self.ctime_nanos != metadata_ctime_nanos(metadata)
+        {
+            return false;
+        }
+        #[cfg(not(unix))]
+        let _ = metadata;
+        true
+    }
+}
 
 #[cfg(test)]
 type PostPreRewindHook = Box<dyn FnOnce(&Path)>;
@@ -680,11 +706,18 @@ impl CheckpointStore {
         message_index: usize,
         rewind_ctx: Option<&RewindScanContext<'_>>,
     ) -> Result<(CheckpointSummary, ScanOutput)> {
+        let empty_cache = HashMap::new();
+        // PreRewind 强制绕过 stat 缓存执行实盘 SHA-256，防止同刻度等长修改或保时间戳替换导致回滚误判 unchanged
+        let active_cache = if trigger == CheckpointTrigger::PreRewind || rewind_ctx.is_some() {
+            &empty_cache
+        } else {
+            &self.stat_cache
+        };
         let scan = scan_workspace(
             &self.work_dir,
             &self.store_dir,
             &self.blobs_dir,
-            &self.stat_cache,
+            active_cache,
             rewind_ctx,
         )?;
 
@@ -1042,7 +1075,18 @@ fn scan_workspace(
             if let (FileEntryState::Present { sha256, len, .. }, Some(mtime)) =
                 (&state, version.as_ref().and_then(|v| v.mtime_nanos))
             {
-                next_cache.insert(abs_path.to_path_buf(), (mtime, *len, sha256.clone()));
+                next_cache.insert(
+                    abs_path.to_path_buf(),
+                    StatCacheEntry {
+                        mtime_nanos: mtime,
+                        len: *len,
+                        #[cfg(unix)]
+                        dev_ino: metadata_dev_ino(&metadata),
+                        #[cfg(unix)]
+                        ctime_nanos: metadata_ctime_nanos(&metadata),
+                        sha256: sha256.clone(),
+                    },
+                );
             }
             if let Some(ver) = version {
                 versions.insert(rel_key.clone(), ver);
@@ -1292,20 +1336,19 @@ fn snapshot_single_file(
     let dev_ino = metadata_dev_ino(metadata);
 
     if let Some(mtime) = mtime_nanos
-        && let Some((cached_mtime, cached_len, cached_sha)) = stat_cache.get(abs_path)
-        && *cached_mtime == mtime
-        && *cached_len == len
-        && blobs_dir.join(cached_sha).is_file()
+        && let Some(cached) = stat_cache.get(abs_path)
+        && cached.matches_metadata(mtime, len, metadata)
+        && blobs_dir.join(&cached.sha256).is_file()
     {
         let state = FileEntryState::Present {
-            sha256: cached_sha.clone(),
+            sha256: cached.sha256.clone(),
             len,
             executable,
         };
         let version = FileVersion {
             len,
             mtime_nanos,
-            sha256: cached_sha.clone(),
+            sha256: cached.sha256.clone(),
             executable,
             #[cfg(unix)]
             dev_ino,
@@ -2079,6 +2122,12 @@ fn is_executable(_metadata: &fs::Metadata) -> bool {
 fn metadata_dev_ino(metadata: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
+}
+
+#[cfg(unix)]
+fn metadata_ctime_nanos(metadata: &fs::Metadata) -> i128 {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.ctime() as i128) * 1_000_000_000 + (metadata.ctime_nsec() as i128)
 }
 
 #[cfg(unix)]
@@ -3501,6 +3550,143 @@ mod tests {
         let lines: Vec<&str> = raw_valid.lines().collect();
         fs::write(&bad_mid, format!("{}\n{{broken\n{}\n", lines[0], lines[1])).unwrap();
         assert!(load_index_jsonl_unlocked(&bad_mid).is_err());
+    }
+
+    #[test]
+    fn pre_rewind_bypasses_stat_cache_for_same_mtime_same_len_in_place_edit() {
+        let root = TestDir::new("pre_rewind_same_mtime");
+        let work = root.path().join("ws");
+        let store_dir = root.path().join("store");
+        fs::create_dir_all(&work).unwrap();
+        let target = work.join("target.txt");
+        let untouched = work.join("untouched.txt");
+        fs::write(&target, "orig-v1!").unwrap();
+        fs::write(&untouched, "stay-put").unwrap();
+        let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+
+        let mut store = CheckpointStore::open(work.clone(), store_dir).unwrap();
+        let cp1 = store
+            .capture(CheckpointTrigger::Manual, "baseline", 0)
+            .unwrap();
+        assert_eq!(store.last_capture_hashed_files, 2);
+        assert_eq!(store.last_capture_cache_hits, 0);
+
+        // 常规捕获对未变更文件应继续命中缓存
+        store
+            .capture(CheckpointTrigger::TurnPreEdit, "unchanged", 1)
+            .unwrap();
+        assert_eq!(store.last_capture_cache_hits, 2);
+        assert_eq!(store.last_capture_hashed_files, 0);
+
+        // 显式触发 PreRewind 也必须完全绕过 stat 缓存
+        store
+            .capture(CheckpointTrigger::PreRewind, "direct-pre-rewind", 1)
+            .unwrap();
+        assert_eq!(store.last_capture_cache_hits, 0);
+        assert_eq!(store.last_capture_hashed_files, 2);
+
+        // 同长度原地修改并回写相同 mtime
+        let mut f = OpenOptions::new().write(true).open(&target).unwrap();
+        f.write_all(b"edit-v2!").unwrap();
+        f.flush().unwrap();
+        f.set_modified(orig_mtime).unwrap();
+        drop(f);
+
+        // 模拟粗粒度时钟碰撞：令 stat_cache 中条目与篡改后文件的全部 stat 字段完全一致但指向旧 sha256
+        let tampered_meta = fs::metadata(&target).unwrap();
+        let old_sha = match store.get(&cp1.id).unwrap().files.get("target.txt").unwrap() {
+            FileEntryState::Present { sha256, .. } => sha256.clone(),
+            _ => unreachable!(),
+        };
+        store.stat_cache.insert(
+            target.clone(),
+            StatCacheEntry {
+                mtime_nanos: metadata_mtime_nanos(&tampered_meta).unwrap(),
+                len: tampered_meta.len(),
+                #[cfg(unix)]
+                dev_ino: metadata_dev_ino(&tampered_meta),
+                #[cfg(unix)]
+                ctime_nanos: metadata_ctime_nanos(&tampered_meta),
+                sha256: old_sha,
+            },
+        );
+
+        let report = store.rewind_files(&cp1.id).unwrap();
+        assert_eq!(
+            store.last_capture_cache_hits, 0,
+            "PreRewind 必须绕过 stat_cache 实盘哈希"
+        );
+        assert_eq!(store.last_capture_hashed_files, 2);
+        assert_eq!(report.restored_files, vec!["target.txt".to_string()]);
+        assert_eq!(report.unchanged_count, 1);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "orig-v1!");
+
+        // 通过 PreRewind 保护快照可撤销还原至修改后的真实内容
+        let safety_id = report.safety_checkpoint_id.unwrap();
+        store.rewind_files(&safety_id).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "edit-v2!");
+        assert_eq!(fs::read_to_string(&untouched).unwrap(), "stay-put");
+    }
+
+    #[test]
+    fn stat_cache_invalidates_on_preserve_mtime_replace_and_rewind_restores() {
+        let root = TestDir::new("preserve_mtime_replace");
+        let work = root.path().join("ws");
+        let store_dir = root.path().join("store");
+        fs::create_dir_all(&work).unwrap();
+        let target = work.join("config.rs");
+        let untouched = work.join("keep.rs");
+        fs::write(&target, "const V: u32 = 1;").unwrap();
+        fs::write(&untouched, "const K: u32 = 0;").unwrap();
+        let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+
+        let mut store = CheckpointStore::open(work.clone(), store_dir).unwrap();
+        let cp1 = store
+            .capture(CheckpointTrigger::Manual, "baseline", 0)
+            .unwrap();
+        assert_eq!(store.last_capture_hashed_files, 2);
+
+        // 模拟 cp -p / tar / 原子替换回写相同 mtime 的新 inode 等长文件
+        let staging = work.join(".staging_tmp");
+        let mut tmp = File::create(&staging).unwrap();
+        tmp.write_all(b"const V: u32 = 9;").unwrap();
+        tmp.flush().unwrap();
+        tmp.set_modified(orig_mtime).unwrap();
+        drop(tmp);
+        fs::rename(&staging, &target).unwrap();
+
+        // 常规捕获应精准失效被替换文件并继续命中未改动文件缓存（仅 Unix 具备 dev_ino/ctime_nanos 失效依据）
+        let cp2 = store
+            .capture(CheckpointTrigger::TurnPreEdit, "after-replace", 1)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(store.last_capture_cache_hits, 1);
+            assert_eq!(store.last_capture_hashed_files, 1);
+            let sha1 = match store.get(&cp1.id).unwrap().files.get("config.rs").unwrap() {
+                FileEntryState::Present { sha256, .. } => sha256.clone(),
+                _ => unreachable!(),
+            };
+            let sha2 = match store.get(&cp2.id).unwrap().files.get("config.rs").unwrap() {
+                FileEntryState::Present { sha256, .. } => sha256.clone(),
+                _ => unreachable!(),
+            };
+            assert_ne!(sha1, sha2, "保时间戳替换新 inode 必须重新哈希");
+        }
+        #[cfg(not(unix))]
+        let _ = cp2;
+
+        // 回滚必须恢复原始内容，且 PreRewind 快照可撤销回替换后的内容
+        let report = store.rewind_files(&cp1.id).unwrap();
+        assert_eq!(store.last_capture_cache_hits, 0);
+        assert_eq!(report.restored_files, vec!["config.rs".to_string()]);
+        assert_eq!(report.unchanged_count, 1);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "const V: u32 = 1;");
+
+        let safety_id = report.safety_checkpoint_id.unwrap();
+        store.rewind_files(&safety_id).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "const V: u32 = 9;");
+        assert_eq!(fs::read_to_string(&untouched).unwrap(), "const K: u32 = 0;");
     }
 
     #[cfg(unix)]
