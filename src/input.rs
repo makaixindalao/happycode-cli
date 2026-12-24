@@ -10,17 +10,19 @@ use rustyline::error::ReadlineError;
 use rustyline::highlight::{CmdKind, Highlighter};
 use rustyline::hint::{Hint, Hinter};
 use rustyline::history::{DefaultHistory, SearchDirection};
-use rustyline::validate::{ValidationContext, ValidationResult, Validator};
+use rustyline::line_buffer::LineBuffer;
+use rustyline::validate::Validator;
 use rustyline::{
-    Cmd, ColorMode, CompletionType, ConditionalEventHandler, Config, Context, Editor, Event,
-    EventContext, EventHandler, Helper, KeyCode, KeyEvent, Modifiers, Movement, RepeatCount,
+    At, Changeset, Cmd, ColorMode, CompletionType, ConditionalEventHandler, Config, Context,
+    Editor, Event, EventContext, EventHandler, Helper, KeyCode, KeyEvent, Modifiers, Movement,
+    RepeatCount, Word,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +51,7 @@ pub struct InputBox {
     editor: Editor<InputHelper, DefaultHistory>,
     exit_guard: ExitGuard,
     open_editor: EditorTrigger,
+    pending_move: SharedCursorMove,
     menu: SharedMenu,
     file_menu: SharedFileMenu,
     file_index: SharedFileIndex,
@@ -64,6 +67,7 @@ impl InputBox {
     ) -> rustyline::Result<Self> {
         let exit_guard = ExitGuard::default();
         let open_editor = EditorTrigger::default();
+        let pending_move = SharedCursorMove::default();
         let menu = SharedMenu::new(commands);
         let file_menu = SharedFileMenu::default();
         let file_index = SharedFileIndex::lazy_cwd();
@@ -81,6 +85,7 @@ impl InputBox {
             footer: None,
             exit_guard: exit_guard.clone(),
             open_editor: open_editor.clone(),
+            pending_move: pending_move.clone(),
             menu: menu.clone(),
             file_menu: file_menu.clone(),
             file_index: file_index.clone(),
@@ -114,14 +119,44 @@ impl InputBox {
             EventHandler::Conditional(Box::new(EnterKey {
                 menu: menu.clone(),
                 file_menu: file_menu.clone(),
+                file_index: file_index.clone(),
             })),
         );
+        // 含 `@` 或 `@path` 菜单打开时，光标移动后强制刷新 Hint，避免菜单状态滞后
+        for (key, kind) in [
+            (KeyEvent(KeyCode::Left, Modifiers::NONE), CursorMove::Backward),
+            (KeyEvent::ctrl('B'), CursorMove::Backward),
+            (KeyEvent(KeyCode::Right, Modifiers::NONE), CursorMove::Forward),
+            (KeyEvent::ctrl('F'), CursorMove::Forward),
+            (KeyEvent(KeyCode::Home, Modifiers::NONE), CursorMove::Home),
+            (KeyEvent::ctrl('A'), CursorMove::Home),
+            (KeyEvent(KeyCode::End, Modifiers::NONE), CursorMove::End),
+            (KeyEvent::ctrl('E'), CursorMove::End),
+            (KeyEvent::alt('b'), CursorMove::PrevWord),
+            (KeyEvent::alt('B'), CursorMove::PrevWord),
+            (KeyEvent(KeyCode::Left, Modifiers::ALT), CursorMove::PrevWord),
+            (KeyEvent(KeyCode::Left, Modifiers::CTRL), CursorMove::PrevWord),
+            (KeyEvent::alt('f'), CursorMove::NextWord),
+            (KeyEvent::alt('F'), CursorMove::NextWord),
+            (KeyEvent(KeyCode::Right, Modifiers::ALT), CursorMove::NextWord),
+            (KeyEvent(KeyCode::Right, Modifiers::CTRL), CursorMove::NextWord),
+        ] {
+            editor.bind_sequence(
+                key,
+                EventHandler::Conditional(Box::new(CursorMoveKey {
+                    file_menu: file_menu.clone(),
+                    pending_move: pending_move.clone(),
+                    kind,
+                })),
+            );
+        }
         for (code, down) in [(KeyCode::Up, false), (KeyCode::Down, true)] {
             editor.bind_sequence(
                 KeyEvent(code, Modifiers::NONE),
                 EventHandler::Conditional(Box::new(MenuKey {
                     menu: menu.clone(),
                     file_menu: file_menu.clone(),
+                    file_index: file_index.clone(),
                     down,
                 })),
             );
@@ -132,6 +167,7 @@ impl InputBox {
             EventHandler::Conditional(Box::new(ModeToggle {
                 menu: menu.clone(),
                 file_menu: file_menu.clone(),
+                file_index: file_index.clone(),
                 mode: mode.clone(),
                 exit_guard: exit_guard.clone(),
                 allow_menu_complete: true,
@@ -147,6 +183,7 @@ impl InputBox {
                 EventHandler::Conditional(Box::new(ModeToggle {
                     menu: menu.clone(),
                     file_menu: file_menu.clone(),
+                    file_index: file_index.clone(),
                     mode: mode.clone(),
                     exit_guard: exit_guard.clone(),
                     allow_menu_complete: false,
@@ -157,6 +194,7 @@ impl InputBox {
             editor,
             exit_guard,
             open_editor,
+            pending_move,
             menu,
             file_menu,
             file_index,
@@ -191,21 +229,18 @@ impl InputBox {
         loop {
             self.exit_guard.disarm();
             self.open_editor.clear();
+            self.pending_move.clear();
+            self.file_menu.lock().close();
 
-            // 输出不是终端时没有宽度可言，退化为普通提示符
-            let Some((cols, rows)) = self.editor.dimensions() else {
-                let result = self
-                    .editor
-                    .readline_with_initial(PROMPT, current_draft.split());
-                if self.open_editor.take() {
-                    if let Ok(line) = result {
-                        let edited = edit_in_external_editor(&line).unwrap_or(line);
-                        current_draft = Draft::from(edited);
-                        continue;
-                    }
-                    return result;
-                }
-                return result;
+            // stdin 非终端或输出不支持窗口尺寸时走直接读取：正确消费行尾反斜杠续行且 EOF 不丢弃末行
+            let dims = self.editor.dimensions();
+            let Some((cols, rows)) = dims.filter(|_| io::stdin().is_terminal()) else {
+                let prompt = dims.is_none().then_some(PROMPT);
+                return read_direct_with_continuations(
+                    &mut io::stdin().lock(),
+                    io::stdout(),
+                    prompt,
+                );
             };
             let (cols, rows) = (usize::from(cols), usize::from(rows));
             let max_rows = rows.saturating_sub(RESERVED_ROWS).min(MENU_MAX_ROWS);
@@ -372,15 +407,56 @@ pub(crate) fn ends_with_continuation(input: &str) -> bool {
     backslashes % 2 == 1
 }
 
-/// 在光标位于行尾且存在反斜杠续行时，立即把续行反斜杠替换为换行符
+/// 在光标位于行尾且存在反斜杠续行时，交由 `Cmd::Complete` 调用 `LineBuffer::replace`
+/// 以确保光标同步推进到换行符之后
 fn apply_continuation(line: &str, pos: usize) -> Option<Cmd> {
     if pos == line.len() && ends_with_continuation(line) {
-        Some(Cmd::Replace(
-            Movement::BackwardChar(1),
-            Some("\n".to_string()),
-        ))
+        Some(Cmd::Complete)
     } else {
         None
+    }
+}
+
+/// 非 TTY / 哑终端直接读取：仅在确实读到下一行时才消费行尾续行反斜杠，EOF 时保留已读末行
+fn read_direct_with_continuations(
+    reader: &mut impl BufRead,
+    mut writer: impl Write,
+    prompt: Option<&str>,
+) -> rustyline::Result<String> {
+    if let Some(prompt) = prompt {
+        writer.write_all(prompt.as_bytes())?;
+        writer.flush()?;
+    }
+    let mut out = String::new();
+    let mut line = String::new();
+    let mut has_line = false;
+    let mut pending_continuation = false;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return if has_line {
+                Ok(out)
+            } else {
+                Err(ReadlineError::Eof)
+            };
+        }
+        if pending_continuation {
+            out.pop();
+            out.push('\n');
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        has_line = true;
+        out.push_str(&line);
+        if ends_with_continuation(&line) {
+            pending_continuation = true;
+            continue;
+        }
+        return Ok(out);
     }
 }
 
@@ -399,6 +475,13 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+fn init_temp_file(path: PathBuf, write_fn: impl FnOnce() -> io::Result<()>) -> io::Result<TempFileGuard> {
+    // 先接管临时文件清理守卫，确保 write_all / flush 失败时同样删除已创建文件
+    let guard = TempFileGuard(path);
+    write_fn()?;
+    Ok(guard)
 }
 
 fn create_editor_temp_file(initial: &str) -> io::Result<TempFileGuard> {
@@ -420,9 +503,10 @@ fn create_editor_temp_file(initial: &str) -> io::Result<TempFileGuard> {
         }
         match opts.open(&path) {
             Ok(mut file) => {
-                file.write_all(initial.as_bytes())?;
-                file.flush()?;
-                return Ok(TempFileGuard(path));
+                return init_temp_file(path, || {
+                    file.write_all(initial.as_bytes())?;
+                    file.flush()
+                });
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -866,10 +950,16 @@ struct FileMenu {
     at_start: usize,
     matches: Vec<String>,
     selected: usize,
+    /// 记录最近一次由历史翻阅在行尾展示的行，避免 ↑↓ 翻阅时误抢方向键
+    recalled_line: Option<String>,
 }
 
 impl FileMenu {
-    fn close(&mut self) {
+    fn is_open(&self) -> bool {
+        !self.matches.is_empty()
+    }
+
+    fn close_keeping_recall(&mut self) {
         self.line.clear();
         self.pos = 0;
         self.at_start = 0;
@@ -877,13 +967,18 @@ impl FileMenu {
         self.selected = 0;
     }
 
-    fn update(&mut self, line: &str, pos: usize, recalled: bool, index: &SharedFileIndex) {
-        if recalled || self.max_rows == 0 {
-            self.close();
+    fn close(&mut self) {
+        self.close_keeping_recall();
+        self.recalled_line = None;
+    }
+
+    fn sync(&mut self, line: &str, pos: usize, index: &SharedFileIndex) {
+        if self.max_rows == 0 {
+            self.close_keeping_recall();
             return;
         }
         let Some((at_start, query)) = at_token(line, pos) else {
-            self.close();
+            self.close_keeping_recall();
             return;
         };
         let (version, results) = index.search(query, MAX_FILE_MATCHES);
@@ -900,6 +995,36 @@ impl FileMenu {
                 self.selected = 0;
             }
         }
+    }
+
+    /// 供按键处理器依据实时 `(line, pos)` 同步候选状态（覆盖未经过 `hint()` 的光标移动）
+    fn sync_for_cursor(
+        &mut self,
+        line: &str,
+        pos: usize,
+        index: &SharedFileIndex,
+    ) -> Option<(usize, &str)> {
+        if pos == line.len() && self.recalled_line.as_deref() == Some(line) {
+            self.close_keeping_recall();
+            return None;
+        }
+        self.recalled_line = None;
+        self.sync(line, pos, index);
+        self.current(line, pos)
+    }
+
+    fn update(&mut self, line: &str, pos: usize, recalled: bool, index: &SharedFileIndex) {
+        if self.max_rows == 0 || (recalled && pos == line.len()) {
+            if recalled && pos == line.len() {
+                self.recalled_line = Some(line.to_string());
+            } else {
+                self.recalled_line = None;
+            }
+            self.close_keeping_recall();
+            return;
+        }
+        self.recalled_line = None;
+        self.sync(line, pos, index);
     }
 
     fn current(&self, line: &str, pos: usize) -> Option<(usize, &str)> {
@@ -1080,10 +1205,102 @@ impl SharedMenu {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorMove {
+    Backward,
+    Forward,
+    Home,
+    End,
+    PrevWord,
+    NextWord,
+}
+
+impl CursorMove {
+    fn reverse(self) -> Self {
+        match self {
+            Self::Backward => Self::Forward,
+            Self::Forward => Self::Backward,
+            Self::PrevWord => Self::NextWord,
+            Self::NextWord => Self::PrevWord,
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCursorMove {
+    Queued(CursorMove, RepeatCount),
+    Applying(CursorMove, RepeatCount),
+}
+
+/// 经由 `Cmd::Complete -> Completer::update -> refresh_line` 执行光标移动并同步刷新 `@path` 菜单
+#[derive(Clone, Default)]
+struct SharedCursorMove(Arc<Mutex<Option<PendingCursorMove>>>);
+
+impl SharedCursorMove {
+    fn queue(&self, kind: CursorMove, n: RepeatCount) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(PendingCursorMove::Queued(kind, n));
+    }
+
+    fn prepare_complete(&self) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(PendingCursorMove::Queued(kind, n)) = *guard {
+            *guard = Some(PendingCursorMove::Applying(kind, n));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_for_apply(&self) -> Option<(CursorMove, RepeatCount)> {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match *guard {
+            Some(PendingCursorMove::Applying(kind, n)) => {
+                *guard = None;
+                Some((kind, n))
+            }
+            _ => None,
+        }
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+struct CursorMoveKey {
+    file_menu: SharedFileMenu,
+    pending_move: SharedCursorMove,
+    kind: CursorMove,
+}
+
+impl CursorMoveKey {
+    fn on_move(&self, line: &str, n: RepeatCount, positive: bool) -> Option<Cmd> {
+        if !line.contains('@') && !self.file_menu.lock().is_open() {
+            return None;
+        }
+        let kind = if positive {
+            self.kind
+        } else {
+            self.kind.reverse()
+        };
+        self.pending_move.queue(kind, n);
+        Some(Cmd::Complete)
+    }
+}
+
+impl ConditionalEventHandler for CursorMoveKey {
+    fn handle(&self, _: &Event, n: RepeatCount, positive: bool, ctx: &EventContext) -> Option<Cmd> {
+        self.on_move(ctx.line(), n, positive)
+    }
+}
+
 /// 菜单打开时由 ↑↓ 移动选中项，否则保持默认的历史翻阅/多行移动
 struct MenuKey {
     menu: SharedMenu,
     file_menu: SharedFileMenu,
+    file_index: SharedFileIndex,
     down: bool,
 }
 
@@ -1097,7 +1314,7 @@ impl ConditionalEventHandler for MenuKey {
             }
         }
         let mut file_menu = self.file_menu.lock();
-        file_menu.current(ctx.line(), ctx.pos())?;
+        file_menu.sync_for_cursor(ctx.line(), ctx.pos(), &self.file_index)?;
         file_menu.step(self.down);
         Some(Cmd::Repaint)
     }
@@ -1107,6 +1324,7 @@ impl ConditionalEventHandler for MenuKey {
 struct EnterKey {
     menu: SharedMenu,
     file_menu: SharedFileMenu,
+    file_index: SharedFileIndex,
 }
 
 impl EnterKey {
@@ -1114,7 +1332,12 @@ impl EnterKey {
         if self.menu.lock().current(line).is_some() {
             return None;
         }
-        if self.file_menu.lock().current(line, pos).is_some() {
+        if self
+            .file_menu
+            .lock()
+            .sync_for_cursor(line, pos, &self.file_index)
+            .is_some()
+        {
             return Some(Cmd::Complete);
         }
         apply_continuation(line, pos)
@@ -1155,6 +1378,7 @@ impl SharedMode {
 struct ModeToggle {
     menu: SharedMenu,
     file_menu: SharedFileMenu,
+    file_index: SharedFileIndex,
     mode: SharedMode,
     exit_guard: ExitGuard,
     allow_menu_complete: bool,
@@ -1166,7 +1390,12 @@ impl ModeToggle {
             if pos == line.len() && self.menu.lock().current(line).is_some() {
                 return None;
             }
-            if self.file_menu.lock().current(line, pos).is_some() {
+            if self
+                .file_menu
+                .lock()
+                .sync_for_cursor(line, pos, &self.file_index)
+                .is_some()
+            {
                 return None;
             }
         }
@@ -1206,6 +1435,7 @@ struct InputHelper {
     footer: Option<Footer>,
     exit_guard: ExitGuard,
     open_editor: EditorTrigger,
+    pending_move: SharedCursorMove,
     menu: SharedMenu,
     file_menu: SharedFileMenu,
     file_index: SharedFileIndex,
@@ -1270,26 +1500,77 @@ impl Hinter for InputHelper {
 impl Completer for InputHelper {
     type Candidate = String;
 
-    /// Tab / Enter 补全为菜单选中的 `/` 命令或 `@path` 相对路径，并补一个空格以便继续输入
+    /// 统一处理光标移动重绘、`/` 命令补全、`@path` 相对路径补全与行尾反斜杠续行替换
     fn complete(
         &self,
         line: &str,
         pos: usize,
         _ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<String>)> {
-        {
+        if self.pending_move.prepare_complete() {
+            return Ok((pos, vec![String::new()]));
+        }
+        let cmd_open = {
             let menu = self.menu.lock();
             if pos == line.len()
                 && let Some(item) = menu.current(line)
             {
                 return Ok((0, vec![format!("{} ", item.command)]));
             }
+            menu.current(line).is_some()
+        };
+        if !cmd_open {
+            let mut file_menu = self.file_menu.lock();
+            if let Some((at_start, path)) =
+                file_menu.sync_for_cursor(line, pos, &self.file_index)
+            {
+                return Ok((at_start, vec![format!("@{path} ")]));
+            }
         }
-        let file_menu = self.file_menu.lock();
-        if let Some((at_start, path)) = file_menu.current(line, pos) {
-            return Ok((at_start, vec![format!("@{path} ")]));
+        if pos == line.len() && ends_with_continuation(line) {
+            return Ok((pos - 1, vec!["\n".to_string()]));
         }
         Ok((0, Vec::new()))
+    }
+
+    fn update(&self, line: &mut LineBuffer, start: usize, elected: &str, cl: &mut Changeset) {
+        self.apply_update(line, start, elected, cl);
+    }
+}
+
+impl InputHelper {
+    fn apply_update(
+        &self,
+        line: &mut LineBuffer,
+        start: usize,
+        elected: &str,
+        cl: &mut impl rustyline::line_buffer::ChangeListener,
+    ) {
+        if let Some((kind, n)) = self.pending_move.take_for_apply() {
+            match kind {
+                CursorMove::Backward => {
+                    line.move_backward(n);
+                }
+                CursorMove::Forward => {
+                    line.move_forward(n);
+                }
+                CursorMove::Home => {
+                    line.move_home();
+                }
+                CursorMove::End => {
+                    line.move_end();
+                }
+                CursorMove::PrevWord => {
+                    line.move_to_prev_word(Word::Emacs, n);
+                }
+                CursorMove::NextWord => {
+                    line.move_to_next_word(At::AfterEnd, Word::Emacs, n);
+                }
+            }
+            return;
+        }
+        let end = line.pos();
+        line.replace(start..end, elected, cl);
     }
 }
 
@@ -1321,15 +1602,9 @@ impl Highlighter for InputHelper {
     }
 }
 
-impl Validator for InputHelper {
-    fn validate(&self, ctx: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
-        if ends_with_continuation(ctx.input()) {
-            Ok(ValidationResult::Incomplete)
-        } else {
-            Ok(ValidationResult::Valid(None))
-        }
-    }
-}
+// 非 TTY 直接读取已由 `read_direct_with_continuations` 处理续行与 EOF；
+// 交互式行尾反斜杠续行由 `EnterKey` + `Cmd::Complete` 精确替换并推进光标
+impl Validator for InputHelper {}
 
 impl Helper for InputHelper {}
 
@@ -1638,6 +1913,7 @@ mod tests {
             }),
             exit_guard,
             open_editor: EditorTrigger::default(),
+            pending_move: SharedCursorMove::default(),
             menu: SharedMenu(Arc::new(Mutex::new(menu))),
             file_menu: SharedFileMenu(Arc::new(Mutex::new(FileMenu {
                 max_rows: 10,
@@ -1648,6 +1924,18 @@ mod tests {
             submitted: Cell::new(false),
             use_color: false,
         }
+    }
+
+    struct DummyListener;
+
+    impl rustyline::line_buffer::DeleteListener for DummyListener {
+        fn delete(&mut self, _: usize, _: &str, _: rustyline::line_buffer::Direction) {}
+    }
+
+    impl rustyline::line_buffer::ChangeListener for DummyListener {
+        fn insert_char(&mut self, _: usize, _: char) {}
+        fn insert_str(&mut self, _: usize, _: &str) {}
+        fn replace(&mut self, _: usize, _: &str, _: &str) {}
     }
 
     impl SharedFileIndex {
@@ -1699,6 +1987,7 @@ mod tests {
         let tab = ModeToggle {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
+            file_index: helper.file_index.clone(),
             mode: helper.mode.clone(),
             exit_guard: exit_guard.clone(),
             allow_menu_complete: true,
@@ -1706,6 +1995,7 @@ mod tests {
         let shift_tab = ModeToggle {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
+            file_index: helper.file_index.clone(),
             mode: helper.mode.clone(),
             exit_guard: exit_guard.clone(),
             allow_menu_complete: false,
@@ -1882,10 +2172,12 @@ mod tests {
         let enter = EnterKey {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
+            file_index: helper.file_index.clone(),
         };
         let tab = ModeToggle {
             menu: helper.menu.clone(),
             file_menu: helper.file_menu.clone(),
+            file_index: helper.file_index.clone(),
             mode: helper.mode.clone(),
             exit_guard: helper.exit_guard.clone(),
             allow_menu_complete: true,
@@ -1942,23 +2234,161 @@ mod tests {
         assert!(!ends_with_continuation("line1 \\\\"));
         assert!(!ends_with_continuation("line1"));
 
+        let helper = helper(ExitGuard::default(), Menu::default());
         let enter = EnterKey {
-            menu: SharedMenu::new(Vec::new()),
-            file_menu: SharedFileMenu::default(),
+            menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
+            file_index: helper.file_index.clone(),
         };
-        assert_eq!(
-            enter.on_enter("first\\", 6),
-            Some(Cmd::Replace(
-                Movement::BackwardChar(1),
-                Some("\n".to_string())
-            ))
-        );
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        // 交互式续行通过 Cmd::Complete + LineBuffer::replace 推进光标至换行符之后
+        assert_eq!(enter.on_enter("first\\", 6), Some(Cmd::Complete));
         assert_eq!(enter.on_enter("first\\\\", 7), None);
         assert_eq!(enter.on_enter("first\\", 3), None);
+
+        let mut buf = LineBuffer::with_capacity(64);
+        let mut listener = DummyListener;
+        buf.update("first\\", 6, &mut listener);
+        let (start, cands) = helper.complete(buf.as_str(), buf.pos(), &ctx).unwrap();
+        assert_eq!((start, cands.as_slice()), (5, &["\n".to_string()][..]));
+        helper.apply_update(&mut buf, start, &cands[0], &mut listener);
+        assert_eq!((buf.as_str(), buf.pos()), ("first\n", 6));
+        for ch in "second".chars() {
+            buf.insert(ch, 1, &mut listener);
+        }
+        assert_eq!((buf.as_str(), buf.pos()), ("first\nsecond", 12));
+
+        // 三个反斜杠续行只消费末尾一个
+        buf.update("first\\\\\\", 8, &mut listener);
+        let (start, cands) = helper.complete(buf.as_str(), buf.pos(), &ctx).unwrap();
+        helper.apply_update(&mut buf, start, &cands[0], &mut listener);
+        assert_eq!((buf.as_str(), buf.pos()), ("first\\\\\n", 8));
 
         assert_eq!(normalize_edited_text("a", "a\nb\n".to_string()), "a\nb");
         assert_eq!(normalize_edited_text("a", "a\r\nb\r\n\r\n".to_string()), "a\nb\n");
         assert_eq!(normalize_edited_text("", "\n".to_string()), "");
+    }
+
+    #[test]
+    fn cursor_movement_refreshes_at_menu_and_prevents_stale_actions() {
+        let dir = make_temp_dir("cursor_move");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/agent.rs"), "").unwrap();
+        fs::write(dir.join("src/agents.rs"), "").unwrap();
+
+        let mut helper = helper(ExitGuard::default(), menu_with(10));
+        helper.file_index = SharedFileIndex::from_index(FileIndex::new(&dir));
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let enter = EnterKey {
+            menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
+            file_index: helper.file_index.clone(),
+        };
+        let tab = ModeToggle {
+            menu: helper.menu.clone(),
+            file_menu: helper.file_menu.clone(),
+            file_index: helper.file_index.clone(),
+            mode: helper.mode.clone(),
+            exit_guard: helper.exit_guard.clone(),
+            allow_menu_complete: true,
+        };
+        let move_left = CursorMoveKey {
+            file_menu: helper.file_menu.clone(),
+            pending_move: helper.pending_move.clone(),
+            kind: CursorMove::Backward,
+        };
+
+        // 输入「检查 @ag 」后左移到 g 后方（不经 hint()），Tab/Enter/菜单均应立即感知新词元
+        let mut buf = LineBuffer::with_capacity(64);
+        let mut listener = DummyListener;
+        let line = "检查 @ag ";
+        buf.update(line, line.len(), &mut listener);
+        let _ = helper.hint(buf.as_str(), buf.pos(), &ctx);
+        assert!(!helper.file_menu.lock().is_open());
+
+        assert_eq!(move_left.on_move(buf.as_str(), 1, true), Some(Cmd::Complete));
+        let (start, cands) = helper.complete(buf.as_str(), buf.pos(), &ctx).unwrap();
+        helper.apply_update(&mut buf, start, &cands[0], &mut listener);
+        assert_eq!(buf.pos(), 10);
+        // 即使未重新调用 hint()，Tab 与 Enter 也会按实时光标位置同步候选
+        assert_eq!(tab.on_toggle(buf.as_str(), buf.pos()), None);
+        assert_eq!(helper.mode.get(), AgentMode::Build);
+        assert_eq!(enter.on_enter(buf.as_str(), buf.pos()), Some(Cmd::Complete));
+        assert!(helper.hint(buf.as_str(), buf.pos(), &ctx).unwrap().0.contains("❯ @src/agent.rs"));
+
+        // 未经 hint() 直接移出 @ 词元到行首，残留菜单不会误拦截 Tab 或 Enter
+        assert_eq!(tab.on_toggle(buf.as_str(), 0), Some(Cmd::Repaint));
+        assert_eq!(helper.mode.get(), AgentMode::Plan);
+        assert_eq!(enter.on_enter(buf.as_str(), 0), None);
+        assert!(!helper.file_menu.lock().is_open());
+
+        // 无 @ 且菜单关闭时不介入默认光标移动
+        assert_eq!(move_left.on_move("plain text", 1, true), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn direct_reader_consumes_continuations_and_preserves_eof_line() {
+        let mut out = Vec::new();
+        let mut cur = io::Cursor::new(b"first\\\nsecond\n".as_slice());
+        assert_eq!(
+            read_direct_with_continuations(&mut cur, &mut out, Some("> ")).unwrap(),
+            "first\nsecond"
+        );
+        assert_eq!(out, b"> ");
+
+        let mut cur = io::Cursor::new(b"a\\\r\nb\\\nc\n".as_slice());
+        assert_eq!(
+            read_direct_with_continuations(&mut cur, io::sink(), None).unwrap(),
+            "a\nb\nc"
+        );
+
+        let mut cur = io::Cursor::new(b"first\\\\\n".as_slice());
+        assert_eq!(
+            read_direct_with_continuations(&mut cur, io::sink(), None).unwrap(),
+            "first\\\\"
+        );
+
+        // 末行以反斜杠结尾且立即 EOF 时不丢弃内容
+        let mut cur = io::Cursor::new(b"first\\".as_slice());
+        assert_eq!(
+            read_direct_with_continuations(&mut cur, io::sink(), None).unwrap(),
+            "first\\"
+        );
+
+        let mut cur = io::Cursor::new(b"first\\\n".as_slice());
+        assert_eq!(
+            read_direct_with_continuations(&mut cur, io::sink(), None).unwrap(),
+            "first\\"
+        );
+
+        let mut cur = io::Cursor::new(b"".as_slice());
+        assert!(matches!(
+            read_direct_with_continuations(&mut cur, io::sink(), None),
+            Err(ReadlineError::Eof)
+        ));
+
+        let mut cur = io::Cursor::new(b"\n".as_slice());
+        assert_eq!(
+            read_direct_with_continuations(&mut cur, io::sink(), None).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_on_write_error() {
+        let dir = make_temp_dir("temp_cleanup");
+        let path = dir.join("draft.md");
+        fs::write(&path, "partial").unwrap();
+        let res = init_temp_file(path.clone(), || Err(io::Error::other("disk full")));
+        assert!(res.is_err());
+        assert!(!path.exists(), "写入失败后临时文件应被清理");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
