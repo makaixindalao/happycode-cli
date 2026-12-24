@@ -1228,8 +1228,17 @@ struct ParsedShell {
     has_unsafe_syntax: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    None,
+    Single,
+    Double,
+    AnsiC,
+}
+
 /// 轻量级 Shell 命令拆分器：按顶层 `&&` / `||` / `;` / `|` / `&` / `\n` 拆分，
-/// 并标记可能绕过前缀白名单的未引用重定向与命令替换（`$(...)`、`` `...` ``、`>`、`<(`）。
+/// 正确跟踪普通单引号 `'...'`、双引号 `"..."` 与 Bash ANSI-C 引号 `$'...'`，
+/// 并标记可能绕过前缀白名单的未闭合引号、未引用重定向与命令替换（`$(...)`、`` `...` ``、`>`、`<(`）。
 fn parse_shell_command(command: &str) -> ParsedShell {
     let chars: Vec<char> = command.chars().collect();
     let len = chars.len();
@@ -1237,70 +1246,129 @@ fn parse_shell_command(command: &str) -> ParsedShell {
     let mut current = String::new();
     let mut has_unsafe_syntax = false;
 
-    let mut in_single = false;
-    let mut in_double = false;
+    let mut quote_state = QuoteState::None;
+    let mut at_word_start = true;
     let mut i = 0;
 
     while i < len {
         let ch = chars[i];
 
-        if in_single {
-            current.push(ch);
-            if ch == '\'' {
-                in_single = false;
+        match quote_state {
+            QuoteState::Single => {
+                current.push(ch);
+                if ch == '\'' {
+                    quote_state = QuoteState::None;
+                    at_word_start = false;
+                }
+                i += 1;
+                continue;
             }
-            i += 1;
-            continue;
+            QuoteState::AnsiC => {
+                if ch == '\\' && i + 1 < len {
+                    current.push(ch);
+                    current.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                current.push(ch);
+                if ch == '\'' {
+                    quote_state = QuoteState::None;
+                    at_word_start = false;
+                }
+                i += 1;
+                continue;
+            }
+            QuoteState::Double => {
+                if ch == '\\' && i + 1 < len {
+                    current.push(ch);
+                    current.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                // 双引号内依然会触发命令替换 $(...) 和反引号
+                if (ch == '$' && i + 1 < len && chars[i + 1] == '(') || ch == '`' {
+                    has_unsafe_syntax = true;
+                }
+                current.push(ch);
+                if ch == '"' {
+                    quote_state = QuoteState::None;
+                    at_word_start = false;
+                }
+                i += 1;
+                continue;
+            }
+            QuoteState::None => {}
         }
 
         if ch == '\\' && i + 1 < len {
+            let next = chars[i + 1];
             current.push(ch);
-            current.push(chars[i + 1]);
+            current.push(next);
+            // POSIX/Bash 行续行 `\` + `\n` 保持词首状态，其余转义序列均视为词内字符
+            if next != '\n' {
+                at_word_start = false;
+            }
             i += 2;
             continue;
         }
 
-        if in_double {
-            // 双引号内依然会触发命令替换 $(...) 和反引号
-            if (ch == '$' && i + 1 < len && chars[i + 1] == '(') || ch == '`' {
-                has_unsafe_syntax = true;
-            }
-            current.push(ch);
-            if ch == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-
         match ch {
+            '#' if at_word_start => {
+                // POSIX/Bash 词首注释持续到行尾，不消费 `\n` 也不改变引号状态
+                while i < len && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            ' ' | '\t' => {
+                current.push(ch);
+                at_word_start = true;
+                i += 1;
+            }
+            '$' if i + 1 < len && chars[i + 1] == '\'' => {
+                quote_state = QuoteState::AnsiC;
+                at_word_start = false;
+                current.push('$');
+                current.push('\'');
+                i += 2;
+            }
             '\'' => {
-                in_single = true;
+                quote_state = QuoteState::Single;
+                at_word_start = false;
                 current.push(ch);
                 i += 1;
             }
             '"' => {
-                in_double = true;
+                quote_state = QuoteState::Double;
+                at_word_start = false;
                 current.push(ch);
                 i += 1;
             }
             '`' => {
                 has_unsafe_syntax = true;
+                at_word_start = false;
                 current.push(ch);
                 i += 1;
             }
             '$' if i + 1 < len && chars[i + 1] == '(' => {
                 has_unsafe_syntax = true;
+                at_word_start = false;
                 current.push(ch);
                 i += 1;
             }
             '(' => {
                 has_unsafe_syntax = true;
+                at_word_start = true;
+                current.push(ch);
+                i += 1;
+            }
+            ')' => {
+                at_word_start = true;
                 current.push(ch);
                 i += 1;
             }
             '<' if i + 1 < len && chars[i + 1] == '(' => {
                 has_unsafe_syntax = true;
+                at_word_start = false;
                 current.push(ch);
                 i += 1;
             }
@@ -1308,15 +1376,18 @@ fn parse_shell_command(command: &str) -> ParsedShell {
                 if !is_benign_redirect(&chars, i) {
                     has_unsafe_syntax = true;
                 }
+                at_word_start = false;
                 current.push(ch);
                 i += 1;
             }
             ';' | '\n' => {
                 push_subcommand(&mut subcommands, &mut current);
+                at_word_start = true;
                 i += 1;
             }
             '|' => {
                 push_subcommand(&mut subcommands, &mut current);
+                at_word_start = true;
                 if i + 1 < len && chars[i + 1] == '|' {
                     i += 2;
                 } else {
@@ -1326,26 +1397,35 @@ fn parse_shell_command(command: &str) -> ParsedShell {
             '&' => {
                 if i + 1 < len && chars[i + 1] == '&' {
                     push_subcommand(&mut subcommands, &mut current);
+                    at_word_start = true;
                     i += 2;
                 } else if i + 1 < len && chars[i + 1] == '>' {
                     has_unsafe_syntax = true;
+                    at_word_start = false;
                     current.push('&');
                     current.push('>');
                     i += 2;
                 } else if i > 0 && chars[i - 1] == '>' {
                     // 如 2>&1 中的 `&` 不是后台分隔符
+                    at_word_start = false;
                     current.push(ch);
                     i += 1;
                 } else {
                     push_subcommand(&mut subcommands, &mut current);
+                    at_word_start = true;
                     i += 1;
                 }
             }
             _ => {
                 current.push(ch);
+                at_word_start = false;
                 i += 1;
             }
         }
+    }
+
+    if quote_state != QuoteState::None {
+        has_unsafe_syntax = true;
     }
 
     push_subcommand(&mut subcommands, &mut current);
@@ -1355,15 +1435,24 @@ fn parse_shell_command(command: &str) -> ParsedShell {
     }
 }
 
+fn is_redirect_token_boundary(after: &str) -> bool {
+    after.is_empty()
+        || after.starts_with(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
+}
+
 /// 识别无文件写入风险的常见流合并/丢弃重定向：`2>&1`、`>&2`、`>/dev/null`
 fn is_benign_redirect(chars: &[char], gt_idx: usize) -> bool {
     let rest: String = chars[gt_idx + 1..].iter().collect();
-    let trimmed = rest.trim_start();
-    if trimmed.starts_with("&1") || trimmed.starts_with("&2") {
+    if let Some(after) = rest
+        .strip_prefix("&1")
+        .or_else(|| rest.strip_prefix("&2"))
+        && is_redirect_token_boundary(after)
+    {
         return true;
     }
+    let trimmed = rest.trim_start();
     if let Some(after) = trimmed.strip_prefix("/dev/null")
-        && (after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&')))
+        && is_redirect_token_boundary(after)
     {
         return true;
     }
@@ -2270,5 +2359,301 @@ mod tests {
             PermissionAction::Deny
         );
         assert!(engine.is_tool_totally_denied(AgentMode::Plan, "spawn_subagent"));
+    }
+
+    #[test]
+    fn ansi_c_quotes_and_unclosed_quotes_prevent_shell_bypass() {
+        let escaped_close = parse_shell_command("git status $'\\'' ; rm -rf / #'");
+        assert_eq!(
+            escaped_close.subcommands,
+            vec!["git status $'\\''", "rm -rf /"]
+        );
+        // 末尾 `#'` 位于词首，按 POSIX/Bash 注释跳过至行尾，不产生未闭合单引号误报
+        assert!(!escaped_close.has_unsafe_syntax);
+
+        let escaped_backslash = parse_shell_command("git status $'\\\\' ; rm -rf /");
+        assert_eq!(
+            escaped_backslash.subcommands,
+            vec!["git status $'\\\\'", "rm -rf /"]
+        );
+        assert!(!escaped_backslash.has_unsafe_syntax);
+
+        let escaped_inner = parse_shell_command("git status $'a\\'b' && rm -rf /");
+        assert_eq!(
+            escaped_inner.subcommands,
+            vec!["git status $'a\\'b'", "rm -rf /"]
+        );
+        assert!(!escaped_inner.has_unsafe_syntax);
+
+        // 普通单引号无反斜杠转义：'\' 结束单引号，后续 ; rm -rf / 仍作为独立子命令拆分
+        let plain_single = parse_shell_command("git status '\\' ; rm -rf /");
+        assert_eq!(
+            plain_single.subcommands,
+            vec!["git status '\\'", "rm -rf /"]
+        );
+        assert!(!plain_single.has_unsafe_syntax);
+
+        // 双引号内保留 $( 与反引号检测
+        let double_subst = parse_shell_command("git status \"$(id)\"");
+        assert!(double_subst.has_unsafe_syntax);
+        let double_tick = parse_shell_command("git status \"`id`\"");
+        assert!(double_tick.has_unsafe_syntax);
+
+        // 未闭合引号（ANSI-C / 单引号 / 双引号）一律置 has_unsafe_syntax = true
+        for unclosed in [
+            "git status $'foo",
+            "git status $'foo\\",
+            "git status 'foo",
+            "git status \"foo",
+        ] {
+            let parsed = parse_shell_command(unclosed);
+            assert!(
+                parsed.has_unsafe_syntax,
+                "未闭合引号应置 has_unsafe_syntax = true: {unclosed}"
+            );
+        }
+
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "rm *" = "deny"
+
+            [permission.plan.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "#,
+        )
+        .unwrap();
+        let mut engine = PermissionEngine::new(parsed.permission);
+        engine.grant_session(AgentMode::Build, "bash", "git status *");
+
+        // deny 规则、Plan 模式与会话白名单均能拦截 ANSI-C 引号注入
+        for bypass in [
+            "git status $'\\'' ; rm -rf / #'",
+            "git status $'\\\\' ; rm -rf /",
+            "git status $'a\\'b' && rm -rf /",
+        ] {
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", bypass),
+                PermissionAction::Deny,
+                "Build deny 应拦截: {bypass}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Plan, "bash", bypass),
+                PermissionAction::Ask,
+                "Plan 前缀白名单不应放行: {bypass}"
+            );
+        }
+
+        // 未闭合引号不能靠前缀白名单或会话白名单自动放行
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "bash", "git status $'foo"),
+            PermissionAction::Ask
+        );
+        assert_eq!(
+            engine.evaluate(AgentMode::Plan, "bash", "git status $'foo"),
+            PermissionAction::Ask
+        );
+
+        // 仅有会话白名单（无 rm deny）时同样拦截拆分后的未知子命令
+        let ask_only: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "#,
+        )
+        .unwrap();
+        let mut session_engine = PermissionEngine::new(ask_only.permission);
+        session_engine.grant_session(AgentMode::Build, "bash", "git status *");
+        assert_eq!(
+            session_engine.evaluate(AgentMode::Build, "bash", "git status $'\\'' ; rm -rf / #'"),
+            PermissionAction::Ask
+        );
+        assert_eq!(
+            session_engine.evaluate(AgentMode::Build, "bash", "git status $'foo"),
+            PermissionAction::Ask
+        );
+        assert_eq!(
+            session_engine.evaluate(AgentMode::Build, "bash", "git status -sb"),
+            PermissionAction::Allow
+        );
+    }
+
+    #[test]
+    fn word_start_comments_do_not_swallow_newlines_or_bypass_policies() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "rm *" = "deny"
+
+            [permission.plan.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "#,
+        )
+        .unwrap();
+        let mut engine = PermissionEngine::new(parsed.permission);
+        engine.grant_session(AgentMode::Build, "bash", "git status *");
+
+        // 多行注释中包含成对或单个引号（' / " / $'），均必须按换行拆分为独立子命令
+        for comment_bypass in [
+            "git status # '\nrm -rf / # '",
+            "git status # '\nrm -rf /",
+            "git status # \"\nrm -rf / # \"",
+            "git status # $'\nrm -rf / # '",
+        ] {
+            let parsed_cmd = parse_shell_command(comment_bypass);
+            assert_eq!(
+                parsed_cmd.subcommands,
+                vec!["git status", "rm -rf /"],
+                "注释中引号不应吞掉换行: {comment_bypass:?}"
+            );
+            assert!(
+                !parsed_cmd.has_unsafe_syntax,
+                "注释中引号不应误置 has_unsafe_syntax: {comment_bypass:?}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", comment_bypass),
+                PermissionAction::Deny,
+                "Build deny 应拦截注释换行注入: {comment_bypass:?}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Plan, "bash", comment_bypass),
+                PermissionAction::Ask,
+                "Plan 前缀白名单不应放行注释换行注入: {comment_bypass:?}"
+            );
+        }
+
+        // 默认 Build 策略（无 * = ask，仅 rm * = deny）同样必须拦截单引号注释换行
+        let default_build_deny: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "rm *" = "deny"
+            "#,
+        )
+        .unwrap();
+        let default_engine = PermissionEngine::new(default_build_deny.permission);
+        assert_eq!(
+            default_engine.evaluate(AgentMode::Build, "bash", "git status # '\nrm -rf /"),
+            PermissionAction::Deny
+        );
+
+        // 仅会话白名单（无 rm deny）时同样拦截拆分后的 rm -rf /
+        let ask_only: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "#,
+        )
+        .unwrap();
+        let mut session_engine = PermissionEngine::new(ask_only.permission);
+        session_engine.grant_session(AgentMode::Build, "bash", "git status *");
+        assert_eq!(
+            session_engine.evaluate(AgentMode::Build, "bash", "git status # '\nrm -rf / # '"),
+            PermissionAction::Ask
+        );
+
+        // 合法单行注释含撇号不再误报未闭合引号
+        let single_line = parse_shell_command("git status # don't check");
+        assert_eq!(single_line.subcommands, vec!["git status"]);
+        assert!(!single_line.has_unsafe_syntax);
+        assert_eq!(
+            engine.evaluate(AgentMode::Build, "bash", "git status # don't check"),
+            PermissionAction::Allow
+        );
+
+        // 词中 `#`、转义 `\$#`、转义空格 `\ #` 均不开启注释，引号语义保持原样
+        let mid_word = parse_shell_command("git status foo#'bar'");
+        assert_eq!(mid_word.subcommands, vec!["git status foo#'bar'"]);
+        assert!(!mid_word.has_unsafe_syntax);
+
+        let mid_word_unclosed = parse_shell_command("git status foo#'; rm -rf /");
+        assert!(mid_word_unclosed.has_unsafe_syntax);
+        assert_eq!(
+            mid_word_unclosed.subcommands,
+            vec!["git status foo#'; rm -rf /"]
+        );
+
+        let escaped_dollar_hash = parse_shell_command("git status \\$# 'a;b'");
+        assert_eq!(
+            escaped_dollar_hash.subcommands,
+            vec!["git status \\$# 'a;b'"]
+        );
+        assert!(!escaped_dollar_hash.has_unsafe_syntax);
+
+        let escaped_space_hash = parse_shell_command("git status \\ # 'a;b'");
+        assert_eq!(
+            escaped_space_hash.subcommands,
+            vec!["git status \\ # 'a;b'"]
+        );
+        assert!(!escaped_space_hash.has_unsafe_syntax);
+
+        // 行续行 `\` + `\n` 保持词首状态
+        let continued_blank = parse_shell_command("git status \\\n# 'comment");
+        assert_eq!(continued_blank.subcommands, vec!["git status \\"]);
+        assert!(!continued_blank.has_unsafe_syntax);
+
+        let continued_mid_word = parse_shell_command("git status a\\\n# 'comment");
+        assert!(continued_mid_word.has_unsafe_syntax);
+    }
+
+    #[test]
+    fn benign_redirect_enforces_adjacent_ampersand_and_token_boundaries() {
+        let parsed: Wrapper = toml::from_str(
+            r#"
+            [permission.bash]
+            "*" = "ask"
+            "git status *" = "allow"
+            "head *" = "allow"
+            "#,
+        )
+        .unwrap();
+        let engine = PermissionEngine::new(parsed.permission);
+
+        for suspicious in [
+            "git status >&1.rs",
+            "git status 2>&1foo",
+            "git status >&2_out",
+            "git status >&1\"x\"",
+            "git status >&1'x'",
+            "git status >&1-",
+            "git status > &1",
+            "git status >/dev/null.rs",
+        ] {
+            assert!(
+                parse_shell_command(suspicious).has_unsafe_syntax,
+                "可疑重定向应标记 has_unsafe_syntax = true: {suspicious}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", suspicious),
+                PermissionAction::Ask,
+                "可疑重定向不应被前缀白名单放行: {suspicious}"
+            );
+        }
+
+        for benign in [
+            "git status 2>&1",
+            "git status >&2",
+            "git status 2>&1 | head -n 5",
+            "git status >/dev/null",
+            "git status > /dev/null",
+            "git status >/dev/null | head -n 5",
+            "git status 2>&1; git status",
+            "git status 2>&1&&git status",
+        ] {
+            assert!(
+                !parse_shell_command(benign).has_unsafe_syntax,
+                "正常流重定向不应标记 has_unsafe_syntax: {benign}"
+            );
+            assert_eq!(
+                engine.evaluate(AgentMode::Build, "bash", benign),
+                PermissionAction::Allow,
+                "正常流重定向应允许通过前缀白名单: {benign}"
+            );
+        }
     }
 }
