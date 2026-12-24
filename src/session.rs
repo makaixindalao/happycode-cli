@@ -180,18 +180,30 @@ impl SessionStore {
         let file = File::open(&file_path)
             .with_context(|| format!("打开会话文件失败: {}", file_path.display()))?;
 
+        let mut reader = BufReader::new(file);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut line_no = 0usize;
+        let mut offset = 0u64;
+        let mut last_valid_end = 0u64;
+        let mut last_valid_had_newline = true;
         let mut meta: Option<SessionMeta> = None;
         let mut active_messages: Vec<Message> = Vec::new();
         let mut structural_version: u64 = 0;
-        // 仅当解析失败的行是文件最后一条非空行（例如进程崩溃导致的半行截断）时允许优雅忽略
+        // 按字节读取并仅容忍最后一条非空行的损坏/截断（含 UTF-8 多字节字符中途截断）
         let mut pending_err: Option<(usize, serde_json::Error)> = None;
 
-        for (idx, line_res) in BufReader::new(file).lines().enumerate() {
-            let line_no = idx + 1;
-            let raw = line_res.with_context(|| {
-                format!("读取会话文件第 {line_no} 行失败: {}", file_path.display())
-            })?;
-            let trimmed = raw.trim();
+        loop {
+            buf.clear();
+            let bytes_read = reader
+                .read_until(b'\n', &mut buf)
+                .with_context(|| format!("读取会话文件失败: {}", file_path.display()))?;
+            if bytes_read == 0 {
+                break;
+            }
+            line_no += 1;
+            offset += bytes_read as u64;
+
+            let trimmed = buf.trim_ascii();
             if trimmed.is_empty() {
                 continue;
             }
@@ -205,30 +217,38 @@ impl SessionStore {
                 });
             }
 
-            match serde_json::from_str::<SessionEntry>(trimmed) {
-                Ok(SessionEntry::Meta(m)) => {
-                    meta.get_or_insert(m);
-                }
-                Ok(SessionEntry::Message { message, .. }) => {
-                    active_messages.push(message);
-                }
-                Ok(SessionEntry::Compaction(rec)) => {
-                    structural_version = structural_version.saturating_add(1);
-                    let rec = *rec;
-                    active_messages.clear();
-                    active_messages.push(rec.summary_message);
-                    active_messages.push(rec.ack_message);
-                    active_messages.extend(rec.kept_messages);
-                }
-                Ok(SessionEntry::Rewind { keep_messages, .. }) => {
-                    structural_version = structural_version.saturating_add(1);
-                    active_messages.truncate(keep_messages);
+            match serde_json::from_slice::<SessionEntry>(trimmed) {
+                Ok(entry) => {
+                    match entry {
+                        SessionEntry::Meta(m) => {
+                            meta.get_or_insert(m);
+                        }
+                        SessionEntry::Message { message, .. } => {
+                            active_messages.push(message);
+                        }
+                        SessionEntry::Compaction(rec) => {
+                            structural_version = structural_version.saturating_add(1);
+                            let rec = *rec;
+                            active_messages.clear();
+                            active_messages.push(rec.summary_message);
+                            active_messages.push(rec.ack_message);
+                            active_messages.extend(rec.kept_messages);
+                        }
+                        SessionEntry::Rewind { keep_messages, .. } => {
+                            structural_version = structural_version.saturating_add(1);
+                            active_messages.truncate(keep_messages);
+                        }
+                    }
+                    last_valid_end = offset;
+                    last_valid_had_newline = buf.ends_with(b"\n");
                 }
                 Err(err) => {
                     pending_err = Some((line_no, err));
                 }
             }
         }
+
+        drop(reader);
 
         let Some(meta) = meta else {
             if let Some((line_no, err)) = pending_err {
@@ -238,6 +258,32 @@ impl SessionStore {
             }
             bail!("会话文件缺少元数据头: {}", file_path.display());
         };
+
+        if let Some((bad_line, err)) = pending_err {
+            tracing::warn!(
+                "检测到会话文件损坏末行（第 {bad_line} 行），已忽略并截断修复: {} ({err})",
+                file_path.display()
+            );
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&file_path)
+                .with_context(|| format!("修复会话文件失败: {}", file_path.display()))?;
+            file.set_len(last_valid_end)
+                .with_context(|| format!("截断会话文件损坏末行失败: {}", file_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("刷盘修复后的会话文件失败: {}", file_path.display()))?;
+        }
+
+        if last_valid_end > 0 && !last_valid_had_newline {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&file_path)
+                .with_context(|| format!("补齐会话文件换行失败: {}", file_path.display()))?;
+            file.write_all(b"\n")
+                .with_context(|| format!("写入会话文件换行失败: {}", file_path.display()))?;
+            file.sync_all()
+                .with_context(|| format!("刷盘会话文件失败: {}", file_path.display()))?;
+        }
 
         let store = Self {
             base_dir,
@@ -251,17 +297,21 @@ impl SessionStore {
     pub fn structural_version(&self) -> Result<u64> {
         let file = File::open(&self.file_path)
             .with_context(|| format!("打开会话文件失败: {}", self.file_path.display()))?;
+        let mut reader = BufReader::new(file);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut line_no = 0usize;
         let mut version: u64 = 0;
         let mut pending_err: Option<(usize, serde_json::Error)> = None;
-        for (idx, line_res) in BufReader::new(file).lines().enumerate() {
-            let line_no = idx + 1;
-            let raw = line_res.with_context(|| {
-                format!(
-                    "读取会话文件第 {line_no} 行失败: {}",
-                    self.file_path.display()
-                )
-            })?;
-            let trimmed = raw.trim();
+        loop {
+            buf.clear();
+            let bytes_read = reader
+                .read_until(b'\n', &mut buf)
+                .with_context(|| format!("读取会话文件失败: {}", self.file_path.display()))?;
+            if bytes_read == 0 {
+                break;
+            }
+            line_no += 1;
+            let trimmed = buf.trim_ascii();
             if trimmed.is_empty() {
                 continue;
             }
@@ -273,7 +323,7 @@ impl SessionStore {
                     )
                 });
             }
-            match serde_json::from_str::<SessionEntry>(trimmed) {
+            match serde_json::from_slice::<SessionEntry>(trimmed) {
                 Ok(SessionEntry::Compaction(_) | SessionEntry::Rewind { .. }) => {
                     version = version.saturating_add(1);
                 }
@@ -470,6 +520,8 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
     let file = File::open(path).ok()?;
     let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
 
+    let mut reader = BufReader::new(file);
+    let mut buf: Vec<u8> = Vec::new();
     let mut meta: Option<SessionMeta> = None;
     let mut updated_at_secs: u64 = 0;
     let mut message_count: usize = 0;
@@ -479,18 +531,22 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
     let mut compaction_len: Option<usize> = None;
     let mut pending_parse_failed = false;
 
-    for line_res in BufReader::new(file).lines() {
-        let raw = line_res.ok()?;
-        let trimmed = raw.trim();
+    loop {
+        buf.clear();
+        let bytes_read = reader.read_until(b'\n', &mut buf).ok()?;
+        if bytes_read == 0 {
+            break;
+        }
+        let trimmed = buf.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        // 仅容忍尾部半行截断；中间行损坏则忽略该损坏文件以免阻断会话列表
+        // 仅容忍尾部半行截断（含 UTF-8 多字节中途截断）；中间行损坏则忽略该损坏文件以免阻断会话列表
         if pending_parse_failed {
             return None;
         }
 
-        match serde_json::from_str::<SessionEntry>(trimmed) {
+        match serde_json::from_slice::<SessionEntry>(trimmed) {
             Ok(SessionEntry::Meta(m)) => {
                 updated_at_secs = updated_at_secs.max(m.created_at_secs);
                 meta.get_or_insert(m);
@@ -1150,6 +1206,197 @@ mod tests {
                 &messages,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn heals_torn_json_tail_and_allows_subsequent_appends() {
+        let dir = TestDir::new("torn_json_tail");
+        let work_dir = dir.path().join("repo");
+        let sid = "sess_torn_json".to_string();
+        let store = SessionStore::create(
+            dir.path().to_path_buf(),
+            sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let m1 = Message::user("原始消息");
+        store.append_message(&m1).unwrap();
+
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.file_path())
+            .unwrap();
+        f.write_all(br#"{"type":"message","message":{"role":"user","content":"half"#)
+            .unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let (repaired, _, loaded, version) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(version, 0);
+        assert_eq!(loaded.len(), 1);
+        assert_message_eq(&loaded[0], &m1);
+        assert!(fs::read(repaired.file_path()).unwrap().ends_with(b"\n"));
+
+        let m2 = assistant_msg("恢复后回复 1");
+        let m3 = Message::user("恢复后追问 2");
+        repaired.append_message(&m2).unwrap();
+        repaired.append_message(&m3).unwrap();
+
+        let (_, _, reloaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert_message_eq(&reloaded[0], &m1);
+        assert_message_eq(&reloaded[1], &m2);
+        assert_message_eq(&reloaded[2], &m3);
+
+        let summaries = SessionStore::list_sessions(dir.path(), None, 10).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].session_id, sid);
+        assert_eq!(summaries[0].message_count, 3);
+    }
+
+    #[test]
+    fn heals_torn_utf8_multibyte_tail_and_preserves_visibility_before_repair() {
+        let dir = TestDir::new("torn_utf8_tail");
+        let work_dir = dir.path().join("repo");
+        let sid = "sess_torn_utf8".to_string();
+        let store = SessionStore::create(
+            dir.path().to_path_buf(),
+            sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let m1 = Message::user("修复前可见消息");
+        store.append_message(&m1).unwrap();
+
+        let mut torn = br#"{"type":"message","message":{"role":"user","content":""#.to_vec();
+        torn.extend_from_slice(&"中文".as_bytes()[..2]);
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.file_path())
+            .unwrap();
+        f.write_all(&torn).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        // 修复前 list_sessions 与 structural_version 均须兼容 UTF-8 多字节半行截断
+        let before_repair = SessionStore::list_sessions(dir.path(), None, 10).unwrap();
+        assert_eq!(before_repair.len(), 1);
+        assert_eq!(before_repair[0].session_id, sid);
+        assert_eq!(before_repair[0].message_count, 1);
+        assert_eq!(before_repair[0].preview, "修复前可见消息");
+        assert_eq!(store.structural_version().unwrap(), 0);
+
+        // 经 open_existing_with_version 修复后连续追加两次
+        let (repaired, _, loaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_message_eq(&loaded[0], &m1);
+
+        let m2 = assistant_msg("修复后回复");
+        let m3 = Message::user("继续对话");
+        repaired.append_message(&m2).unwrap();
+        repaired.append_message(&m3).unwrap();
+
+        let (_, _, reloaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert_message_eq(&reloaded[0], &m1);
+        assert_message_eq(&reloaded[1], &m2);
+        assert_message_eq(&reloaded[2], &m3);
+
+        let after_repair = SessionStore::list_sessions(dir.path(), None, 10).unwrap();
+        assert_eq!(after_repair.len(), 1);
+        assert_eq!(after_repair[0].session_id, sid);
+        assert_eq!(after_repair[0].message_count, 3);
+    }
+
+    #[test]
+    fn appends_missing_trailing_newline_on_last_valid_entry() {
+        let dir = TestDir::new("missing_newline");
+        let work_dir = dir.path().join("repo");
+        let sid = "sess_no_nl".to_string();
+        let store = SessionStore::create(
+            dir.path().to_path_buf(),
+            sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let m1 = Message::user("无换行末行");
+        store.append_message(&m1).unwrap();
+
+        let mut bytes = fs::read(store.file_path()).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        fs::write(store.file_path(), &bytes).unwrap();
+
+        let (repaired, _, loaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_message_eq(&loaded[0], &m1);
+        assert!(fs::read(repaired.file_path()).unwrap().ends_with(b"\n"));
+
+        let m2 = assistant_msg("不粘连");
+        repaired.append_message(&m2).unwrap();
+        let (_, _, reloaded, _) =
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &sid).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_message_eq(&reloaded[0], &m1);
+        assert_message_eq(&reloaded[1], &m2);
+    }
+
+    #[test]
+    fn rejects_middle_corrupt_line_and_missing_meta_without_mutating_file() {
+        let dir = TestDir::new("bad_mid_and_no_meta");
+        let work_dir = dir.path().join("repo");
+
+        let mid_sid = "sess_bad_mid".to_string();
+        let mid_store = SessionStore::create(
+            dir.path().to_path_buf(),
+            mid_sid.clone(),
+            &work_dir,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let mut mid_file = OpenOptions::new()
+            .append(true)
+            .open(mid_store.file_path())
+            .unwrap();
+        mid_file.write_all(b"{corrupt_middle\n").unwrap();
+        mid_file.flush().unwrap();
+        drop(mid_file);
+        mid_store.append_message(&Message::user("后续合法行")).unwrap();
+        let mid_raw_before = fs::read(mid_store.file_path()).unwrap();
+
+        assert!(
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), &mid_sid).is_err()
+        );
+        assert!(mid_store.structural_version().is_err());
+        assert_eq!(fs::read(mid_store.file_path()).unwrap(), mid_raw_before);
+        assert!(
+            SessionStore::list_sessions(dir.path(), None, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        let no_meta_sid = "sess_no_meta";
+        let no_meta_path = dir.path().join(format!("{no_meta_sid}.jsonl"));
+        let mut bad_bytes = br#"{"type":"message",""#.to_vec();
+        bad_bytes.extend_from_slice(&"中".as_bytes()[..2]);
+        fs::write(&no_meta_path, &bad_bytes).unwrap();
+
+        assert!(
+            SessionStore::open_existing_with_version(dir.path().to_path_buf(), no_meta_sid)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(&no_meta_path).unwrap(),
+            bad_bytes,
+            "无有效 Meta 头时不得改动磁盘文件"
         );
     }
 }
