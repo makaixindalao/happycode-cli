@@ -161,10 +161,21 @@ impl SessionStore {
     }
 
     /// 打开已有会话并按压缩与回退边界回放有效对话消息（不含 System Prompt）
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_existing(
         base_dir: PathBuf,
         session_id: &str,
     ) -> Result<(Self, SessionMeta, Vec<Message>)> {
+        let (store, meta, msgs, _version) = Self::open_existing_with_version(base_dir, session_id)?;
+        Ok((store, meta, msgs))
+    }
+
+    /// 同 [`open_existing`]，额外返回回放时累计的结构变更版本（`Compaction` + `Rewind` 条数），
+    /// 供上层校验快照绑定表是否与本次读取的历史快照严格匹配。
+    pub fn open_existing_with_version(
+        base_dir: PathBuf,
+        session_id: &str,
+    ) -> Result<(Self, SessionMeta, Vec<Message>, u64)> {
         validate_session_id(session_id)?;
         let file_path = base_dir.join(format!("{session_id}.jsonl"));
         let file = File::open(&file_path)
@@ -172,6 +183,7 @@ impl SessionStore {
 
         let mut meta: Option<SessionMeta> = None;
         let mut active_messages: Vec<Message> = Vec::new();
+        let mut structural_version: u64 = 0;
         // 仅当解析失败的行是文件最后一条非空行（例如进程崩溃导致的半行截断）时允许优雅忽略
         let mut pending_err: Option<(usize, serde_json::Error)> = None;
 
@@ -202,6 +214,7 @@ impl SessionStore {
                     active_messages.push(message);
                 }
                 Ok(SessionEntry::Compaction(rec)) => {
+                    structural_version = structural_version.saturating_add(1);
                     let rec = *rec;
                     active_messages.clear();
                     active_messages.push(rec.summary_message);
@@ -209,6 +222,7 @@ impl SessionStore {
                     active_messages.extend(rec.kept_messages);
                 }
                 Ok(SessionEntry::Rewind { keep_messages, .. }) => {
+                    structural_version = structural_version.saturating_add(1);
                     active_messages.truncate(keep_messages);
                 }
                 Err(err) => {
@@ -231,7 +245,44 @@ impl SessionStore {
             session_id: session_id.to_string(),
             file_path,
         };
-        Ok((store, meta, active_messages))
+        Ok((store, meta, active_messages, structural_version))
+    }
+
+    /// 读取当前磁盘 `.jsonl` 的结构变更版本（`Compaction` + `Rewind` 条数）作为单一真值源
+    pub fn structural_version(&self) -> Result<u64> {
+        let file = File::open(&self.file_path)
+            .with_context(|| format!("打开会话文件失败: {}", self.file_path.display()))?;
+        let mut version: u64 = 0;
+        let mut pending_err: Option<(usize, serde_json::Error)> = None;
+        for (idx, line_res) in BufReader::new(file).lines().enumerate() {
+            let line_no = idx + 1;
+            let raw = line_res.with_context(|| {
+                format!(
+                    "读取会话文件第 {line_no} 行失败: {}",
+                    self.file_path.display()
+                )
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((prev_line, err)) = pending_err.take() {
+                return Err(err).with_context(|| {
+                    format!(
+                        "解析会话文件第 {prev_line} 行失败: {}",
+                        self.file_path.display()
+                    )
+                });
+            }
+            match serde_json::from_str::<SessionEntry>(trimmed) {
+                Ok(SessionEntry::Compaction(_) | SessionEntry::Rewind { .. }) => {
+                    version = version.saturating_add(1);
+                }
+                Ok(SessionEntry::Meta(_) | SessionEntry::Message { .. }) => {}
+                Err(err) => pending_err = Some((line_no, err)),
+            }
+        }
+        Ok(version)
     }
 
     /// 查找最近更新的会话 ID（可选按工作目录过滤）

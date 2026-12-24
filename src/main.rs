@@ -185,7 +185,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             config.reasoning_effort = None;
         }
     }
-    let (store, restored_messages, resumed_notice) = resolve_resume_session(
+    let (store, restored_messages, resumed_notice, history_epoch) = resolve_resume_session(
         cli.resume.as_deref(),
         &sessions_dir,
         tools.root(),
@@ -201,7 +201,14 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
         mode = initial_mode.as_str(),
         "hac 会话已就绪"
     );
-    let options = build_agent_options(&config, tools.root(), &store, model_limits, initial_mode);
+    let options = build_agent_options(
+        &config,
+        tools.root(),
+        &store,
+        model_limits,
+        initial_mode,
+        history_epoch,
+    );
 
     let active_model_label = config.model.clone();
 
@@ -943,12 +950,14 @@ fn same_work_dir(stored: &str, current: &Path) -> bool {
     }
 }
 
+type ResolvedSession = (SessionStore, Vec<crate::llm::Message>, Option<String>, Option<u64>);
+
 fn resolve_resume_session(
     resume: Option<&str>,
     sessions_dir: &Path,
     work_dir: &Path,
     model: &str,
-) -> Result<(SessionStore, Vec<crate::llm::Message>, Option<String>)> {
+) -> Result<ResolvedSession> {
     match resume {
         Some("latest") => match SessionStore::find_latest_session_id(sessions_dir, Some(work_dir))?
         {
@@ -962,7 +971,33 @@ fn resolve_resume_session(
         None => {
             let id = generate_session_id();
             let store = SessionStore::create(sessions_dir.to_path_buf(), id, work_dir, model)?;
-            Ok((store, Vec::new(), None))
+            Ok((store, Vec::new(), None, Some(0)))
+        }
+    }
+}
+
+struct ForkCleanupGuard {
+    paths: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl ForkCleanupGuard {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForkCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for path in &self.paths {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
@@ -972,34 +1007,50 @@ fn open_or_fork_session(
     target_id: &str,
     work_dir: &Path,
     model: &str,
-) -> Result<(SessionStore, Vec<crate::llm::Message>, Option<String>)> {
-    let (store, meta, msgs) = SessionStore::open_existing(sessions_dir.to_path_buf(), target_id)?;
+) -> Result<ResolvedSession> {
+    let (store, meta, msgs, version) =
+        SessionStore::open_existing_with_version(sessions_dir.to_path_buf(), target_id)?;
     let count = msgs.len();
     if same_work_dir(&meta.work_dir, work_dir) {
         return Ok((
             store,
             msgs,
             Some(format!("已恢复会话 {target_id}（{count} 条活跃消息）")),
+            Some(version),
         ));
     }
 
-    // 跨目录恢复时隔离会话日志与快照：复制原会话只读归档目录（跳过软链接）并重写消息中的归档路径引用，
-    // 确保 fork 后及再次恢复时历史 trace/full_report/paste 仍可按需点读，同时原会话日志与文件快照零污染。
+    // 跨目录恢复时先暂存并改写全部归档（含报告与轨迹内部的嵌套引用），校验无缺失引用后再发布新 `.jsonl`，
+    // 任一环节失败则清理暂存目录并返回错误，避免生成指向缺失/错误文件的分叉会话。
     let new_id = generate_session_id();
-    let forked_placeholder =
-        SessionStore::create(sessions_dir.to_path_buf(), new_id.clone(), work_dir, model)?;
-    let replacements = archive_dir_replacements(&store, &forked_placeholder);
+    let new_pastes = sessions_dir.join(format!("{new_id}_pastes"));
+    let new_subagents = sessions_dir.join(format!("{new_id}_subagents"));
+    let new_outputs = sessions_dir.join(format!("{new_id}_outputs"));
+    let mut cleanup = ForkCleanupGuard::new(vec![
+        new_pastes.clone(),
+        new_subagents.clone(),
+        new_outputs.clone(),
+    ]);
+
+    let target_dirs = [
+        (store.pastes_dir(), new_pastes.clone()),
+        (store.subagents_dir(), new_subagents.clone()),
+        (store.outputs_dir(), new_outputs.clone()),
+    ];
+    let replacements = archive_dir_replacements(&target_dirs);
+    for (src, dst) in &target_dirs {
+        copy_dir_rewriting_refs(src, dst, &replacements)?;
+    }
+
     let rewritten_msgs: Vec<crate::llm::Message> = msgs
         .into_iter()
         .map(|msg| rewrite_message_archive_refs(msg, &replacements))
         .collect();
-    // 清理占位会话文件后使用 rewritten_msgs 执行标准 fork 写入（确保原子干净）
-    let placeholder_path = forked_placeholder.file_path().to_path_buf();
-    let forked_subagents = forked_placeholder.subagents_dir();
-    let forked_outputs = forked_placeholder.outputs_dir();
-    let forked_pastes = forked_placeholder.pastes_dir();
-    drop(forked_placeholder);
-    let _ = std::fs::remove_file(&placeholder_path);
+    let new_dir_strs: Vec<String> = target_dirs
+        .iter()
+        .map(|(_, dst)| dst.to_string_lossy().into_owned())
+        .collect();
+    ensure_forked_archive_refs_exist(&rewritten_msgs, &new_dir_strs)?;
 
     let forked = SessionStore::fork(
         sessions_dir.to_path_buf(),
@@ -1008,35 +1059,18 @@ fn open_or_fork_session(
         model,
         &rewritten_msgs,
     )?;
-    for (src, dst) in [
-        (store.pastes_dir(), forked_pastes),
-        (store.subagents_dir(), forked_subagents),
-        (store.outputs_dir(), forked_outputs),
-    ] {
-        if let Err(err) = copy_dir_regular_files(&src, &dst) {
-            tracing::warn!(
-                src = %src.display(),
-                dst = %dst.display(),
-                error = %err,
-                "跨目录 fork 复制历史归档目录失败"
-            );
-        }
-    }
+    cleanup.disarm();
     let notice = format!(
         "原会话 {target_id} 属于 {}，与当前目录 {} 不一致；已 fork 为新会话 {new_id}（{count} 条活跃消息），已复制历史归档并启用独立文件快照",
         meta.work_dir,
         work_dir.display()
     );
-    Ok((forked, rewritten_msgs, Some(notice)))
+    Ok((forked, rewritten_msgs, Some(notice), Some(0)))
 }
 
-fn archive_dir_replacements(source: &SessionStore, target: &SessionStore) -> Vec<(String, String)> {
+fn archive_dir_replacements(target_dirs: &[(PathBuf, PathBuf); 3]) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
-    for (src, dst) in [
-        (source.pastes_dir(), target.pastes_dir()),
-        (source.subagents_dir(), target.subagents_dir()),
-        (source.outputs_dir(), target.outputs_dir()),
-    ] {
+    for (src, dst) in target_dirs {
         let dst_str = dst.to_string_lossy().into_owned();
         let src_str = src.to_string_lossy().into_owned();
         if !pairs.iter().any(|(old, _)| old == &src_str) {
@@ -1052,21 +1086,37 @@ fn archive_dir_replacements(source: &SessionStore, target: &SessionStore) -> Vec
     pairs
 }
 
+fn rewrite_archive_refs_in_str(text: &str, replacements: &[(String, String)]) -> Option<String> {
+    let mut current: Option<String> = None;
+    for (old, new) in replacements {
+        if old.is_empty() {
+            continue;
+        }
+        let source = current.as_deref().unwrap_or(text);
+        if source.contains(old.as_str()) {
+            current = Some(source.replace(old.as_str(), new.as_str()));
+        }
+    }
+    current
+}
+
 fn rewrite_message_archive_refs(
     mut msg: crate::llm::Message,
     replacements: &[(String, String)],
 ) -> crate::llm::Message {
-    if let Some(content) = msg.content.as_mut() {
-        for (old, new) in replacements {
-            if !old.is_empty() && content.contains(old.as_str()) {
-                *content = content.replace(old.as_str(), new.as_str());
-            }
-        }
+    if let Some(content) = msg.content.as_mut()
+        && let Some(updated) = rewrite_archive_refs_in_str(content, replacements)
+    {
+        *content = updated;
     }
     msg
 }
 
-fn copy_dir_regular_files(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_rewriting_refs(
+    src: &Path,
+    dst: &Path,
+    replacements: &[(String, String)],
+) -> Result<()> {
     let meta = match std::fs::symlink_metadata(src) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1082,12 +1132,61 @@ fn copy_dir_regular_files(src: &Path, dst: &Path) -> Result<()> {
         let entry_meta = std::fs::symlink_metadata(&src_path)?;
         let dst_path = dst.join(entry.file_name());
         if entry_meta.file_type().is_symlink() {
+            tracing::warn!(
+                path = %src_path.display(),
+                "跨目录 fork 跳过归档目录中的软链接"
+            );
             continue;
         }
         if entry_meta.file_type().is_dir() {
-            copy_dir_regular_files(&src_path, &dst_path)?;
+            copy_dir_rewriting_refs(&src_path, &dst_path, replacements)?;
         } else if entry_meta.file_type().is_file() {
-            std::fs::copy(&src_path, &dst_path)?;
+            let bytes = std::fs::read(&src_path)?;
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => {
+                    if let Some(rewritten) = rewrite_archive_refs_in_str(text, replacements) {
+                        std::fs::write(&dst_path, rewritten.as_bytes())?;
+                    } else {
+                        std::fs::write(&dst_path, &bytes)?;
+                    }
+                }
+                Err(_) => {
+                    std::fs::write(&dst_path, &bytes)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_forked_archive_refs_exist(
+    msgs: &[crate::llm::Message],
+    new_dir_strs: &[String],
+) -> Result<()> {
+    for msg in msgs {
+        let Some(content) = msg.content.as_deref() else {
+            continue;
+        };
+        for prefix in new_dir_strs {
+            let mut offset = 0usize;
+            while let Some(pos) = content[offset..].find(prefix.as_str()) {
+                let start = offset + pos;
+                let rest = &content[start..];
+                let end_rel = rest
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '）' | '，' | '；')
+                    })
+                    .unwrap_or(rest.len());
+                let candidate = &rest[..end_rel];
+                if candidate.len() > prefix.len() + 1 {
+                    let path = Path::new(candidate);
+                    if !path.is_file() {
+                        bail!("跨目录 fork 校验失败：引用的归档文件缺失或为软链接: {candidate}");
+                    }
+                }
+                offset = start + end_rel.max(prefix.len());
+            }
         }
     }
     Ok(())
@@ -1099,6 +1198,7 @@ fn build_agent_options(
     store: &SessionStore,
     model_limits: ModelLimits,
     mode: AgentMode,
+    history_epoch: Option<u64>,
 ) -> AgentOptions {
     let skills = SkillRegistry::discover(work_dir);
     for notice in &skills.notices {
@@ -1144,6 +1244,7 @@ fn build_agent_options(
         checkpoints,
         worktrees,
         subagents_dir: Some(store.subagents_dir()),
+        history_epoch,
         max_turns: None,
         allowed_tools: None,
     }
@@ -1377,8 +1478,16 @@ mod tests {
         let orig_trace = store_a.subagents_dir().join("1.jsonl");
         let orig_report = store_a.outputs_dir().join("dispatch_tasks_1.log");
         let orig_paste = store_a.pastes_dir().join("paste_001.txt");
-        std::fs::write(&orig_trace, "{\"type\":\"done\"}\n").unwrap();
-        std::fs::write(&orig_report, "FULL_REPORT_BODY\n").unwrap();
+        std::fs::write(
+            &orig_trace,
+            format!("{{\"type\":\"done\",\"full_report\":\"{}\"}}\n", orig_report.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            &orig_report,
+            format!("FULL_REPORT_BODY\ntrace: {}\n", orig_trace.display()),
+        )
+        .unwrap();
         std::fs::write(&orig_paste, "LARGE_PASTE_BODY\n").unwrap();
 
         store_a
@@ -1396,10 +1505,11 @@ mod tests {
             .unwrap();
         let raw_a_before = std::fs::read_to_string(store_a.file_path()).unwrap();
 
-        // 从 dir_b 恢复 dir_a 的会话应 fork 为独立新会话，并复制/重写归档路径且启用 dir_b 独立 CheckpointStore
-        let (store_b, msgs_b, notice) =
+        // 从 dir_b 恢复 dir_a 的会话应 fork 为独立新会话，并复制/重写归档路径（含嵌套引用）且启用 dir_b 独立 CheckpointStore
+        let (store_b, msgs_b, notice, epoch_b) =
             resolve_resume_session(Some("sess_a"), &sessions_dir, &dir_b, "mock").unwrap();
         assert_ne!(store_b.session_id(), "sess_a");
+        assert_eq!(epoch_b, Some(0));
         assert_eq!(msgs_b.len(), 2);
         assert!(notice.unwrap().contains("fork"));
 
@@ -1414,13 +1524,14 @@ mod tests {
         assert!(msgs_b[1].content.as_deref().unwrap().contains(&new_report.to_string_lossy().to_string()));
         assert!(!msgs_b[1].content.as_deref().unwrap().contains(&orig_trace.to_string_lossy().to_string()));
 
-        // 验证 B 的 Agent ToolBox 能读取复制后的 trace/full_report，同时仍拒绝读取 A 的原路径
+        // 验证 B 的 Agent ToolBox 能读取复制后的 trace/full_report，且文件内部嵌套引用同样已改写到 B 归档目录
         let opts_b = build_agent_options(
             &Config::default(),
             &dir_b,
             &store_b,
             DEFAULT_LIMITS,
             AgentMode::Build,
+            epoch_b,
         );
         assert!(opts_b.checkpoints.is_some());
         let agent_b = Agent::new(
@@ -1441,6 +1552,14 @@ mod tests {
             )
             .unwrap();
         assert!(read_new_trace.contains("done"), "{read_new_trace}");
+        assert!(
+            read_new_trace.contains(&new_report.to_string_lossy().to_string()),
+            "嵌套 full_report 引用未改写到 B: {read_new_trace}"
+        );
+        assert!(
+            !read_new_trace.contains(&orig_report.to_string_lossy().to_string()),
+            "嵌套 full_report 仍指向原会话 A: {read_new_trace}"
+        );
         let read_new_report = agent_b
             .subagent_env()
             .tools
@@ -1451,6 +1570,14 @@ mod tests {
             )
             .unwrap();
         assert!(read_new_report.contains("FULL_REPORT_BODY"), "{read_new_report}");
+        assert!(
+            read_new_report.contains(&new_trace.to_string_lossy().to_string()),
+            "嵌套 trace 引用未改写到 B: {read_new_report}"
+        );
+        assert!(
+            !read_new_report.contains(&orig_trace.to_string_lossy().to_string()),
+            "嵌套 trace 仍指向原会话 A: {read_new_report}"
+        );
         let read_old_trace = agent_b
             .subagent_env()
             .tools
@@ -1463,9 +1590,10 @@ mod tests {
         assert!(read_old_trace.starts_with("Error:"), "{read_old_trace}");
 
         // 再次恢复分叉后的会话 B，引用仍指向 B 的独立归档
-        let (_, msgs_b_reopen, _) =
+        let (_, msgs_b_reopen, _, epoch_b_reopen) =
             resolve_resume_session(Some(store_b.session_id()), &sessions_dir, &dir_b, "mock")
                 .unwrap();
+        assert_eq!(epoch_b_reopen, Some(0));
         assert!(
             msgs_b_reopen[1]
                 .content
@@ -1481,10 +1609,60 @@ mod tests {
         // 原会话 A 完全未被 B 改动，再次从 dir_a 恢复仍打开原会话
         let raw_a_after = std::fs::read_to_string(store_a.file_path()).unwrap();
         assert_eq!(raw_a_before, raw_a_after);
-        let (store_a_again, msgs_a_again, _) =
+        let (store_a_again, msgs_a_again, _, epoch_a_again) =
             resolve_resume_session(Some("sess_a"), &sessions_dir, &dir_a, "mock").unwrap();
         assert_eq!(store_a_again.session_id(), "sess_a");
+        assert_eq!(epoch_a_again, Some(0));
         assert_eq!(msgs_a_again.len(), 2);
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_dir_resume_fails_without_publishing_fork_when_archive_ref_is_symlink() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("hac_resume_fork_sym_{nanos}"));
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        let sessions_dir = base.join("sessions");
+        let outside = base.join("outside_secret.txt");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(&outside, "SECRET\n").unwrap();
+
+        let store_a =
+            SessionStore::create(sessions_dir.clone(), "sess_sym".into(), &dir_a, "mock").unwrap();
+        std::fs::create_dir_all(store_a.subagents_dir()).unwrap();
+        let sym_trace = store_a.subagents_dir().join("1.jsonl");
+        std::os::unix::fs::symlink(&outside, &sym_trace).unwrap();
+        store_a
+            .append_message(&crate::llm::Message::assistant(format!(
+                "trace: {}",
+                sym_trace.display()
+            )))
+            .unwrap();
+        let raw_a_before = std::fs::read_to_string(store_a.file_path()).unwrap();
+
+        // 跳过软链接导致引用文件缺失，必须报错且不发布新 `.jsonl`、不残留暂存目录
+        let err = resolve_resume_session(Some("sess_sym"), &sessions_dir, &dir_b, "mock")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("跨目录 fork 校验失败"),
+            "unexpected error: {err:#}"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "不应发布新会话或残留暂存归档目录: {entries:?}");
+        assert!(entries.contains(&"sess_sym.jsonl".to_string()));
+        assert!(entries.contains(&"sess_sym_subagents".to_string()));
+        assert_eq!(std::fs::read_to_string(store_a.file_path()).unwrap(), raw_a_before);
 
         std::fs::remove_dir_all(base).unwrap();
     }

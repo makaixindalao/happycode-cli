@@ -173,6 +173,8 @@ pub struct AgentOptions {
     pub checkpoints: Option<CheckpointStore>,
     pub worktrees: Option<WorktreeManager>,
     pub subagents_dir: Option<PathBuf>,
+    /// 读取历史快照时对应的 `.jsonl` 结构变更版本（`Compaction` + `Rewind` 条数），用于检测恢复竞态
+    pub history_epoch: Option<u64>,
     pub max_turns: Option<usize>,
     pub allowed_tools: Option<HashSet<String>>,
 }
@@ -203,6 +205,7 @@ impl Default for AgentOptions {
             checkpoints: None,
             worktrees: None,
             subagents_dir: None,
+            history_epoch: None,
             max_turns: None,
             allowed_tools: None,
         }
@@ -298,6 +301,8 @@ pub struct Agent<C: LlmClient> {
     last_usage: Option<Usage>,
     session_usage: SessionUsageStats,
     subagent_seq: usize,
+    #[cfg(test)]
+    fail_bindings_write: bool,
 }
 
 impl<C: LlmClient> Agent<C> {
@@ -362,14 +367,18 @@ impl<C: LlmClient> Agent<C> {
             .as_ref()
             .map(|c| c.store_dir().to_path_buf());
         let history = ConversationHistory::new(system_prompt, session_store, restored_messages);
+        let disk_version = history.structural_version().ok().flatten();
+        let expected_epoch = options.history_epoch.or(disk_version).unwrap_or(0);
         let (chat_checkpoint_indices, bindings_epoch) = match &options.checkpoints {
             Some(cp) => load_chat_bindings(
                 cp.store_dir(),
                 &session_id,
                 cp,
                 history.settled_len(),
+                disk_version,
+                expected_epoch,
             ),
-            None => (HashMap::new(), 0),
+            None => (HashMap::new(), expected_epoch),
         };
 
         let worktrees_base_parent = options.worktrees.as_ref().map(|wt| {
@@ -419,6 +428,8 @@ impl<C: LlmClient> Agent<C> {
             last_usage: None,
             session_usage: SessionUsageStats::default(),
             subagent_seq: 0,
+            #[cfg(test)]
+            fail_bindings_write: false,
         }
     }
 
@@ -563,6 +574,15 @@ impl<C: LlmClient> Agent<C> {
         };
 
         let (message_index, report) = {
+            if matches!(scope, RewindScope::ChatOnly | RewindScope::Both)
+                && let Some(disk_ver) = self.history.structural_version()?
+                && disk_ver != self.bindings_epoch
+            {
+                bail!(
+                    "检测到其他会话实例已更新历史版本（本地 epoch={}，磁盘 epoch={disk_ver}），已拒绝本次对话回滚",
+                    self.bindings_epoch
+                );
+            }
             let mut cp = cp_arc.lock().await;
             let chat_idx = if matches!(scope, RewindScope::ChatOnly | RewindScope::Both) {
                 Some(self.resolve_chat_rewind_index(checkpoint_id, &cp)?)
@@ -586,11 +606,7 @@ impl<C: LlmClient> Agent<C> {
         };
 
         if let Some(keep_settled) = message_index {
-            self.history
-                .rewind_to(keep_settled, Some(checkpoint_id.to_string()))?;
-            self.update_chat_bindings(true, |bindings| {
-                bindings.retain(|_, &mut idx| idx <= keep_settled);
-            });
+            self.commit_rewind_with_bindings(keep_settled, Some(checkpoint_id.to_string()))?;
             self.last_usage = None;
             if self.history.settled_len() == 0 {
                 self.last_sent_mode = None;
@@ -717,11 +733,14 @@ impl<C: LlmClient> Agent<C> {
                 ) {
                     Ok(cp) => {
                         let store_dir = cp.store_dir().to_path_buf();
+                        let disk_version = store.structural_version().ok();
                         let (bindings, epoch) = load_chat_bindings(
                             &store_dir,
                             &self.session_id,
                             &cp,
                             0,
+                            disk_version,
+                            disk_version.unwrap_or(0),
                         );
                         self.chat_checkpoint_indices = bindings;
                         self.bindings_epoch = epoch;
@@ -1642,52 +1661,122 @@ impl<C: LlmClient> Agent<C> {
         effective != AgentIsolation::ReadOnly
     }
 
-    fn update_chat_bindings(
-        &mut self,
-        bump_epoch: bool,
-        mut op: impl FnMut(&mut HashMap<String, usize>),
-    ) {
+    /// 在跨进程锁内仅针对与 `self.history` 版本严格一致的绑定表执行非结构化新增（例如 `TurnPreEdit` 打点）。
+    /// 绝不采纳其他实例推进的 `epoch`，确保陈旧实例在后续压缩时仍会被版本校验拦截。
+    fn insert_chat_binding(&mut self, cp_id: String, chat_idx: usize) {
+        let expected_epoch = self.bindings_epoch;
         let Some(store_dir) = self.checkpoints_store_dir.clone() else {
-            op(&mut self.chat_checkpoint_indices);
-            if bump_epoch {
-                self.bindings_epoch = self.bindings_epoch.saturating_add(1);
-            }
+            self.chat_checkpoint_indices.insert(cp_id, chat_idx);
             return;
         };
-        let res = with_bindings_lock(&store_dir, || {
-            let mut doc = load_chat_bindings_doc(&store_dir, &self.session_id)?;
-            op(&mut doc.bindings);
-            if bump_epoch {
-                doc.epoch = doc.epoch.saturating_add(1);
+        let res = with_bindings_lock(&store_dir, || -> Result<Option<HashMap<String, usize>>> {
+            if let Some(disk_ver) = self.history.structural_version()?
+                && disk_ver != expected_epoch
+            {
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    local_epoch = expected_epoch,
+                    disk_epoch = disk_ver,
+                    checkpoint_id = %cp_id,
+                    "跳过写入过期历史的对话快照绑定（文件快照已保留）"
+                );
+                return Ok(None);
             }
+            let doc_opt = load_chat_bindings_doc_opt(&store_dir, &self.session_id)?;
+            let mut bindings = match doc_opt {
+                Some(doc) if doc.epoch == expected_epoch => doc.bindings,
+                Some(doc) => {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        local_epoch = expected_epoch,
+                        bindings_epoch = doc.epoch,
+                        checkpoint_id = %cp_id,
+                        "跳过写入版本不一致的对话快照绑定文件（绝不采纳外部 epoch）"
+                    );
+                    return Ok(None);
+                }
+                None => HashMap::new(),
+            };
+            bindings.insert(cp_id.clone(), chat_idx);
             write_chat_bindings_atomic_unlocked(
                 &store_dir,
                 &self.session_id,
-                doc.epoch,
-                &doc.bindings,
+                expected_epoch,
+                &bindings,
             )?;
-            Ok(doc)
+            Ok(Some(bindings))
         });
         match res {
-            Ok(doc) => {
-                self.chat_checkpoint_indices = doc.bindings;
-                self.bindings_epoch = doc.epoch;
+            Ok(Some(bindings)) => {
+                self.chat_checkpoint_indices = bindings;
+            }
+            Ok(None) => {
+                // 发现磁盘历史已前进：保持 self.bindings_epoch 不变，避免后续过期压缩绕过版本校验
             }
             Err(err) => {
-                op(&mut self.chat_checkpoint_indices);
-                if bump_epoch {
-                    self.bindings_epoch = self.bindings_epoch.saturating_add(1);
-                }
+                self.chat_checkpoint_indices.insert(cp_id, chat_idx);
                 let path = store_dir.join(CHAT_BINDINGS_FILE);
                 let _ = fs::remove_file(&path);
                 tracing::warn!(
                     session_id = %self.session_id,
                     path = %path.display(),
                     error = %err,
-                    "跨进程锁内更新对话快照绑定失败，已清理旧绑定文件以防恢复错位"
+                    "写入对话快照绑定失败，已清理旧绑定文件以防恢复错位"
                 );
             }
         }
+    }
+
+    /// 原子提交一次对话回退：先校验磁盘 `.jsonl` 版本与本地 `bindings_epoch` 一致，
+    /// 追加 `SessionEntry::Rewind` 成功后无论绑定文件写入成败均同步推进内存历史与 `bindings_epoch`。
+    fn commit_rewind_with_bindings(
+        &mut self,
+        keep_settled: usize,
+        checkpoint_id: Option<String>,
+    ) -> Result<()> {
+        let expected_epoch = self.bindings_epoch;
+        let Some(store_dir) = self.checkpoints_store_dir.clone() else {
+            self.history.rewind_to(keep_settled, checkpoint_id)?;
+            self.chat_checkpoint_indices
+                .retain(|_, &mut idx| idx <= keep_settled);
+            self.bindings_epoch = self.bindings_epoch.saturating_add(1);
+            return Ok(());
+        };
+
+        let (retained, next_epoch) = with_bindings_lock(&store_dir, || -> Result<_> {
+            if let Some(disk_ver) = self.history.structural_version()?
+                && disk_ver != expected_epoch
+            {
+                bail!(
+                    "检测到其他会话实例已更新历史版本（本地 epoch={expected_epoch}，磁盘 epoch={disk_ver}），已拒绝本次对话回滚"
+                );
+            }
+            let doc_opt = load_chat_bindings_doc_opt(&store_dir, &self.session_id)?;
+            let mut bindings = match doc_opt {
+                Some(doc) if doc.epoch == expected_epoch => doc.bindings,
+                _ => self.chat_checkpoint_indices.clone(),
+            };
+            self.history.rewind_to(keep_settled, checkpoint_id)?;
+            let next_epoch = expected_epoch.saturating_add(1);
+            bindings.retain(|_, &mut idx| idx <= keep_settled);
+            if let Err(err) = write_chat_bindings_atomic_unlocked(
+                &store_dir,
+                &self.session_id,
+                next_epoch,
+                &bindings,
+            ) {
+                let _ = fs::remove_file(store_dir.join(CHAT_BINDINGS_FILE));
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    error = %err,
+                    "对话回退已写入会话日志，但绑定文件落盘失败，已清理旧绑定文件以 fail-closed"
+                );
+            }
+            Ok((bindings, next_epoch))
+        })?;
+        self.chat_checkpoint_indices = retained;
+        self.bindings_epoch = next_epoch;
+        Ok(())
     }
 
     async fn ensure_turn_pre_edit_checkpoint(
@@ -1712,10 +1801,7 @@ impl<C: LlmClient> Agent<C> {
         match capture_res {
             Ok(summary) => {
                 if let Some(chat_idx) = turn_settled_len {
-                    let cp_id = summary.id.clone();
-                    self.update_chat_bindings(false, |bindings| {
-                        bindings.insert(cp_id.clone(), chat_idx);
-                    });
+                    self.insert_chat_binding(summary.id.clone(), chat_idx);
                 }
                 *turn_pre_edit_captured = true;
                 tracing::debug!(
@@ -2949,33 +3035,65 @@ impl<C: LlmClient> Agent<C> {
 
         let cut_index = plan.cut_index;
         if let Some(store_dir) = self.checkpoints_store_dir.clone() {
-            // 在跨进程文件锁内原子校验历史版本、追加 CompactionRecord 并推进 epoch，
-            // 杜绝两个并发恢复实例基于同一旧历史重复重映射绑定表。
-            let (remapped, next_epoch) = with_bindings_lock(&store_dir, || {
-                let latest = load_chat_bindings_doc(&store_dir, &self.session_id)?;
-                if latest.epoch != expected_epoch {
+            // 在跨进程文件锁内以 `.jsonl` 结构版本为单一真值源校验历史版本，
+            // 追加 CompactionRecord 成功后无论绑定文件写入成败均同步推进内存历史与 epoch。
+            let (remapped, next_epoch) = with_bindings_lock(&store_dir, || -> Result<_> {
+                if let Some(disk_ver) = self.history.structural_version()?
+                    && disk_ver != expected_epoch
+                {
                     bail!(
-                        "检测到其他会话实例已更新历史版本（期望 epoch={expected_epoch}，实际 epoch={}），已拒绝提交过期压缩结果",
-                        latest.epoch
+                        "检测到其他会话实例已更新历史版本（期望 epoch={expected_epoch}，实际 epoch={disk_ver}），已拒绝提交过期压缩结果"
                     );
                 }
-                let remapped: HashMap<String, usize> = latest
-                    .bindings
+                let doc_opt = load_chat_bindings_doc_opt(&store_dir, &self.session_id)?;
+                if let Some(doc) = &doc_opt
+                    && doc.epoch != expected_epoch
+                {
+                    bail!(
+                        "检测到其他会话实例已更新快照绑定版本（期望 epoch={expected_epoch}，实际 epoch={}），已拒绝提交过期压缩结果",
+                        doc.epoch
+                    );
+                }
+                let source_bindings = match doc_opt {
+                    Some(doc) => doc.bindings,
+                    None => self.chat_checkpoint_indices.clone(),
+                };
+                let remapped: HashMap<String, usize> = source_bindings
                     .into_iter()
                     .filter_map(|(cp_id, old_idx)| {
                         remap_settled_index(old_idx, cut_index).map(|new_idx| (cp_id, new_idx))
                     })
                     .collect();
-                let next_epoch = latest.epoch.saturating_add(1);
+                let next_epoch = expected_epoch.saturating_add(1);
+                // 提交点：先持久化 CompactionRecord；一旦成功，内存历史与 bindings_epoch 必须同步推进
                 self.history.append_compaction(&record)?;
-                if let Err(err) = write_chat_bindings_atomic_unlocked(
-                    &store_dir,
-                    &self.session_id,
-                    next_epoch,
-                    &remapped,
-                ) {
+                let write_res = {
+                    #[cfg(test)]
+                    if self.fail_bindings_write {
+                        Err(anyhow::anyhow!("injected chat_bindings write failure"))
+                    } else {
+                        write_chat_bindings_atomic_unlocked(
+                            &store_dir,
+                            &self.session_id,
+                            next_epoch,
+                            &remapped,
+                        )
+                    }
+                    #[cfg(not(test))]
+                    write_chat_bindings_atomic_unlocked(
+                        &store_dir,
+                        &self.session_id,
+                        next_epoch,
+                        &remapped,
+                    )
+                };
+                if let Err(err) = write_res {
                     let _ = fs::remove_file(store_dir.join(CHAT_BINDINGS_FILE));
-                    return Err(err);
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        error = %err,
+                        "压缩记录已追加至会话日志，但绑定文件落盘失败，已清理旧绑定文件以 fail-closed"
+                    );
                 }
                 Ok((remapped, next_epoch))
             })?;
@@ -3022,8 +3140,8 @@ impl<C: LlmClient> Agent<C> {
     fn rollback_unstarted_first_step(&mut self, turn_checkpoint: usize, persisted_up_to: usize) {
         let keep_settled = turn_checkpoint.saturating_sub(1);
         if persisted_up_to > turn_checkpoint {
-            // 压缩记录已将本轮 user 消息持久化入 `.jsonl` 时，必须追加 Rewind 使其在磁盘与内存同步撤销
-            if let Err(err) = self.history.rewind_to(keep_settled, None) {
+            // 压缩记录已将本轮 user 消息持久化入 `.jsonl` 时，必须同步追加 Rewind 并更新绑定表
+            if let Err(err) = self.commit_rewind_with_bindings(keep_settled, None) {
                 tracing::warn!(
                     session_id = %self.session_id,
                     keep_settled,
@@ -3032,9 +3150,6 @@ impl<C: LlmClient> Agent<C> {
                 );
                 self.history.truncate_to(turn_checkpoint);
             }
-            self.update_chat_bindings(true, |bindings| {
-                bindings.retain(|_, &mut idx| idx <= keep_settled);
-            });
         } else {
             self.history.truncate_to(turn_checkpoint);
         }
@@ -3174,16 +3289,11 @@ struct ChatBindingsDoc {
     bindings: HashMap<String, usize>,
 }
 
-fn load_chat_bindings_doc(store_dir: &Path, session_id: &str) -> Result<ChatBindingsDoc> {
+fn load_chat_bindings_doc_opt(store_dir: &Path, session_id: &str) -> Result<Option<ChatBindingsDoc>> {
     let path = store_dir.join(CHAT_BINDINGS_FILE);
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ChatBindingsDoc {
-                epoch: 0,
-                bindings: HashMap::new(),
-            });
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
     let parsed: PersistedChatBindings = serde_json::from_str(&raw)?;
@@ -3193,10 +3303,10 @@ fn load_chat_bindings_doc(store_dir: &Path, session_id: &str) -> Result<ChatBind
             parsed.session_id
         );
     }
-    Ok(ChatBindingsDoc {
+    Ok(Some(ChatBindingsDoc {
         epoch: parsed.epoch,
         bindings: parsed.bindings.into_iter().collect(),
-    })
+    }))
 }
 
 fn load_chat_bindings(
@@ -3204,10 +3314,25 @@ fn load_chat_bindings(
     session_id: &str,
     cp: &CheckpointStore,
     settled_len: usize,
+    disk_version: Option<u64>,
+    expected_epoch: u64,
 ) -> (HashMap<String, usize>, u64) {
-    let doc = with_bindings_lock(store_dir, || load_chat_bindings_doc(store_dir, session_id));
-    match doc {
-        Ok(doc) => {
+    // 若 open_existing 与 Agent::new 之间已有其他实例推进了 `.jsonl` 结构版本，直接拒绝加载旧绑定表
+    if let Some(dv) = disk_version
+        && dv != expected_epoch
+    {
+        tracing::warn!(
+            store_dir = %store_dir.display(),
+            expected_epoch,
+            disk_version = dv,
+            "恢复会话期间检测到历史版本已变化，已禁用旧对话快照绑定"
+        );
+        return (HashMap::new(), expected_epoch);
+    }
+    let doc_opt =
+        with_bindings_lock(store_dir, || load_chat_bindings_doc_opt(store_dir, session_id));
+    match doc_opt {
+        Ok(Some(doc)) if doc.epoch == expected_epoch => {
             let filtered = doc
                 .bindings
                 .into_iter()
@@ -3218,15 +3343,25 @@ fn load_chat_bindings(
                             .is_some_and(|record| is_chat_checkpoint_trigger(record.trigger))
                 })
                 .collect();
-            (filtered, doc.epoch)
+            (filtered, expected_epoch)
         }
+        Ok(Some(doc)) => {
+            tracing::warn!(
+                store_dir = %store_dir.display(),
+                expected_epoch,
+                bindings_epoch = doc.epoch,
+                "对话快照绑定文件版本与会话日志不一致，已忽略"
+            );
+            (HashMap::new(), expected_epoch)
+        }
+        Ok(None) => (HashMap::new(), expected_epoch),
         Err(err) => {
             tracing::warn!(
                 store_dir = %store_dir.display(),
                 error = %err,
                 "读取对话快照绑定文件失败，已忽略"
             );
-            (HashMap::new(), 0)
+            (HashMap::new(), expected_epoch)
         }
     }
 }
@@ -6975,6 +7110,353 @@ for line in sys.stdin:
         assert_eq!(forked.len(), 2);
         assert!(compact::is_compaction_summary(&forked[0]));
         assert!(forked[0].content.as_deref().unwrap().contains("summary A"));
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_instance_turn_edit_never_adopts_external_epoch_and_blocks_compact() {
+        let base = make_temp_dir("cp_stale_no_adopt_epoch");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), "v0\n").unwrap();
+
+        let store_seed =
+            SessionStore::create(sessions_dir.clone(), "sess_no_adopt".into(), &work, "mock")
+                .unwrap();
+        let cp_seed = CheckpointStore::open(work.clone(), store_seed.checkpoints_dir()).unwrap();
+        let mut seed_agent = Agent::new(
+            MockLlm::with_stream(vec![
+                tool_calls_reply(vec![("r1", "read_file", r#"{"path":"f.txt"}"#)]),
+                text_reply("t1 done"),
+                tool_calls_reply(vec![(
+                    "w2",
+                    "write_file",
+                    r#"{"path":"f.txt","content":"v1\n"}"#,
+                )]),
+                text_reply("t2 done"),
+            ]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_seed),
+                ..AgentOptions::default()
+            },
+            Some(store_seed),
+            Vec::new(),
+        );
+        let mut cp2 = String::new();
+        seed_agent
+            .run_turn(
+                "turn 1",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        seed_agent
+            .run_turn(
+                "turn 2",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        cp2 = id.to_string();
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        drop(seed_agent);
+
+        let (store_a, _, msgs_a, ver_a) =
+            SessionStore::open_existing_with_version(sessions_dir.clone(), "sess_no_adopt")
+                .unwrap();
+        let cp_a = CheckpointStore::open(work.clone(), store_a.checkpoints_dir()).unwrap();
+        let mut agent_a = Agent::new(
+            MockLlm::with_both(vec![], vec![text_reply("summary A")]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_a),
+                history_epoch: Some(ver_a),
+                ..AgentOptions::default()
+            },
+            Some(store_a),
+            msgs_a,
+        );
+
+        let (store_b, _, msgs_b, ver_b) =
+            SessionStore::open_existing_with_version(sessions_dir.clone(), "sess_no_adopt")
+                .unwrap();
+        let cp_b = CheckpointStore::open(work.clone(), store_b.checkpoints_dir()).unwrap();
+        let mut agent_b = Agent::new(
+            MockLlm::with_both(
+                vec![
+                    tool_calls_reply(vec![(
+                        "wb",
+                        "write_file",
+                        r#"{"path":"f.txt","content":"v2_from_b\n"}"#,
+                    )]),
+                    text_reply("b edited"),
+                ],
+                vec![text_reply("summary B stale")],
+            ),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_b),
+                history_epoch: Some(ver_b),
+                ..AgentOptions::default()
+            },
+            Some(store_b),
+            msgs_b,
+        );
+
+        // 实例 A 先压缩（cp2: 4 -> 2, epoch: 0 -> 1）
+        agent_a
+            .compact(None, &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent_a.bindings_epoch, 1);
+
+        // 陈旧实例 B 执行一轮写文件（文件快照仍创建，但不得采纳 epoch=1 或覆盖绑定表）
+        let mut cp3 = String::new();
+        agent_b
+            .run_turn(
+                "stale edit",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        cp3 = id.to_string();
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert!(!cp3.is_empty());
+        assert_eq!(agent_b.bindings_epoch, 0);
+
+        // 陈旧实例 B 随后尝试压缩仍必须被拒绝
+        let err = agent_b
+            .compact(None, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("epoch"), "{err:#}");
+
+        // 重开实例 C：cp2 依然在索引 2（未被覆盖或双倍重映射）
+        let (store_c, _, msgs_c, ver_c) =
+            SessionStore::open_existing_with_version(sessions_dir, "sess_no_adopt").unwrap();
+        assert_eq!(ver_c, 1);
+        let cp_c = CheckpointStore::open(work.clone(), store_c.checkpoints_dir()).unwrap();
+        let agent_c = Agent::new(
+            MockLlm::with_stream(vec![]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_c),
+                history_epoch: Some(ver_c),
+                ..AgentOptions::default()
+            },
+            Some(store_c),
+            msgs_c,
+        );
+        let listed = agent_c.list_checkpoints();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, cp2);
+        assert_eq!(listed[0].message_index, 2);
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_race_rejects_stale_bindings_when_jsonl_version_advances_before_agent_new() {
+        let base = make_temp_dir("cp_resume_race");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), "v0\n").unwrap();
+
+        let store_seed =
+            SessionStore::create(sessions_dir.clone(), "sess_race".into(), &work, "mock").unwrap();
+        let cp_seed = CheckpointStore::open(work.clone(), store_seed.checkpoints_dir()).unwrap();
+        let mut seed_agent = Agent::new(
+            MockLlm::with_stream(vec![
+                tool_calls_reply(vec![("r1", "read_file", r#"{"path":"f.txt"}"#)]),
+                text_reply("t1 done"),
+                tool_calls_reply(vec![(
+                    "w2",
+                    "write_file",
+                    r#"{"path":"f.txt","content":"v1\n"}"#,
+                )]),
+                text_reply("t2 done"),
+            ]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_seed),
+                ..AgentOptions::default()
+            },
+            Some(store_seed),
+            Vec::new(),
+        );
+        seed_agent
+            .run_turn(
+                "turn 1",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        seed_agent
+            .run_turn(
+                "turn 2",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        drop(seed_agent);
+
+        // 先在 epoch=0 读取 store_b / msgs_b / ver_b
+        let (store_a, _, msgs_a, ver_a) =
+            SessionStore::open_existing_with_version(sessions_dir.clone(), "sess_race").unwrap();
+        let (store_b, _, msgs_b, ver_b) =
+            SessionStore::open_existing_with_version(sessions_dir, "sess_race").unwrap();
+        assert_eq!(ver_b, 0);
+
+        // 在 Agent::new(agent_b) 之前，agent_a 完成压缩推进磁盘 `.jsonl` 结构版本至 1
+        let cp_a = CheckpointStore::open(work.clone(), store_a.checkpoints_dir()).unwrap();
+        let mut agent_a = Agent::new(
+            MockLlm::with_both(vec![], vec![text_reply("summary A")]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_a),
+                history_epoch: Some(ver_a),
+                ..AgentOptions::default()
+            },
+            Some(store_a),
+            msgs_a,
+        );
+        agent_a
+            .compact(None, &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 此时以旧 history_epoch=0 构造 agent_b：必须拒绝旧绑定表、保持 epoch=0 并拒绝压缩
+        let cp_b = CheckpointStore::open(work.clone(), store_b.checkpoints_dir()).unwrap();
+        let mut agent_b = Agent::new(
+            MockLlm::with_both(vec![], vec![text_reply("summary B stale")]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_b),
+                history_epoch: Some(ver_b),
+                ..AgentOptions::default()
+            },
+            Some(store_b),
+            msgs_b,
+        );
+        assert!(agent_b.list_checkpoints().is_empty());
+        assert_eq!(agent_b.bindings_epoch, 0);
+        let err = agent_b
+            .compact(None, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("epoch"), "{err:#}");
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_advances_memory_and_clears_sidecar_when_bindings_write_fails() {
+        let base = make_temp_dir("cp_compact_bindings_fail");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), "v0\n").unwrap();
+
+        let store =
+            SessionStore::create(sessions_dir.clone(), "sess_bfail".into(), &work, "mock").unwrap();
+        let bindings_path = store.checkpoints_dir().join(CHAT_BINDINGS_FILE);
+        let cp = CheckpointStore::open(work.clone(), store.checkpoints_dir()).unwrap();
+        let mut agent = Agent::new(
+            MockLlm::with_both(
+                vec![
+                    tool_calls_reply(vec![("r1", "read_file", r#"{"path":"f.txt"}"#)]),
+                    text_reply("t1 done"),
+                    tool_calls_reply(vec![(
+                        "w2",
+                        "write_file",
+                        r#"{"path":"f.txt","content":"v1\n"}"#,
+                    )]),
+                    text_reply("t2 done"),
+                ],
+                vec![text_reply("summary after write fail")],
+            ),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp),
+                ..AgentOptions::default()
+            },
+            Some(store),
+            Vec::new(),
+        );
+        agent
+            .run_turn(
+                "turn 1",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        agent
+            .run_turn(
+                "turn 2",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert!(bindings_path.is_file());
+        assert_eq!(agent.settled_len(), 8);
+        assert_eq!(agent.bindings_epoch, 0);
+
+        // 注入绑定文件落盘失败：CompactionRecord 已追加后，内存历史与 epoch 仍须同步推进且删除过期绑定文件
+        agent.fail_bindings_write = true;
+        let res = agent
+            .compact(None, &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.summarized_count > 0);
+        assert_eq!(agent.bindings_epoch, 1);
+        assert_eq!(agent.settled_len(), 2 + res.kept_count);
+        assert!(!bindings_path.exists(), "过期 chat_bindings.json 必须被清理以 fail-closed");
+
+        // 重新打开会话：磁盘 `.jsonl` 结构版本为 1、历史与内存一致且不再加载过期对话绑定
+        let (store_reopen, _, msgs_reopen, ver_reopen) =
+            SessionStore::open_existing_with_version(sessions_dir, "sess_bfail").unwrap();
+        assert_eq!(ver_reopen, 1);
+        assert_eq!(msgs_reopen.len(), agent.settled_len());
+        assert!(compact::is_compaction_summary(&msgs_reopen[0]));
+        let cp_reopen = CheckpointStore::open(work.clone(), store_reopen.checkpoints_dir()).unwrap();
+        let agent_reopen = Agent::new(
+            MockLlm::with_stream(vec![]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_reopen),
+                history_epoch: Some(ver_reopen),
+                ..AgentOptions::default()
+            },
+            Some(store_reopen),
+            msgs_reopen,
+        );
+        assert!(agent_reopen.list_checkpoints().is_empty());
+        assert_eq!(agent_reopen.bindings_epoch, 1);
 
         fs::remove_dir_all(base).unwrap();
     }

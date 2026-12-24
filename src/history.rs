@@ -165,6 +165,14 @@ impl ConversationHistory {
         };
         store.append_compaction(record)
     }
+
+    /// 读取持久化会话 `.jsonl` 的当前结构变更版本（未启用持久化时返回 `Ok(None)`）
+    pub fn structural_version(&self) -> Result<Option<u64>> {
+        self.session_store
+            .as_ref()
+            .map(SessionStore::structural_version)
+            .transpose()
+    }
 }
 
 #[cfg(test)]
