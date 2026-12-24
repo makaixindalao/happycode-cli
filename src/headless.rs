@@ -305,7 +305,6 @@ impl<W: Write> StreamJsonEmitter<W> {
             AgentEvent::AutoPruned { .. }
             | AgentEvent::AutoCompacted { .. }
             | AgentEvent::ParallelProgress { .. }
-            | AgentEvent::WorkflowStage { .. }
             | AgentEvent::PasteArchived { .. }
             | AgentEvent::PermissionGranted { .. }
             | AgentEvent::AwaitingApproval
@@ -511,7 +510,6 @@ impl JsonAccumulator {
             | AgentEvent::AutoPruned { .. }
             | AgentEvent::AutoCompacted { .. }
             | AgentEvent::ParallelProgress { .. }
-            | AgentEvent::WorkflowStage { .. }
             | AgentEvent::PasteArchived { .. }
             | AgentEvent::PermissionGranted { .. }
             | AgentEvent::AwaitingApproval

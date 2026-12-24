@@ -291,18 +291,12 @@ pub struct LinuxSandbox {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl LinuxSandbox {
-    #[allow(dead_code)]
-    pub fn detect() -> Self {
-        let executable = find_executable_in_path(BWRAP_EXECUTABLE);
-        Self::with_executable(executable)
-    }
-
     pub fn detect_for_policy(policy: &SandboxPolicy) -> Self {
         let executable = find_executable_in_path(BWRAP_EXECUTABLE);
         Self::with_executable_for_policy(executable, policy)
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_executable(executable: Option<PathBuf>) -> Self {
         // 默认按需要 `--unshare-net` 的严格隔离档位探测
         Self::with_executable_and_net(executable, true)

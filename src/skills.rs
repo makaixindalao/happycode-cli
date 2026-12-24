@@ -8,8 +8,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::llm::ToolDefinition;
 use crate::project;
+use crate::protocol::ToolDefinition;
 
 /// System Prompt 技能索引硬上限（2 KiB）
 pub const MAX_INDEX_BYTES: usize = 2 * 1024;

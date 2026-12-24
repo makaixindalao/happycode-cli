@@ -41,6 +41,7 @@ struct TrackedWorktree {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PidState {
     Alive,
+    #[cfg_attr(all(not(unix), not(test)), allow(dead_code))]
     Dead,
     Unknown,
 }
@@ -2436,6 +2437,22 @@ mod tests {
         mgr.cleanup_all();
     }
 
+    fn dead_pid_for_test() -> u32 {
+        #[cfg(unix)]
+        {
+            let mut child = Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .expect("spawn short-lived process");
+            assert!(child.wait().expect("wait short-lived process").success());
+            child.id()
+        }
+        #[cfg(not(unix))]
+        {
+            999_999_999
+        }
+    }
+
     #[test]
     fn cleanup_and_drop_and_orphan_recovery_leave_no_residue() {
         let root = TestDir::new("cleanup");
@@ -2473,19 +2490,18 @@ mod tests {
         assert_eq!(worktree_count(&repo), 1);
 
         // 模拟所属进程已退出后留下的带归属记录的孤儿 worktree
-        let dead_pid = {
-            let mut child = Command::new("sh")
-                .args(["-c", "exit 0"])
-                .spawn()
-                .expect("spawn short-lived process");
-            let status = child.wait().expect("wait short-lived process");
-            assert!(status.success());
-            child.id()
-        };
+        let dead_pid = dead_pid_for_test();
+        #[cfg(unix)]
         assert_eq!(
             probe_pid_state(dead_pid),
             PidState::Dead,
             "expected exited child pid to be Dead"
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            probe_pid_state(dead_pid),
+            PidState::Unknown,
+            "expected non-unix probe_pid_state to stay conservative"
         );
 
         let orphan_path = base_dir.join("orphan");
@@ -2512,7 +2528,20 @@ mod tests {
         assert_eq!(worktree_count(&repo), 2);
 
         let mgr_recover = WorktreeManager::detect(&repo, base_dir.clone()).expect("detect");
+        #[cfg(unix)]
         mgr_recover.cleanup_all();
+        #[cfg(not(unix))]
+        {
+            mgr_recover.cleanup_all_with(|_| PidState::Unknown);
+            assert!(orphan_path.exists(), "Unknown PID must preserve orphan worktree");
+            mgr_recover.cleanup_all_with(|pid| {
+                if pid == dead_pid {
+                    PidState::Dead
+                } else {
+                    PidState::Unknown
+                }
+            });
+        }
         assert!(!orphan_path.exists());
         assert!(!base_dir.exists());
         assert_eq!(worktree_count(&repo), 1);
@@ -2603,14 +2632,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         init_repo_with_commit(&repo);
 
-        let dead_pid = {
-            let mut child = Command::new("sh")
-                .args(["-c", "exit 0"])
-                .spawn()
-                .expect("spawn short-lived process");
-            assert!(child.wait().expect("wait").success());
-            child.id()
-        };
+        let dead_pid = dead_pid_for_test();
 
         let base = git(&repo, &["rev-parse", "HEAD"]);
         let wt_path = base_dir.join("u1");
@@ -2649,7 +2671,20 @@ mod tests {
         }
 
         // 管理器 A 完成孤儿回收并立即重建同名单元 u1（新 instance_id）
+        #[cfg(unix)]
         mgr_a.cleanup_all();
+        #[cfg(not(unix))]
+        {
+            mgr_a.cleanup_all_with(|_| PidState::Unknown);
+            assert!(wt_path.is_dir(), "Unknown PID must preserve orphan worktree");
+            mgr_a.cleanup_all_with(|pid| {
+                if pid == dead_pid {
+                    PidState::Dead
+                } else {
+                    PidState::Unknown
+                }
+            });
+        }
         assert!(!wt_path.exists());
         let new_wt = mgr_a.create_worktree("u1", &base).expect("recreate u1");
         fs::write(new_wt.path.join("new_wip.txt"), "new-generation-wip\n").unwrap();
@@ -2705,14 +2740,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         init_repo_with_commit(&repo);
 
-        let dead_pid = {
-            let mut child = Command::new("sh")
-                .args(["-c", "exit 0"])
-                .spawn()
-                .expect("spawn short-lived process");
-            assert!(child.wait().expect("wait").success());
-            child.id()
-        };
+        let dead_pid = dead_pid_for_test();
 
         let base = git(&repo, &["rev-parse", "HEAD"]);
         let wt_path = base_dir.join("u1");
@@ -2780,7 +2808,20 @@ mod tests {
         assert!(lock_path.is_file(), "stale lock file should remain on disk");
 
         // 后续管理器应立即取得锁、回收孤儿并清理 .lock / .json / base_dir
+        #[cfg(unix)]
         mgr.cleanup_all();
+        #[cfg(not(unix))]
+        {
+            mgr.cleanup_all_with(|_| PidState::Unknown);
+            assert!(wt_path.is_dir(), "Unknown PID must preserve orphan worktree");
+            mgr.cleanup_all_with(|pid| {
+                if pid == dead_pid {
+                    PidState::Dead
+                } else {
+                    PidState::Unknown
+                }
+            });
+        }
         assert!(!wt_path.exists());
         assert!(!owner_path.exists());
         assert!(!lock_path.exists());

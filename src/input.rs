@@ -631,11 +631,6 @@ impl FileIndex {
         index
     }
 
-    #[allow(dead_code)] // 由后续交互层单元接入
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     #[allow(dead_code)] // 供外部与测试读取缓存列表
     pub fn files(&self) -> &[String] {
         &self.files

@@ -4,7 +4,7 @@
 //! 停在底栏的输入行（输入法候选窗才会出现在正确位置），`Parked` 记录它到正文末尾的距离；每次写出都
 //! 先回到正文末尾，清除其后内容并续写正文，再重绘底栏。
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -695,6 +695,7 @@ fn stdin_ready(_wait_ms: u32) -> bool {
 /// 终端尺寸（列、行）；输出不是终端或终端不支持光标控制时返回 `None`
 #[cfg(unix)]
 pub fn terminal_size() -> Option<(usize, usize)> {
+    use std::io::IsTerminal;
     let stdout = io::stdout();
     if !stdout.is_terminal() || std::env::var_os("TERM").is_none_or(|term| term == "dumb") {
         return None;

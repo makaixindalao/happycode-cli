@@ -134,11 +134,6 @@ pub enum AgentEvent<'a> {
     ParallelProgress {
         label: &'a str,
     },
-    #[allow(dead_code)]
-    WorkflowStage {
-        stage: &'a str,
-        detail: &'a str,
-    },
     PasteArchived {
         path: &'a Path,
         line_count: usize,
