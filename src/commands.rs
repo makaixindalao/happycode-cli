@@ -63,7 +63,10 @@ impl Command {
     /// 解析内置斜杠命令；非内置命令或普通输入返回 `None`
     pub fn parse(input: &str) -> Option<Self> {
         let trimmed = input.trim();
-        if matches!(trimmed, "exit" | "quit" | "/quit") {
+        if trimmed.eq_ignore_ascii_case("exit")
+            || trimmed.eq_ignore_ascii_case("quit")
+            || trimmed.eq_ignore_ascii_case("/quit")
+        {
             return Some(Self::Exit);
         }
         let without_slash = trimmed.strip_prefix('/')?;
