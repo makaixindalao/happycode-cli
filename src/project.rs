@@ -127,6 +127,23 @@ pub fn project_config_path(work_dir: &Path) -> PathBuf {
 /// - 仅允许常规文件，并限制单文件最大读取体积为 256 KiB。
 #[allow(dead_code)]
 pub fn read_shared_file(path: &Path, repo_root: &Path) -> Result<String> {
+    let (content, truncated) = read_shared_file_prefix(path, repo_root, MAX_SHARED_FILE_BYTES)?;
+    if truncated {
+        anyhow::bail!(
+            "共享文件超过 {} 字节安全上限: {}",
+            MAX_SHARED_FILE_BYTES,
+            path.display()
+        );
+    }
+    Ok(content)
+}
+
+/// 经完整安全校验后，最多读取仓库内共享文件的前 `max_bytes` 字节。
+///
+/// 返回 `(content, truncated)`：当文件超过 `max_bytes` 时不会继续读入剩余内容，
+/// 并安全回退被截断边界处的半个多字节 UTF-8 字符。
+#[allow(dead_code)]
+pub fn read_shared_file_prefix(path: &Path, repo_root: &Path, max_bytes: u64) -> Result<(String, bool)> {
     use std::io::Read;
 
     let canonical_root = repo_root
@@ -165,18 +182,25 @@ pub fn read_shared_file(path: &Path, repo_root: &Path) -> Result<String> {
     let file = fs::File::open(&canonical)
         .with_context(|| format!("打开共享文件失败: {}", path.display()))?;
     let mut buf = Vec::new();
-    file.take(MAX_SHARED_FILE_BYTES + 1)
+    file.take(max_bytes + 1)
         .read_to_end(&mut buf)
         .with_context(|| format!("读取共享文件失败: {}", path.display()))?;
-    if buf.len() as u64 > MAX_SHARED_FILE_BYTES {
-        anyhow::bail!(
-            "共享文件超过 {} 字节安全上限: {}",
-            MAX_SHARED_FILE_BYTES,
-            path.display()
-        );
+    let truncated = buf.len() as u64 > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
     }
 
-    String::from_utf8(buf).with_context(|| format!("共享文件不是有效 UTF-8: {}", path.display()))
+    let text = match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).expect("valid_up_to 之前必为合法 UTF-8")
+        }
+        Err(_) => anyhow::bail!("共享文件不是有效 UTF-8: {}", path.display()),
+    };
+    Ok((text, truncated))
 }
 
 fn is_secret_shared_file(canonical: &Path, canonical_root: &Path) -> bool {
@@ -649,5 +673,15 @@ env = { SLACK_BOT_TOKEN = "xoxb-secret", PORT = "3000" }
         let huge = repo.path().join("huge.md");
         fs::write(&huge, vec![b'a'; (MAX_SHARED_FILE_BYTES + 1) as usize]).unwrap();
         assert!(read_shared_file(&huge, repo.path()).is_err());
+
+        // 前缀读取仅读取 max_bytes 并安全处理被截断的多字节字符与越界非法字节
+        let prefix_file = repo.path().join("prefix.md");
+        let mut prefix_bytes = b"ab".to_vec();
+        prefix_bytes.extend_from_slice("中".as_bytes());
+        prefix_bytes.push(0xFF);
+        fs::write(&prefix_file, &prefix_bytes).unwrap();
+        let (prefix, truncated) = read_shared_file_prefix(&prefix_file, repo.path(), 4).unwrap();
+        assert!(truncated);
+        assert_eq!(prefix, "ab");
     }
 }
