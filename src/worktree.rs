@@ -579,6 +579,7 @@ impl WorktreeManager {
     /// 扫描 `base_dir` 下归属记录确认属于本仓库且所属进程已明确退出的孤儿 worktree，
     /// 回收其目录、归属记录与未持有锁文件，执行 `git worktree prune` 并尝试移除空目录。
     /// 绝不触碰当前管理器活跃句柄或存活/未知 PID 状态的 worktree。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reclaim_orphans(&self) {
         self.reclaim_orphans_with(probe_pid_state);
     }
@@ -589,6 +590,85 @@ impl WorktreeManager {
         let active_units: BTreeSet<String> = active.keys().cloned().collect();
         let mut removed_paths: BTreeSet<PathBuf> = BTreeSet::new();
         self.reclaim_orphans_inner(&active_units, &mut removed_paths, &pid_probe);
+    }
+
+    /// 扫描 `self.base_dir` 以及 `worktrees_root` 下包含 `.hac-owners` 的同级历史会话子目录，
+    /// 回收归属记录确认属于本仓库且所属进程已明确退出的孤儿 worktree、归属记录与空会话目录，
+    /// 并在全部扫描结束后统一执行一次 `git worktree prune`。
+    ///
+    /// 仅当 `worktrees_root` 真实存在、为非符号链接目录、不等于仓库目录且 `self.base_dir`
+    /// 为其直接子目录时才执行同级扫描，绝不触碰无关目录、其他仓库孤儿、当前进程或
+    /// `Alive`/`Unknown` PID 状态的活跃 worktree。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn reclaim_orphans_under_root(&self, worktrees_root: &Path) {
+        self.reclaim_orphans_under_root_with(worktrees_root, probe_pid_state);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn reclaim_orphans_under_root_with(
+        &self,
+        worktrees_root: &Path,
+        pid_probe: impl Fn(u32) -> PidState,
+    ) {
+        let active_units: BTreeSet<String> = {
+            let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.keys().cloned().collect()
+        };
+        let mut removed_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        self.reclaim_orphans_in_dir(&self.base_dir, &active_units, &mut removed_paths, &pid_probe);
+
+        let base_dir_canon = resolve_path(&self.base_dir);
+        let repo_root_canon = resolve_path(&self.repo_root);
+        let root_meta = fs::symlink_metadata(worktrees_root).ok();
+        let root_is_real_dir = root_meta
+            .as_ref()
+            .is_some_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+        if root_is_real_dir {
+            let root_canon = resolve_path(worktrees_root);
+            if root_canon == repo_root_canon
+                || base_dir_canon.parent() != Some(root_canon.as_path())
+            {
+                tracing::warn!(
+                    worktrees_root = %worktrees_root.display(),
+                    base_dir = %self.base_dir.display(),
+                    repo_root = %self.repo_root.display(),
+                    "worktrees_root 等于仓库目录或并非 base_dir 直接父目录，跳过跨会话孤儿扫描"
+                );
+            } else if let Ok(entries) = fs::read_dir(&root_canon) {
+                let empty_active: BTreeSet<String> = BTreeSet::new();
+                for entry in entries.flatten() {
+                    let child_path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        continue;
+                    }
+                    let child_canon = resolve_path(&child_path);
+                    if child_canon == base_dir_canon || child_canon == repo_root_canon {
+                        continue;
+                    }
+                    let has_owners_dir = fs::symlink_metadata(owners_dir(&child_canon))
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                    if !has_owners_dir {
+                        continue;
+                    }
+                    self.reclaim_orphans_in_dir(
+                        &child_canon,
+                        &empty_active,
+                        &mut removed_paths,
+                        &pid_probe,
+                    );
+                }
+            }
+        } else if root_meta.is_some() {
+            tracing::warn!(
+                worktrees_root = %worktrees_root.display(),
+                "worktrees_root 为符号链接或非目录，跳过跨会话孤儿扫描"
+            );
+        }
+
+        let _ = self.run_prune();
     }
 
     /// 清理本管理器持有的全部 worktree，以及 `base_dir` 下归属记录确认属于本仓库且
@@ -647,13 +727,32 @@ impl WorktreeManager {
         removed_paths: &mut BTreeSet<PathBuf>,
         pid_probe: &impl Fn(u32) -> PidState,
     ) {
-        let base_dir_canon = resolve_path(&self.base_dir);
-        if self.base_dir.exists() {
+        self.reclaim_orphans_in_dir(&self.base_dir, active_units, removed_paths, pid_probe);
+        let _ = self.run_prune();
+    }
+
+    fn reclaim_orphans_in_dir(
+        &self,
+        target_base_dir: &Path,
+        active_units: &BTreeSet<String>,
+        removed_paths: &mut BTreeSet<PathBuf>,
+        pid_probe: &impl Fn(u32) -> PidState,
+    ) {
+        let is_real_dir = fs::symlink_metadata(target_base_dir)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+        if !is_real_dir {
+            return;
+        }
+        let base_dir_canon = resolve_path(target_base_dir);
+        let has_owners_dir = fs::symlink_metadata(owners_dir(&base_dir_canon))
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+        if has_owners_dir {
             for (owner_path, snapshot) in load_owner_records(&base_dir_canon) {
                 if active_units.contains(&snapshot.unit_id) {
                     continue;
                 }
                 if let Some(removed_path) = self.reclaim_orphan_candidate(
+                    &base_dir_canon,
                     &owner_path,
                     &snapshot,
                     removed_paths,
@@ -663,38 +762,35 @@ impl WorktreeManager {
                 }
             }
             cleanup_unowned_lock_files(&base_dir_canon);
+            remove_empty_owners_dir(&base_dir_canon);
         }
 
-        let _ = self.run_prune();
-        remove_empty_owners_dir(&base_dir_canon);
-
-        if self.base_dir.exists() {
-            let _ = fs::remove_dir(&self.base_dir);
-        }
+        let _ = fs::remove_dir(&base_dir_canon);
     }
 
     fn reclaim_orphan_candidate(
         &self,
+        target_base_dir_canon: &Path,
         owner_path: &Path,
         snapshot: &WorktreeOwnerRecord,
         already_removed: &BTreeSet<PathBuf>,
         pid_probe: &impl Fn(u32) -> PidState,
     ) -> Option<PathBuf> {
-        let base_dir_canon = resolve_path(&self.base_dir);
         if validate_unit_id(&snapshot.unit_id).is_err() {
             return None;
         }
         if snapshot.pid == std::process::id() {
             return None;
         }
-        let Ok(Some(_unit_lock)) = try_acquire_unit_lock(&base_dir_canon, &snapshot.unit_id) else {
+        let Ok(Some(_unit_lock)) = try_acquire_unit_lock(target_base_dir_canon, &snapshot.unit_id)
+        else {
             return None;
         };
 
         // 持锁期间重新读取并核验完整归属记录（含 instance_id 代次与 PID），
         // 避免并发回收或同名单元重建后使用过期快照误删新工作副本。
         self.reclaim_locked_orphan(
-            &base_dir_canon,
+            target_base_dir_canon,
             owner_path,
             Some(snapshot),
             already_removed,
@@ -773,7 +869,7 @@ impl WorktreeManager {
                 return None;
             }
         }
-        if self.remove_worktree_path(&owner_wt_canon) {
+        if self.remove_worktree_path_in(base_dir_canon, &owner_wt_canon) {
             let _ = fs::remove_file(owner_path);
             return Some(owner_wt_canon);
         }
@@ -879,8 +975,12 @@ impl WorktreeManager {
     }
 
     fn remove_worktree_path(&self, path: &Path) -> bool {
+        self.remove_worktree_path_in(&self.base_dir, path)
+    }
+
+    fn remove_worktree_path_in(&self, target_base_dir: &Path, path: &Path) -> bool {
         let target_canon = resolve_path(path);
-        let base_canon = resolve_path(&self.base_dir);
+        let base_canon = resolve_path(target_base_dir);
         let repo_canon = resolve_path(&self.repo_root);
         if target_canon == repo_canon
             || target_canon == base_canon
@@ -888,8 +988,8 @@ impl WorktreeManager {
         {
             tracing::warn!(
                 path = %path.display(),
-                base_dir = %self.base_dir.display(),
-                "拒绝删除 base_dir 之外或指向主仓库的 worktree 路径"
+                base_dir = %target_base_dir.display(),
+                "拒绝删除目标会话目录之外或指向主仓库的 worktree 路径"
             );
             return false;
         }
@@ -2657,13 +2757,18 @@ mod tests {
         let stale_snapshot = old_owner.clone();
 
         // 若单元锁正被持有，管理器 B 必须跳过而不删除
+        let base_dir_canon = resolve_path(&base_dir);
         {
             let _held = acquire_unit_lock(&base_dir, "u1").expect("acquire lock");
             assert!(
                 mgr_b
-                    .reclaim_orphan_candidate(&owner_path, &stale_snapshot, &BTreeSet::new(), &|_| {
-                        PidState::Dead
-                    })
+                    .reclaim_orphan_candidate(
+                        &base_dir_canon,
+                        &owner_path,
+                        &stale_snapshot,
+                        &BTreeSet::new(),
+                        &|_| PidState::Dead,
+                    )
                     .is_none()
             );
             assert!(wt_path.is_dir());
@@ -2694,9 +2799,13 @@ mod tests {
         // 管理器 B 恢复执行并尝试用过期快照回收（即使强行模拟 Dead），也必须拒绝删除新副本
         assert!(
             mgr_b
-                .reclaim_orphan_candidate(&owner_path, &stale_snapshot, &BTreeSet::new(), &|_| {
-                    PidState::Dead
-                })
+                .reclaim_orphan_candidate(
+                    &base_dir_canon,
+                    &owner_path,
+                    &stale_snapshot,
+                    &BTreeSet::new(),
+                    &|_| PidState::Dead,
+                )
                 .is_none()
         );
         assert!(new_wt.path.is_dir());
@@ -3896,5 +4005,217 @@ mod tests {
         remove_empty_owners_dir(&base_dir);
         let _ = fs::remove_dir(&base_dir);
         assert_eq!(worktree_count(&repo), 1);
+    }
+
+    #[test]
+    fn reclaim_orphans_under_root_reclaims_dead_history_and_enforces_boundaries() {
+        let root = TestDir::new("reclaim_under_root");
+        let repo = root.path().join("repo");
+        let other_repo = root.path().join("other_repo");
+        let worktrees_root = root.path().join("worktrees");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&other_repo).unwrap();
+        fs::create_dir_all(&worktrees_root).unwrap();
+        init_repo_with_commit(&repo);
+        init_repo_with_commit(&other_repo);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        let other_base = git(&other_repo, &["rev-parse", "HEAD"]);
+
+        let dead_pid = 888_888_201u32;
+        let live_pid = 888_888_202u32;
+        let unknown_pid = 888_888_203u32;
+        let self_pid = std::process::id();
+        let probe = |pid: u32| {
+            if pid == dead_pid || pid == self_pid {
+                PidState::Dead
+            } else if pid == live_pid {
+                PidState::Alive
+            } else {
+                PidState::Unknown
+            }
+        };
+
+        // 1. 历史会话目录 sess_old_dead：本仓库死 PID 孤儿 + 无归属残留锁
+        let sess_old_dead = worktrees_root.join("sess_old_dead");
+        let (dead_wt, dead_owner) =
+            create_owned_worktree(&repo, &sess_old_dead, "dead_u", &base, dead_pid, "dead-gen");
+        let dead_stale_lock = unit_lock_path(&sess_old_dead, "stale-lock");
+        fs::write(&dead_stale_lock, b"").unwrap();
+
+        // 2. 历史会话目录 sess_old_alive：Alive 与 Unknown PID 并发 worktree 均应完整保留
+        let sess_old_alive = worktrees_root.join("sess_old_alive");
+        let (live_wt, live_owner) =
+            create_owned_worktree(&repo, &sess_old_alive, "live_u", &base, live_pid, "live-gen");
+        let (unknown_wt, unknown_owner) = create_owned_worktree(
+            &repo,
+            &sess_old_alive,
+            "unknown_u",
+            &base,
+            unknown_pid,
+            "unknown-gen",
+        );
+
+        // 3. 历史会话目录 sess_old_self：即使 pid_probe 返回 Dead，也不得回收当前进程 PID
+        let sess_old_self = worktrees_root.join("sess_old_self");
+        let (self_wt, self_owner) =
+            create_owned_worktree(&repo, &sess_old_self, "self_u", &base, self_pid, "self-gen");
+
+        // 4. 历史会话目录 sess_other_repo：归属另一 Git 仓库且 PID 为 Dead，必须保留
+        let sess_other_repo = worktrees_root.join("sess_other_repo");
+        let (foreign_wt, foreign_owner) = create_owned_worktree(
+            &other_repo,
+            &sess_other_repo,
+            "foreign_u",
+            &other_base,
+            dead_pid,
+            "foreign-gen",
+        );
+
+        // 5. 无关空目录（不含 .hac-owners）与同级普通文件必须完整保留
+        let unrelated_empty_dir = worktrees_root.join("unrelated_empty_dir");
+        fs::create_dir_all(&unrelated_empty_dir).unwrap();
+        let unrelated_file = worktrees_root.join("README.txt");
+        fs::write(&unrelated_file, "keep\n").unwrap();
+
+        // 6. 软链会话目录应跳过（unix）
+        #[cfg(unix)]
+        let (symlink_target, symlink_dir, symlink_wt, symlink_owner) = {
+            let target = root.path().join("external_sess_target");
+            let (wt, owner) =
+                create_owned_worktree(&repo, &target, "sym_u", &base, dead_pid, "sym-gen");
+            let link = worktrees_root.join("sess_symlink");
+            std::os::unix::fs::symlink(&target, &link).expect("create session symlink");
+            (target, link, wt, owner)
+        };
+
+        // 7. 误传非直接父目录（root.path()）、符号链接根（unix）或 repo_root 时必须安全拒绝同级扫描
+        let sess_new = worktrees_root.join("sess_new");
+        assert!(!sess_new.exists());
+        let mgr_new = WorktreeManager::detect(&repo, sess_new.clone()).expect("detect sess_new");
+
+        mgr_new.reclaim_orphans_under_root_with(root.path(), probe);
+        assert!(dead_wt.is_dir(), "非直接父目录误传时不得扫描并回收 sess_old_dead");
+        assert!(dead_owner.is_file());
+
+        let repo_sess_dead = repo.join("repo_sess_dead");
+        let (repo_dead_wt, repo_dead_owner) = create_owned_worktree(
+            &repo,
+            &repo_sess_dead,
+            "repo_dead_u",
+            &base,
+            dead_pid,
+            "rd-gen",
+        );
+        let mgr_in_repo =
+            WorktreeManager::detect(&repo, repo.join("sess_in_repo")).expect("detect mgr_in_repo");
+        mgr_in_repo.reclaim_orphans_under_root_with(&repo, probe);
+        assert!(repo_dead_wt.is_dir(), "传入 repo_root 时不得扫描并回收同级目录");
+        let _ = fs::remove_file(&repo_dead_owner);
+        git(
+            &repo,
+            &["worktree", "remove", "--force", repo_dead_wt.to_str().unwrap()],
+        );
+        remove_empty_owners_dir(&repo_sess_dead);
+        let _ = fs::remove_dir(&repo_sess_dead);
+
+        #[cfg(unix)]
+        {
+            let link_root = root.path().join("worktrees_link");
+            std::os::unix::fs::symlink(&worktrees_root, &link_root).expect("create root symlink");
+            mgr_new.reclaim_orphans_under_root_with(&link_root, probe);
+            assert!(dead_wt.is_dir(), "传入符号链接根目录时不得扫描并回收 sess_old_dead");
+            let _ = fs::remove_file(&link_root);
+        }
+
+        // 8. 传入合法 worktrees_root 执行跨会话孤儿回收（此时 sess_new 尚未创建）
+        mgr_new.reclaim_orphans_under_root_with(&worktrees_root, probe);
+
+        assert!(!sess_new.exists(), "尚未创建的新会话目录不应被副作用创建");
+        assert!(!dead_wt.exists());
+        assert!(!dead_owner.exists());
+        assert!(!dead_stale_lock.exists());
+        assert!(!owners_dir(&sess_old_dead).exists());
+        assert!(!sess_old_dead.exists());
+
+        assert!(live_wt.is_dir());
+        assert!(live_owner.is_file());
+        assert!(unknown_wt.is_dir());
+        assert!(unknown_owner.is_file());
+        assert!(self_wt.is_dir());
+        assert!(self_owner.is_file());
+        assert!(foreign_wt.is_dir());
+        assert!(foreign_owner.is_file());
+        assert!(unrelated_empty_dir.is_dir());
+        assert!(unrelated_file.is_file());
+        #[cfg(unix)]
+        {
+            assert!(symlink_dir.is_symlink());
+            assert!(symlink_target.is_dir());
+            assert!(symlink_wt.is_dir());
+            assert!(symlink_owner.is_file());
+        }
+
+        // 9. 验证 remove_worktree_path_in 严格拒绝目标会话目录之外的路径
+        assert!(!mgr_new.remove_worktree_path_in(&sess_old_dead, &live_wt));
+        assert!(live_wt.is_dir());
+
+        // 清理测试现场
+        for (r, wt, owner) in [
+            (&repo, &live_wt, &live_owner),
+            (&repo, &unknown_wt, &unknown_owner),
+            (&repo, &self_wt, &self_owner),
+            (&other_repo, &foreign_wt, &foreign_owner),
+        ] {
+            let _ = fs::remove_file(owner);
+            git(r, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&symlink_owner);
+            git(
+                &repo,
+                &["worktree", "remove", "--force", symlink_wt.to_str().unwrap()],
+            );
+            let _ = fs::remove_file(&symlink_dir);
+            remove_empty_owners_dir(&symlink_target);
+        }
+        for dir in [&sess_old_alive, &sess_old_self, &sess_other_repo] {
+            remove_empty_owners_dir(dir);
+            let _ = fs::remove_dir(dir);
+        }
+
+        // 10. 公开接口 reclaim_orphans_under_root() 使用真实 probe_pid_state 跨会话回收死 PID 孤儿
+        let real_dead_pid = dead_pid_for_test();
+        let sess_real_dead = worktrees_root.join("sess_real_dead");
+        let (real_dead_wt, real_dead_owner) = create_owned_worktree(
+            &repo,
+            &sess_real_dead,
+            "real_dead_u",
+            &base,
+            real_dead_pid,
+            "real-dead-gen",
+        );
+        mgr_new.reclaim_orphans_under_root(&worktrees_root);
+        #[cfg(unix)]
+        {
+            assert!(!real_dead_wt.exists());
+            assert!(!real_dead_owner.exists());
+            assert!(!sess_real_dead.exists());
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(real_dead_wt.is_dir());
+            assert!(real_dead_owner.is_file());
+            let _ = fs::remove_file(&real_dead_owner);
+            git(
+                &repo,
+                &["worktree", "remove", "--force", real_dead_wt.to_str().unwrap()],
+            );
+            remove_empty_owners_dir(&sess_real_dead);
+            let _ = fs::remove_dir(&sess_real_dead);
+        }
+        assert!(unrelated_empty_dir.is_dir());
+        assert_eq!(worktree_count(&repo), 1);
+        assert_eq!(worktree_count(&other_repo), 1);
     }
 }
