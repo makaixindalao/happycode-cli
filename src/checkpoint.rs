@@ -444,6 +444,11 @@ impl CheckpointStore {
         Ok(summary)
     }
 
+    /// 返回快照存储目录路径（供上层持久化关联会话绑定元数据）
+    pub fn store_dir(&self) -> &Path {
+        &self.store_dir
+    }
+
     /// 按创建/索引顺序返回所有快照摘要
     pub fn list(&self) -> Vec<CheckpointSummary> {
         self.records.iter().map(summarize).collect()

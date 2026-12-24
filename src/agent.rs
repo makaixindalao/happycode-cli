@@ -1,10 +1,13 @@
 use anyhow::{Result, bail};
 use futures_util::future::join_all;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -47,6 +50,16 @@ const MAX_DISPATCH_REPORT_BYTES: usize = 8 * 1024;
 const MAX_SUBAGENT_HOOK_FEEDBACK_BYTES: usize = 1024;
 /// 钩子反馈事件预览文本最大字节数（UTF-8 安全截断）
 const MAX_HOOK_PREVIEW_BYTES: usize = 120;
+/// 持久化有效对话快照边界的文件名（存于 `CheckpointStore::store_dir()` 下）
+const CHAT_BINDINGS_FILE: &str = "chat_bindings.json";
+
+static BINDINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Serialize, Deserialize)]
+struct PersistedChatBindings {
+    session_id: String,
+    bindings: BTreeMap<String, usize>,
+}
 
 /// 触发 `ask` 规则时的人工审批请求载荷
 pub struct ToolApprovalRequest<'a> {
@@ -269,6 +282,7 @@ pub struct Agent<C: LlmClient> {
     roles: Arc<AgentRoleRegistry>,
     checkpoints: Option<Arc<Mutex<CheckpointStore>>>,
     checkpoints_enabled: bool,
+    checkpoints_store_dir: Option<PathBuf>,
     worktrees: Option<Arc<WorktreeManager>>,
     worktrees_base_parent: Option<PathBuf>,
     /// 仅追踪本会话生命周期内仍有效的对话快照边界（跨压缩重映射，跨回退/吸收失效）
@@ -324,21 +338,6 @@ impl<C: LlmClient> Agent<C> {
         );
         tools.apply_sandbox_policy(sandbox_policy);
 
-        let checkpoints_enabled = options.checkpoints.is_some();
-        let worktrees_base_parent = options.worktrees.as_ref().map(|wt| {
-            let base = wt.base_dir();
-            if base
-                .file_name()
-                .is_some_and(|n| n == std::ffi::OsStr::new(&session_id))
-            {
-                base.parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| base.to_path_buf())
-            } else {
-                base.to_path_buf()
-            }
-        });
-
         let skills = Arc::new(options.skills);
         let mcp = Arc::new(options.mcp);
         let hooks = Arc::new(options.hooks);
@@ -352,7 +351,35 @@ impl<C: LlmClient> Agent<C> {
             &skills,
             &roles,
         );
+        let checkpoints_enabled = options.checkpoints.is_some();
+        let checkpoints_store_dir = options
+            .checkpoints
+            .as_ref()
+            .map(|c| c.store_dir().to_path_buf());
         let history = ConversationHistory::new(system_prompt, session_store, restored_messages);
+        let chat_checkpoint_indices = match &options.checkpoints {
+            Some(cp) => load_chat_bindings(
+                cp.store_dir(),
+                &session_id,
+                cp,
+                history.settled_len(),
+            ),
+            None => HashMap::new(),
+        };
+
+        let worktrees_base_parent = options.worktrees.as_ref().map(|wt| {
+            let base = wt.base_dir();
+            if base
+                .file_name()
+                .is_some_and(|n| n == std::ffi::OsStr::new(&session_id))
+            {
+                base.parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| base.to_path_buf())
+            } else {
+                base.to_path_buf()
+            }
+        });
 
         Self {
             client: Arc::new(client),
@@ -376,9 +403,10 @@ impl<C: LlmClient> Agent<C> {
             #[cfg_attr(test, allow(clippy::arc_with_non_send_sync))]
             checkpoints: options.checkpoints.map(|c| Arc::new(Mutex::new(c))),
             checkpoints_enabled,
+            checkpoints_store_dir,
             worktrees: options.worktrees.map(Arc::new),
             worktrees_base_parent,
-            chat_checkpoint_indices: HashMap::new(),
+            chat_checkpoint_indices,
             subagents_dir,
             max_turns: options.max_turns,
             allowed_tools: options.allowed_tools,
@@ -556,6 +584,7 @@ impl<C: LlmClient> Agent<C> {
                 .rewind_to(keep_settled, Some(checkpoint_id.to_string()))?;
             self.chat_checkpoint_indices
                 .retain(|_, &mut idx| idx <= keep_settled);
+            self.persist_chat_bindings();
             self.last_usage = None;
             if self.history.settled_len() == 0 {
                 self.last_sent_mode = None;
@@ -675,14 +704,22 @@ impl<C: LlmClient> Agent<C> {
             self.tools.add_extra_read_dir(self.subagents_dir.clone());
             self.tools.set_outputs_dir(Some(store.outputs_dir()));
             if self.checkpoints_enabled {
-                self.checkpoints = match CheckpointStore::open(
+                match CheckpointStore::open(
                     self.tools.root().to_path_buf(),
                     store.checkpoints_dir(),
                 ) {
                     Ok(cp) => {
+                        let store_dir = cp.store_dir().to_path_buf();
+                        self.chat_checkpoint_indices = load_chat_bindings(
+                            &store_dir,
+                            &self.session_id,
+                            &cp,
+                            0,
+                        );
+                        self.checkpoints_store_dir = Some(store_dir);
                         #[cfg_attr(test, allow(clippy::arc_with_non_send_sync))]
                         {
-                            Some(Arc::new(Mutex::new(cp)))
+                            self.checkpoints = Some(Arc::new(Mutex::new(cp)));
                         }
                     }
                     Err(err) => {
@@ -691,10 +728,12 @@ impl<C: LlmClient> Agent<C> {
                             error = %err,
                             "切换会话后重建 Checkpoint 存储失败"
                         );
-                        None
+                        self.checkpoints_store_dir = None;
+                        self.checkpoints = None;
                     }
-                };
+                }
             } else {
+                self.checkpoints_store_dir = None;
                 self.checkpoints = None;
             }
             self.history.clear(Some(store));
@@ -704,6 +743,7 @@ impl<C: LlmClient> Agent<C> {
             self.tools.set_extra_read_dir(None);
             self.tools.add_extra_read_dir(self.subagents_dir.clone());
             self.tools.set_outputs_dir(None);
+            self.checkpoints_store_dir = None;
             self.checkpoints = None;
             self.history.clear(None);
         }
@@ -730,7 +770,7 @@ impl<C: LlmClient> Agent<C> {
         focus: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<CompactionResult>> {
-        self.compact_internal(true, focus, cancel, None).await
+        self.compact_internal(true, focus, cancel, None, None).await
     }
 
     /// 执行一轮用户对话（带细粒度权限裁决、钩子校验、自动快照、并发只读工具与多子代理波次调度）
@@ -887,7 +927,7 @@ impl<C: LlmClient> Agent<C> {
             self.deliver_follow_ups(on_event);
 
             match self
-                .maybe_auto_manage_context(cancel, on_event, turn_settled_len)
+                .maybe_auto_manage_context(cancel, on_event, turn_settled_len, step == 0)
                 .await
             {
                 Ok(true) => {
@@ -970,8 +1010,19 @@ impl<C: LlmClient> Agent<C> {
                                 error = %err,
                                 "触发上下文窗口超限，尝试自动压缩并重试一次"
                             );
+                            let max_cut_index = if step == 1 {
+                                turn_settled_len.map(|s| 1 + s)
+                            } else {
+                                None
+                            };
                             match self
-                                .compact_internal(false, None, cancel, Some(turn_settled_len))
+                                .compact_internal(
+                                    false,
+                                    None,
+                                    cancel,
+                                    Some(turn_settled_len),
+                                    max_cut_index,
+                                )
                                 .await
                             {
                                 Ok(Some(res)) => {
@@ -1064,12 +1115,12 @@ impl<C: LlmClient> Agent<C> {
                         tool_output: None,
                         assistant_text,
                     };
-                    let hook_outcome = self.hooks.run(&stop_input, cancel).await;
+                    let hook_res = self.hooks.run_detailed(&stop_input, cancel).await;
                     if cancel.is_cancelled() {
                         self.handle_mid_turn_cancel(*turn_checkpoint, persisted_up_to);
                         return Err(Cancelled.into());
                     }
-                    match hook_outcome {
+                    match hook_res.outcome {
                         HookOutcome::Allow => {}
                         HookOutcome::Feedback(fb) => {
                             let preview = preview_hook_text(&fb);
@@ -1077,14 +1128,18 @@ impl<C: LlmClient> Agent<C> {
                                 event: HookEvent::Stop,
                                 preview: &preview,
                             });
-                            if !fb.trim().is_empty() {
+                            if let Some(actionable) = hook_res
+                                .actionable_feedback
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
                                 if stop_hook_feedback_continuations
                                     < MAX_STOP_HOOK_FEEDBACK_CONTINUATIONS
                                 {
                                     stop_hook_feedback_continuations += 1;
                                     let reminder = format!(
-                                        "<hook-feedback event=\"stop\">\n{}\n</hook-feedback>\n请根据上述 Stop 钩子反馈补充检查或说明。",
-                                        fb.trim()
+                                        "<hook-feedback event=\"stop\">\n{actionable}\n</hook-feedback>\n请根据上述 Stop 钩子反馈补充检查或说明。"
                                     );
                                     self.history.push(Message::user(reminder));
                                     self.history
@@ -1096,6 +1151,12 @@ impl<C: LlmClient> Agent<C> {
                                     session_id = %self.session_id,
                                     limit = MAX_STOP_HOOK_FEEDBACK_CONTINUATIONS,
                                     "Stop 钩子反馈已达到续跑上限，停止继续续跑"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    session_id = %self.session_id,
+                                    detail = %preview,
+                                    "Stop 钩子非严格执行告警已忽略续跑"
                                 );
                             }
                         }
@@ -1557,8 +1618,7 @@ impl<C: LlmClient> Agent<C> {
         output
     }
 
-    fn needs_main_workspace_pre_edit(
-        &self,
+    fn needs_turn_pre_edit_checkpoint(
         role_def: &AgentRoleDef,
         spec_isolation: AgentIsolation,
     ) -> bool {
@@ -1570,10 +1630,24 @@ impl<C: LlmClient> Agent<C> {
         } else {
             spec_isolation
         };
-        match effective {
-            AgentIsolation::ReadOnly | AgentIsolation::Worktree => false,
-            AgentIsolation::Auto => self.worktrees.is_none(),
-            AgentIsolation::OwnedPaths | AgentIsolation::None => true,
+        effective != AgentIsolation::ReadOnly
+    }
+
+    fn persist_chat_bindings(&self) {
+        let Some(store_dir) = &self.checkpoints_store_dir else {
+            return;
+        };
+        if let Err(err) =
+            write_chat_bindings_atomic(store_dir, &self.session_id, &self.chat_checkpoint_indices)
+        {
+            let path = store_dir.join(CHAT_BINDINGS_FILE);
+            let _ = fs::remove_file(&path);
+            tracing::warn!(
+                session_id = %self.session_id,
+                path = %path.display(),
+                error = %err,
+                "持久化对话快照绑定失败，已清理旧绑定文件以防恢复错位"
+            );
         }
     }
 
@@ -1601,6 +1675,7 @@ impl<C: LlmClient> Agent<C> {
                 if let Some(chat_idx) = turn_settled_len {
                     self.chat_checkpoint_indices
                         .insert(summary.id.clone(), chat_idx);
+                    self.persist_chat_bindings();
                 }
                 *turn_pre_edit_captured = true;
                 tracing::debug!(
@@ -1891,10 +1966,10 @@ impl<C: LlmClient> Agent<C> {
             });
         }
 
-        // 若本波次包含直接写入主工作区的 worker，先执行与主代理共享的 TurnPreEdit 快照保护（失败即阻断写入）
+        // 若本波次包含任何可写 worker（直写主区或 Git worktree 合入主区），先执行与主代理共享的 TurnPreEdit 快照保护
         let needs_pre_edit = drafts
             .iter()
-            .any(|d| self.needs_main_workspace_pre_edit(&d.role_def, d.isolation));
+            .any(|d| Self::needs_turn_pre_edit_checkpoint(&d.role_def, d.isolation));
         let pre_edit_error = if needs_pre_edit && !*turn_pre_edit_captured {
             self.ensure_turn_pre_edit_checkpoint(
                 turn_settled_len,
@@ -1913,7 +1988,7 @@ impl<C: LlmClient> Agent<C> {
         let mut ui_ids: Vec<usize> = Vec::new();
         for draft in drafts {
             if let Some(err_msg) = &pre_edit_error
-                && self.needs_main_workspace_pre_edit(&draft.role_def, draft.isolation)
+                && Self::needs_turn_pre_edit_checkpoint(&draft.role_def, draft.isolation)
             {
                 plans[draft.plan_pos].immediate_output = Some(err_msg.clone());
                 continue;
@@ -2207,12 +2282,12 @@ impl<C: LlmClient> Agent<C> {
             }
         }
 
-        // 若 DAG 包含直接修改主工作区的 worker，先建立本轮 TurnPreEdit 保护快照（失败即阻断调度）
+        // 若 DAG 包含任何可写 worker（直写主区或 Git worktree 合入主区），先建立本轮 TurnPreEdit 保护快照（失败即阻断调度）
         let needs_pre_edit = args.tasks.iter().any(|task| {
             let role_key = task.role.trim().to_ascii_lowercase();
             self.roles
                 .get(&role_key)
-                .is_some_and(|def| self.needs_main_workspace_pre_edit(def, task.isolation))
+                .is_some_and(|def| Self::needs_turn_pre_edit_checkpoint(def, task.isolation))
         });
         if needs_pre_edit
             && !*turn_pre_edit_captured
@@ -2237,14 +2312,11 @@ impl<C: LlmClient> Agent<C> {
         let mut env = self.subagent_env();
         env.permissions = env_permissions;
         let child_cancel = cancel.child_token();
-        let wave_report = match subagent::run_subagent_dag(&env, args.tasks, child_cancel, |p| {
+        let dag_result = subagent::run_subagent_dag(&env, args.tasks, child_cancel, |p| {
             forward_subagent_progress(p, &ui_ids, true, on_event);
         })
         .await
-        {
-            Ok(report) => report,
-            Err(err) => return format!("Error: dispatch_tasks 调度失败: {err:#}"),
-        };
+        .map_err(|err| format!("Error: dispatch_tasks 调度失败: {err:#}"));
 
         let mut feedbacks = Vec::new();
         if let Some(fb) = pre_feedback
@@ -2253,8 +2325,12 @@ impl<C: LlmClient> Agent<C> {
             feedbacks.push((HookEvent::PreToolUse, false, fb));
         }
 
-        let hook_preview = self.format_wave_execution_report_capped(&wave_report, &feedbacks);
+        // 先用纯内存预览（spill = false）传给 PostToolUse，避免重复落盘并保证错误分支同样经过后置钩子
         if self.hooks.has_hooks_for(HookEvent::PostToolUse) && !cancel.is_cancelled() {
+            let hook_preview = match &dag_result {
+                Ok(report) => self.format_wave_execution_report_capped(report, &feedbacks, false),
+                Err(err_msg) => self.format_dispatch_error_capped(err_msg, &feedbacks, false),
+            };
             let input = self.build_tool_hook_input(
                 HookEvent::PostToolUse,
                 "dispatch_tasks",
@@ -2285,7 +2361,10 @@ impl<C: LlmClient> Agent<C> {
                 }
             }
         }
-        self.format_wave_execution_report_capped(&wave_report, &feedbacks)
+        match &dag_result {
+            Ok(report) => self.format_wave_execution_report_capped(report, &feedbacks, true),
+            Err(err_msg) => self.format_dispatch_error_capped(err_msg, &feedbacks, true),
+        }
     }
 
     fn cap_subagent_output_with_feedback(
@@ -2357,10 +2436,60 @@ impl<C: LlmClient> Agent<C> {
         }
     }
 
+    fn format_dispatch_error_capped(
+        &self,
+        err_msg: &str,
+        feedbacks: &[(HookEvent, bool, String)],
+        spill: bool,
+    ) -> String {
+        let fb_blocks: Vec<String> = feedbacks
+            .iter()
+            .filter_map(|(ev, blocked, text)| format_hook_feedback_block(*ev, *blocked, text))
+            .collect();
+        let fb_combined = fb_blocks.join("\n\n");
+        let full = if fb_combined.is_empty() {
+            err_msg.to_string()
+        } else {
+            format!("{err_msg}\n\n{fb_combined}")
+        };
+        if full.len() <= MAX_DISPATCH_REPORT_BYTES {
+            return full;
+        }
+        let saved_path = if spill {
+            self.tools.spill_output("dispatch_tasks", &full)
+        } else {
+            None
+        };
+        let header = truncate_utf8_str(err_msg, 1024);
+        let note = match &saved_path {
+            Some(path) => format!(
+                "\nfull_report: {}（总长 {} 字节，已超过 {} 字节上限）",
+                path.display(),
+                full.len(),
+                MAX_DISPATCH_REPORT_BYTES
+            ),
+            None => format!("\n... (已截断，原长 {} 字节)", full.len()),
+        };
+        let mut out = format!("{header}{note}");
+        if !fb_combined.is_empty() && out.len() < MAX_DISPATCH_REPORT_BYTES {
+            let max_fb = MAX_DISPATCH_REPORT_BYTES
+                .saturating_sub(out.len() + 2)
+                .min(MAX_SUBAGENT_HOOK_FEEDBACK_BYTES);
+            let snippet =
+                truncate_hook_feedback_to_budget(&fb_combined, max_fb, saved_path.as_deref());
+            if !snippet.is_empty() && out.len() + 2 + snippet.len() <= MAX_DISPATCH_REPORT_BYTES {
+                out.push_str("\n\n");
+                out.push_str(&snippet);
+            }
+        }
+        truncate_utf8_str(&out, MAX_DISPATCH_REPORT_BYTES)
+    }
+
     fn format_wave_execution_report_capped(
         &self,
         report: &WaveExecutionReport,
         feedbacks: &[(HookEvent, bool, String)],
+        spill: bool,
     ) -> String {
         let mut sections = Vec::new();
         let cp_part = if report.checkpoint_ids.is_empty() {
@@ -2427,8 +2556,12 @@ impl<C: LlmClient> Agent<C> {
             return full;
         }
 
-        // 超出总预算：完整明细落盘至 outputs_dir，主代理仅接收定长摘要与文件路径
-        let saved_path = self.tools.spill_output("dispatch_tasks", &full);
+        // 超出总预算：仅在最终输出阶段（spill=true）落盘一次至 outputs_dir，主代理仅接收定长摘要与路径
+        let saved_path = if spill {
+            self.tools.spill_output("dispatch_tasks", &full)
+        } else {
+            None
+        };
         let mut compact_lines = Vec::new();
         compact_lines.push(truncate_utf8_str(&header, 512));
         for line in merge_lines {
@@ -2441,8 +2574,12 @@ impl<C: LlmClient> Agent<C> {
                 full.len(),
                 MAX_DISPATCH_REPORT_BYTES
             )),
-            None => compact_lines.push(format!(
+            None if spill => compact_lines.push(format!(
                 "full_report: (未配置 outputs_dir，原长 {} 字节，请按需查阅各任务 trace)",
+                full.len()
+            )),
+            None => compact_lines.push(format!(
+                "full_report: (预览模式未落盘，原长 {} 字节)",
                 full.len()
             )),
         }
@@ -2669,6 +2806,7 @@ impl<C: LlmClient> Agent<C> {
         cancel: &CancellationToken,
         on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
         turn_settled_len: &mut Option<usize>,
+        preserve_turn_boundary: bool,
     ) -> Result<bool> {
         let current = self.estimated_context_tokens();
         let prune_at = compact::prune_threshold(self.model_limits);
@@ -2695,10 +2833,15 @@ impl<C: LlmClient> Agent<C> {
 
         let after_prune = self.estimated_context_tokens();
         let compact_at = compact::auto_compact_threshold(self.model_limits);
+        let max_cut_index = if preserve_turn_boundary {
+            turn_settled_len.map(|s| 1 + s)
+        } else {
+            None
+        };
 
         if after_prune >= compact_at
             && let Some(res) = self
-                .compact_internal(false, None, cancel, Some(turn_settled_len))
+                .compact_internal(false, None, cancel, Some(turn_settled_len), max_cut_index)
                 .await?
         {
             on_event(AgentEvent::AutoCompacted {
@@ -2719,6 +2862,7 @@ impl<C: LlmClient> Agent<C> {
         focus: Option<&str>,
         cancel: &CancellationToken,
         turn_settled_len: Option<&mut Option<usize>>,
+        max_cut_index: Option<usize>,
     ) -> Result<Option<CompactionResult>> {
         let Some(plan) = compact::prepare_compaction(
             self.history.messages(),
@@ -2729,6 +2873,17 @@ impl<C: LlmClient> Agent<C> {
         ) else {
             return Ok(None);
         };
+        if let Some(limit) = max_cut_index
+            && plan.cut_index > limit
+        {
+            tracing::warn!(
+                session_id = %self.session_id,
+                cut_index = plan.cut_index,
+                max_cut_index = limit,
+                "压缩切点将越过当前未完成首步的起始边界，跳过压缩以保持可回退性"
+            );
+            return Ok(None);
+        }
 
         let outcome = self
             .client
@@ -2750,7 +2905,7 @@ impl<C: LlmClient> Agent<C> {
         );
         self.last_usage = None;
 
-        // 同步重映射跨压缩边界的快照与当前轮次起始位置；已被摘要吸收的绑定立即失效
+        // 同步重映射跨压缩边界的快照与当前轮次起始位置；已被摘要吸收的绑定立即失效并落盘
         let mut remapped_checkpoints = HashMap::new();
         for (cp_id, old_idx) in self.chat_checkpoint_indices.drain() {
             if let Some(new_idx) = remap_settled_index(old_idx, plan.cut_index) {
@@ -2758,6 +2913,7 @@ impl<C: LlmClient> Agent<C> {
             }
         }
         self.chat_checkpoint_indices = remapped_checkpoints;
+        self.persist_chat_bindings();
         if let Some(slot) = turn_settled_len {
             *slot = slot.and_then(|old| remap_settled_index(old, plan.cut_index));
         }
@@ -2800,6 +2956,7 @@ impl<C: LlmClient> Agent<C> {
             }
             self.chat_checkpoint_indices
                 .retain(|_, &mut idx| idx <= keep_settled);
+            self.persist_chat_bindings();
         } else {
             self.history.truncate_to(turn_checkpoint);
         }
@@ -2909,6 +3066,77 @@ fn forward_subagent_progress(
 
 fn is_chat_checkpoint_trigger(trigger: CheckpointTrigger) -> bool {
     matches!(trigger, CheckpointTrigger::TurnPreEdit | CheckpointTrigger::Manual)
+}
+
+fn load_chat_bindings(
+    store_dir: &Path,
+    session_id: &str,
+    cp: &CheckpointStore,
+    settled_len: usize,
+) -> HashMap<String, usize> {
+    let path = store_dir.join(CHAT_BINDINGS_FILE);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<PersistedChatBindings>(&raw) else {
+        tracing::warn!(path = %path.display(), "解析对话快照绑定文件失败，已忽略");
+        return HashMap::new();
+    };
+    if parsed.session_id != session_id {
+        tracing::warn!(
+            path = %path.display(),
+            expected = %session_id,
+            found = %parsed.session_id,
+            "对话快照绑定会话 ID 不匹配，已忽略"
+        );
+        return HashMap::new();
+    }
+    parsed
+        .bindings
+        .into_iter()
+        .filter(|(id, idx)| {
+            *idx <= settled_len
+                && cp
+                    .get(id)
+                    .is_some_and(|record| is_chat_checkpoint_trigger(record.trigger))
+        })
+        .collect()
+}
+
+fn write_chat_bindings_atomic(
+    store_dir: &Path,
+    session_id: &str,
+    bindings: &HashMap<String, usize>,
+) -> Result<()> {
+    let payload = PersistedChatBindings {
+        session_id: session_id.to_string(),
+        bindings: bindings.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+    };
+    let encoded = serde_json::to_vec(&payload)?;
+    let seq = BINDINGS_TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = store_dir.join(format!(".chat_bindings.{}.{seq}.tmp", std::process::id()));
+    let final_path = store_dir.join(CHAT_BINDINGS_FILE);
+
+    let write_res = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 fn remap_settled_index(old_settled: usize, cut_index: usize) -> Option<usize> {
@@ -5702,5 +5930,491 @@ for line in sys.stdin:
         assert_eq!(injected, MAX_STOP_HOOK_FEEDBACK_CONTINUATIONS);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_step_followup_blocks_unsafe_compaction_and_rolls_back_cleanly() {
+        let base = make_temp_dir("ctx_followup_guard");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&base).unwrap();
+        let store =
+            SessionStore::create(sessions_dir.clone(), "sess_ctx_fu".into(), &base, "mock")
+                .unwrap();
+
+        struct OverflowMock {
+            calls: AtomicUsize,
+            once_calls: AtomicUsize,
+        }
+        impl LlmClient for OverflowMock {
+            async fn chat_stream(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+            async fn chat_stream_for(
+                &self,
+                _session_id: &str,
+                _target: Option<&LlmTarget>,
+                _messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+                _on_retry: &mut (impl FnMut(RetryNotice<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(ContextLengthExceeded("too long".into()).into())
+            }
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                self.once_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ChatOutcome {
+                    message: Message::assistant("不应被调用"),
+                    usage: None,
+                })
+            }
+        }
+
+        let inbox = Inbox::default();
+        // 空历史 + 预置 follow-up -> [system, u1, u2]；压缩切点为 2，越过首步边界 1，必须跳过压缩并完整回滚
+        inbox.push("追加问题".into(), Some("追加问题".into()));
+        let tools = ToolBox::new(base.clone()).unwrap();
+        let mut agent = Agent::new(
+            OverflowMock {
+                calls: AtomicUsize::new(0),
+                once_calls: AtomicUsize::new(0),
+            },
+            tools,
+            AgentOptions::default(),
+            Some(store),
+            Vec::new(),
+        );
+        agent.set_inbox(inbox);
+
+        let err = agent
+            .run_turn(
+                "首个问题",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_context_length_exceeded(&err));
+        assert_eq!(agent.client.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.client.once_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(agent.settled_len(), 0);
+        let (_, _, replayed) = SessionStore::open_existing(sessions_dir, "sess_ctx_fu").unwrap();
+        assert!(replayed.is_empty(), "{replayed:?}");
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn persisted_chat_checkpoint_bindings_survive_resume_and_compaction() {
+        let base = make_temp_dir("cp_resume");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), "v0\n").unwrap();
+
+        let store1 =
+            SessionStore::create(sessions_dir.clone(), "sess_res".into(), &work, "mock").unwrap();
+        let cp1_store = CheckpointStore::open(work.clone(), store1.checkpoints_dir()).unwrap();
+        let mock1 = MockLlm::with_stream(vec![
+            tool_calls_reply(vec![(
+                "w1",
+                "write_file",
+                r#"{"path":"f.txt","content":"v1\n"}"#,
+            )]),
+            text_reply("t1 done"),
+            tool_calls_reply(vec![(
+                "w2",
+                "write_file",
+                r#"{"path":"f.txt","content":"v2\n"}"#,
+            )]),
+            text_reply("t2 done"),
+        ]);
+        let mut agent1 = Agent::new(
+            mock1,
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp1_store),
+                ..AgentOptions::default()
+            },
+            Some(store1),
+            Vec::new(),
+        );
+        let mut cps = Vec::new();
+        for p in ["turn 1", "turn 2"] {
+            agent1
+                .run_turn(
+                    p,
+                    &CancellationToken::new(),
+                    |ev| {
+                        if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                            cps.push(id.to_string());
+                        }
+                    },
+                    |_| ApprovalDecision::AllowOnce,
+                )
+                .await
+                .unwrap();
+        }
+        let (cp_a, cp_b) = (cps[0].clone(), cps[1].clone());
+        drop(agent1);
+
+        // 1) 正常恢复会话：两个快照仍应可用并支持 fork/rewind
+        let (store2, _, restored2) =
+            SessionStore::open_existing(sessions_dir.clone(), "sess_res").unwrap();
+        let cp2_store = CheckpointStore::open(work.clone(), store2.checkpoints_dir()).unwrap();
+        let mock2 = MockLlm::with_both(
+            vec![
+                Err(ContextLengthExceeded("overflow".into()).into()),
+                text_reply("t3 after compact"),
+            ],
+            vec![text_reply("summary of t1")],
+        );
+        let mut agent2 = Agent::new(
+            mock2,
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp2_store),
+                ..AgentOptions::default()
+            },
+            Some(store2),
+            restored2,
+        );
+        let listed: Vec<String> = agent2.list_checkpoints().into_iter().map(|c| c.id).collect();
+        assert_eq!(listed, vec![cp_a.clone(), cp_b.clone()]);
+        assert_eq!(agent2.fork_messages(Some(&cp_b)).unwrap().len(), 4);
+
+        // 2) 在恢复后的会话里触发压缩并再次重载：被吸收的 cp_a 仍被拒绝，存活的 cp_b 保持重映射索引
+        agent2
+            .run_turn(
+                "turn 3",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        drop(agent2);
+
+        let (store3, _, restored3) =
+            SessionStore::open_existing(sessions_dir, "sess_res").unwrap();
+        let cp3_store = CheckpointStore::open(work.clone(), store3.checkpoints_dir()).unwrap();
+        let mut agent3 = Agent::new(
+            MockLlm::with_stream(vec![]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp3_store),
+                ..AgentOptions::default()
+            },
+            Some(store3),
+            restored3,
+        );
+        let listed3: Vec<String> = agent3.list_checkpoints().into_iter().map(|c| c.id).collect();
+        assert!(!listed3.contains(&cp_a), "{listed3:?}");
+        assert!(listed3.contains(&cp_b), "{listed3:?}");
+        assert!(agent3.fork_messages(Some(&cp_a)).is_err());
+        let forked_b = agent3.fork_messages(Some(&cp_b)).unwrap();
+        assert_eq!(forked_b.len(), 2);
+        assert!(compact::is_compaction_summary(&forked_b[0]));
+        agent3.rewind(&cp_b, RewindScope::Both).await.unwrap();
+        assert_eq!(fs::read_to_string(work.join("f.txt")).unwrap(), "v1\n");
+        assert_eq!(agent3.settled_len(), 2);
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn git_worktree_worker_turn_creates_turn_pre_edit_checkpoint() {
+        let base = make_temp_dir("git_wt_cp");
+        let work = base.join("repo");
+        let cp_dir = base.join("checkpoints");
+        let wt_dir = base.join("worktrees");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&work)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        struct WtWorkerMock;
+        impl LlmClient for WtWorkerMock {
+            async fn chat_stream(
+                &self,
+                session_id: &str,
+                messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                let tool_replies = messages.iter().filter(|m| m.role == "tool").count();
+                if session_id.contains("-sub-") {
+                    if tool_replies == 0 {
+                        return tool_calls_reply(vec![(
+                            "ww",
+                            "write_file",
+                            r#"{"path":"merged.txt","content":"from_wt\n"}"#,
+                        )]);
+                    }
+                    return text_reply("wt worker done");
+                }
+                if tool_replies == 0 {
+                    return tool_calls_reply(vec![(
+                        "sw",
+                        "spawn_subagent",
+                        r#"{"role":"worker","prompt":"写 merged.txt"}"#,
+                    )]);
+                }
+                text_reply("all merged")
+            }
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+        }
+
+        let cp_store = CheckpointStore::open(work.clone(), cp_dir).unwrap();
+        let wt_mgr = WorktreeManager::detect(&work, wt_dir).unwrap();
+        let mut agent = Agent::new(
+            WtWorkerMock,
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_store),
+                worktrees: Some(wt_mgr),
+                ..AgentOptions::default()
+            },
+            None,
+            Vec::new(),
+        );
+
+        let mut created = Vec::new();
+        agent
+            .run_turn(
+                "用 git worktree worker 新增 merged.txt",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        created.push(id.to_string());
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(work.join("merged.txt")).unwrap(), "from_wt\n");
+        assert_eq!(created.len(), 1);
+        let listed = agent.list_checkpoints();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created[0]);
+        assert_eq!(listed[0].trigger, CheckpointTrigger::TurnPreEdit);
+        assert_eq!(listed[0].message_index, 0);
+
+        agent.rewind(&created[0], RewindScope::Both).await.unwrap();
+        assert!(!work.join("merged.txt").exists());
+        assert_eq!(agent.settled_len(), 0);
+
+        let _ = fs::remove_dir_all(agent.subagents_dir());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_strict_stop_hook_failure_does_not_trigger_extra_model_turn() {
+        let dir = make_temp_dir("stop_non_strict_warn");
+        let hooks_cfg = FileHooksConfig {
+            pre_tool_use: vec![],
+            post_tool_use: vec![],
+            stop: vec![crate::config_file::FileHookRule {
+                matcher: "*".into(),
+                command: "echo 'hook crashed' >&2; exit 1".into(),
+                timeout_secs: Some(5),
+                strict: false,
+            }],
+        };
+
+        let mock = MockLlm::with_stream(vec![text_reply("已完成回答")]);
+        let opts = AgentOptions {
+            hooks: HookRunner::new(&hooks_cfg, dir.clone()),
+            max_turns: Some(1),
+            ..AgentOptions::default()
+        };
+        let mut agent = Agent::new(
+            mock,
+            ToolBox::new(dir.clone()).unwrap(),
+            opts,
+            None,
+            Vec::new(),
+        );
+
+        let mut warned = false;
+        let mut finished = false;
+        agent
+            .run_turn(
+                "测试非严格 stop 失败",
+                &CancellationToken::new(),
+                |ev| match ev {
+                    AgentEvent::HookFeedback {
+                        event: HookEvent::Stop,
+                        preview,
+                    } => {
+                        warned = preview.contains("exit_code: 1");
+                    }
+                    AgentEvent::AssistantDone => finished = true,
+                    _ => {}
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+
+        assert!(warned);
+        assert!(finished);
+        assert_eq!(agent.settled_len(), 2);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_tasks_error_runs_post_hook_and_large_report_spills_once() {
+        let base = make_temp_dir("dispatch_err_spill");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        let store =
+            SessionStore::create(sessions_dir.clone(), "sess_dt_spill".into(), &work, "mock")
+                .unwrap();
+        let outputs_dir = store.outputs_dir();
+
+        let hooks_cfg = FileHooksConfig {
+            pre_tool_use: vec![crate::config_file::FileHookRule {
+                matcher: "dispatch_tasks".into(),
+                command: r#"printf '{"feedback":"PRE_FB"}'"#.into(),
+                timeout_secs: Some(5),
+                strict: false,
+            }],
+            post_tool_use: vec![crate::config_file::FileHookRule {
+                matcher: "dispatch_tasks".into(),
+                command: "echo 'POST_HOOK_SEEN'".into(),
+                timeout_secs: Some(5),
+                strict: false,
+            }],
+            stop: vec![],
+        };
+
+        struct SpillMock;
+        impl LlmClient for SpillMock {
+            async fn chat_stream(
+                &self,
+                session_id: &str,
+                messages: &[Message],
+                _tools: &[ToolDefinition],
+                _cancel: &CancellationToken,
+                _on_delta: &mut (impl FnMut(StreamDelta<'_>) + Send),
+            ) -> Result<ChatOutcome> {
+                if session_id.contains("-sub-") {
+                    return text_reply(&"X".repeat(2500));
+                }
+                let tool_replies = messages.iter().filter(|m| m.role == "tool").count();
+                if tool_replies == 0 {
+                    let cyclic = serde_json::json!({
+                        "tasks": [
+                            {"task_id": "a", "role": "research", "prompt": "a", "depends_on": ["b"]},
+                            {"task_id": "b", "role": "research", "prompt": "b", "depends_on": ["a"]}
+                        ]
+                    })
+                    .to_string();
+                    let big = serde_json::json!({
+                        "tasks": (1..=6).map(|i| serde_json::json!({
+                            "task_id": format!("t{i}"),
+                            "role": "research",
+                            "prompt": format!("task {i}")
+                        })).collect::<Vec<_>>()
+                    })
+                    .to_string();
+                    return tool_calls_reply(vec![
+                        ("dt_err", "dispatch_tasks", &cyclic),
+                        ("dt_big", "dispatch_tasks", &big),
+                    ]);
+                }
+                text_reply("done")
+            }
+            async fn chat_once(
+                &self,
+                _session_id: &str,
+                _messages: &[Message],
+                _cancel: &CancellationToken,
+            ) -> Result<ChatOutcome> {
+                unreachable!()
+            }
+        }
+
+        let mut agent = Agent::new(
+            SpillMock,
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                hooks: HookRunner::new(&hooks_cfg, work.clone()),
+                ..AgentOptions::default()
+            },
+            Some(store),
+            Vec::new(),
+        );
+
+        let mut outputs = Vec::new();
+        agent
+            .run_turn(
+                "验证调度错误后置钩子与单次归档",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::ToolResult { output, .. } = ev {
+                        outputs.push(output.to_string());
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outputs.len(), 2);
+        // 1) 错误分支同样保留 PreToolUse 反馈并执行 PostToolUse
+        assert!(outputs[0].contains("dispatch_tasks 调度失败"), "{:?}", outputs[0]);
+        assert!(outputs[0].contains("PRE_FB"), "{:?}", outputs[0]);
+        assert!(outputs[0].contains("POST_HOOK_SEEN"), "{:?}", outputs[0]);
+        // 2) 超大成功报告只落盘一次（仅生成 1 个归档文件）
+        assert!(outputs[1].len() <= MAX_DISPATCH_REPORT_BYTES);
+        assert!(outputs[1].contains("POST_HOOK_SEEN"), "{:?}", outputs[1]);
+        let archive_files: Vec<_> = fs::read_dir(&outputs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(archive_files.len(), 1, "只允许落盘 1 份归档: {archive_files:?}");
+
+        fs::remove_dir_all(base).unwrap();
     }
 }
