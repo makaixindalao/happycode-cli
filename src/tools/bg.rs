@@ -1,15 +1,15 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
 use tokio::sync::oneshot;
 
-use super::bash::{build_shell_command, kill_process_tree_by_pid, terminate_process_tree};
+use super::bash::{kill_process_tree_by_pid, terminate_process_tree};
 use super::{MAX_OUTPUT_BYTES, ToolBox};
 
 /// 单个后台任务的内存环形日志上限（64KB），防止长时间运行的 dev server 导致 OOM
@@ -70,23 +70,12 @@ impl BgManager {
         }
     }
 
-    /// 在指定工作目录启动后台 Shell 命令，立即返回任务 ID 与操作提示
-    pub async fn start(&self, work_dir: &Path, command: &str) -> Result<String> {
+    /// 启动已由 `ToolBox` 完成沙箱封装的后台 Shell 命令，立即返回任务 ID 与操作提示
+    pub async fn start(&self, mut cmd: Command, command: &str) -> Result<String> {
         let command = command.trim();
         if command.is_empty() {
             bail!("command 不能为空");
         }
-
-        let mut cmd = build_shell_command(command);
-        cmd.current_dir(work_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        // Unix 下将后台命令放进独立进程组，便于停止或退出时完整清理子进程树
-        #[cfg(unix)]
-        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
@@ -309,6 +298,41 @@ impl BgManager {
             ))
         }
     }
+
+    /// 记录当前仍在运行的后台任务 ID 快照（供取消清理仅回收本轮/本工作流新增任务）
+    pub fn snapshot_running_ids(&self) -> HashSet<String> {
+        let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        tasks
+            .iter()
+            .filter(|(_, state)| {
+                *state.status.lock().unwrap_or_else(PoisonError::into_inner) == BgStatus::Running
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// 终止 `before` 快照之后新启动且仍在运行的全部后台任务，返回实际终止数量
+    pub async fn kill_new_since(&self, before: &HashSet<String>) -> usize {
+        let to_kill: Vec<String> = {
+            let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+            tasks
+                .iter()
+                .filter(|(id, state)| {
+                    !before.contains(*id)
+                        && *state.status.lock().unwrap_or_else(PoisonError::into_inner)
+                            == BgStatus::Running
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut killed = 0usize;
+        for id in to_kill {
+            if self.kill(&id).await.is_ok() {
+                killed += 1;
+            }
+        }
+        killed
+    }
 }
 
 impl Drop for BgManager {
@@ -413,7 +437,12 @@ impl ToolBox {
     pub(super) async fn exec_bash_bg(&self, arguments_json: &str) -> Result<String> {
         let args: BashBgArgs =
             serde_json::from_str(arguments_json).context("bash_bg 参数 JSON 格式无效")?;
-        self.bg.start(&self.root, &args.command).await
+        let command = args.command.trim();
+        if command.is_empty() {
+            bail!("command 不能为空");
+        }
+        let cmd = self.build_sandboxed_shell_command(command)?;
+        self.bg.start(cmd, command).await
     }
 
     pub(super) fn exec_bg_status(&self, arguments_json: &str) -> Result<String> {
@@ -563,5 +592,38 @@ mod tests {
         let mid_char = truncate_tail_utf8(text, 10);
         assert!(mid_char.contains("较早输出已截断"));
         assert!(mid_char.ends_with("试内容"));
+    }
+
+    #[tokio::test]
+    async fn kill_new_since_only_stops_tasks_started_after_snapshot() {
+        let mgr = BgManager::new();
+        let mut cmd1 = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        if cfg!(windows) {
+            cmd1.args(["/C", "ping -n 30 127.0.0.1 > nul"]);
+        } else {
+            cmd1.args(["-c", "sleep 30"]);
+        }
+        cmd1.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let started1 = mgr.start(cmd1, "sleep 30").await.unwrap();
+        let before = mgr.snapshot_running_ids();
+        assert_eq!(before.len(), 1);
+        assert!(started1.contains(before.iter().next().unwrap()));
+
+        let mut cmd2 = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        if cfg!(windows) {
+            cmd2.args(["/C", "ping -n 30 127.0.0.1 > nul"]);
+        } else {
+            cmd2.args(["-c", "sleep 30"]);
+        }
+        cmd2.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let _started2 = mgr.start(cmd2, "sleep 30").await.unwrap();
+        assert_eq!(mgr.snapshot_running_ids().len(), 2);
+
+        let killed = mgr.kill_new_since(&before).await;
+        assert_eq!(killed, 1);
+        assert_eq!(mgr.snapshot_running_ids(), before);
+
+        // 清理测试遗留任务
+        let _ = mgr.kill_new_since(&HashSet::new()).await;
     }
 }

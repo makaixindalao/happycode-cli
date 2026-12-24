@@ -205,18 +205,41 @@ pub fn prune_old_tool_outputs(messages: &mut [Message], protect_recent_tokens: u
 /// 历史以「一步」为单位（模型的回复连同全部工具结果），因此工具结果以外的位置都可以切分。
 /// 留下的内容（连同要带回的提问）在预算内时，保留尽可能多的最近内容；都放不下时，取留下最少的位置。
 /// 没有新内容可压缩时，手动模式压缩全部历史，自动模式返回 `None`
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn find_cut_point(messages: &[Message], keep_recent_tokens: u64, manual: bool) -> Option<usize> {
+    find_cut_point_up_to(messages, keep_recent_tokens, manual, None)
+}
+
+/// 同 [`find_cut_point`]，额外允许指定 `max_cut_index` 以保护未完成首步的消息边界不被摘要吸收。
+pub fn find_cut_point_up_to(
+    messages: &[Message],
+    keep_recent_tokens: u64,
+    manual: bool,
+    max_cut_index: Option<usize>,
+) -> Option<usize> {
     // 开头是系统提示词，以及上一次压缩留下的摘要与确认
     let fresh = match messages.get(1) {
         Some(first) if is_compaction_summary(first) => 3,
         _ => 1,
     };
-    let mut tail_tokens: u64 = 0;
+    let upper = max_cut_index.map_or(messages.len(), |m| m.min(messages.len()));
+    let mut tail_tokens: u64 = messages
+        .get(upper..)
+        .map_or(0, |tail| tail.iter().map(estimate_message_tokens).sum());
     let mut cut = None;
+    let mut turn_cut = None;
     // 切分后不能多于这个数：预算；都放不下时为目前最少的
     let mut limit = u64::MAX;
-    for at in (fresh..messages.len()).rev() {
-        tail_tokens = tail_tokens.saturating_add(estimate_message_tokens(&messages[at]));
+    let mut turn_limit = u64::MAX;
+    let top = if max_cut_index.is_some() && upper < messages.len() {
+        upper + 1
+    } else {
+        upper
+    };
+    for at in (fresh..top).rev() {
+        if at < upper {
+            tail_tokens = tail_tokens.saturating_add(estimate_message_tokens(&messages[at]));
+        }
         if tail_tokens > limit {
             break;
         }
@@ -225,16 +248,30 @@ pub fn find_cut_point(messages: &[Message], keep_recent_tokens: u64, manual: boo
         if messages[at].role == "tool" || at - fresh <= carried.len() {
             continue;
         }
+        let is_clean_turn_boundary = at < messages.len()
+            && messages[at].role == "user"
+            && !is_compaction_summary(&messages[at])
+            && carried.is_empty();
         let carried = carried.iter().map(|&at| estimate_message_tokens(&messages[at]));
         let kept = carried.fold(tail_tokens, u64::saturating_add);
+        if is_clean_turn_boundary && kept <= turn_limit {
+            turn_cut = Some(at);
+            turn_limit = kept.max(keep_recent_tokens);
+        }
         if kept <= limit {
             cut = Some(at);
             limit = kept.max(keep_recent_tokens);
         }
     }
-    // 全部内容都在预算之内时不必切分
-    cut.filter(|_| tail_tokens > keep_recent_tokens)
-        .or((manual && messages.len() > 1).then_some(messages.len()))
+    // 手动或超限兜底压缩优先选择干净的用户轮次边界，避免切在工具轮中间重放旧提问或吞掉最近轮次快照；
+    // 常规预算驱动的自动压缩保留步边界策略，全部内容都在预算之内时不必切分
+    if (manual || max_cut_index.is_some())
+        && let Some(at) = turn_cut
+    {
+        return Some(at);
+    }
+    cut.filter(|_| max_cut_index.is_some() || tail_tokens > keep_recent_tokens)
+        .or((manual && max_cut_index.is_none() && messages.len() > 1).then_some(messages.len()))
 }
 
 /// 切分点所在这一轮里、切分点之前的用户内容。它们说明后面的步骤在做什么，要原样保留
@@ -355,6 +392,7 @@ pub fn collect_user_intents(
 }
 
 /// 第二层压缩预处理：定位安全切分点、提取文件清单与用户意图，并组装 6 段式摘要请求
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn prepare_compaction(
     messages: &[Message],
     keep_recent_tokens: u64,
@@ -362,7 +400,19 @@ pub fn prepare_compaction(
     focus: Option<&str>,
     paste_refs: &HashMap<usize, PathBuf>,
 ) -> Option<CompactionPlan> {
-    let cut_index = find_cut_point(messages, keep_recent_tokens, manual)?;
+    prepare_compaction_up_to(messages, keep_recent_tokens, manual, focus, paste_refs, None)
+}
+
+/// 同 [`prepare_compaction`]，额外允许指定 `max_cut_index` 以保护未完成首步的消息边界不被压缩吸收。
+pub fn prepare_compaction_up_to(
+    messages: &[Message],
+    keep_recent_tokens: u64,
+    manual: bool,
+    focus: Option<&str>,
+    paste_refs: &HashMap<usize, PathBuf>,
+    max_cut_index: Option<usize>,
+) -> Option<CompactionPlan> {
+    let cut_index = find_cut_point_up_to(messages, keep_recent_tokens, manual, max_cut_index)?;
     let carried = questions_before(messages, cut_index);
     let old_slice = &messages[1..cut_index];
 
