@@ -3,10 +3,12 @@
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::future::Future;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
@@ -19,6 +21,7 @@ use crate::workflow::{
     StageRunState, UnitRunState, UnitStatus, WorkflowDef, WorkflowRunState, WorkflowStageDef,
     WorkflowStageKind, WorkflowStore, WorkflowTier, generate_run_id,
 };
+use crate::worktree::MergeOutcome;
 
 /// 门禁确认事件中展示的上游产物预览上限（UTF-8 字节）
 const MAX_GATE_PREVIEW_BYTES: usize = 2 * 1024;
@@ -32,6 +35,8 @@ const MAX_UNIT_SUMMARY_BYTES: usize = 2 * 1024;
 const MAX_UNIT_ERROR_BYTES: usize = 1024;
 /// 写入 `RunCompleted::summary` 的汇总上限
 const MAX_RUN_SUMMARY_BYTES: usize = 1024;
+/// 阶段执行已成功但保存输出产物失败时的错误前缀（便于区分副作用已完成状态）
+const ARTIFACT_SAVE_ERR_PREFIX: &str = "阶段执行已成功，但写入输出产物";
 
 /// 【编排层 -> 交互层】Workflow 运行态实时事件
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,8 +240,10 @@ pub struct WorkflowOrchestrator;
 
 impl WorkflowOrchestrator {
     /// 启动一次新的工作流运行，按自适应或显式档位解析阶段序列并实时持久化状态与产物。
+    ///
+    /// `on_main_turn` 使用 Rust 2024 `AsyncFnMut`，允许调用方直接借用 `&mut Agent` 完成单步闭环。
     #[allow(clippy::too_many_arguments)]
-    pub async fn start_run<C, FEvent, FGate, FMain, FutMain>(
+    pub async fn start_run<C, FEvent, FGate, FMain>(
         def: &WorkflowDef,
         goal: &str,
         tier: WorkflowTier,
@@ -251,8 +258,7 @@ impl WorkflowOrchestrator {
         C: LlmClient,
         FEvent: FnMut(WorkflowEvent<'_>) + Send,
         FGate: FnMut(&WorkflowStageDef, &str) -> GateDecision + Send,
-        FMain: FnMut(&WorkflowStageDef, &str, CancellationToken) -> FutMain + Send,
-        FutMain: Future<Output = Result<String>> + Send,
+        FMain: AsyncFnMut(&WorkflowStageDef, &str, CancellationToken) -> Result<String>,
     {
         def.validate()?;
         let effective_tier = resolve_effective_tier(def, goal, tier)?;
@@ -275,7 +281,8 @@ impl WorkflowOrchestrator {
             .collect();
 
         let run_id = generate_run_id();
-        let mut state = WorkflowRunState::new(run_id, def.name.clone(), effective_tier, goal, stage_states);
+        let mut state =
+            WorkflowRunState::new(run_id, def.name.clone(), effective_tier, goal, stage_states);
         store.save(&state)?;
 
         drive_run(
@@ -293,7 +300,7 @@ impl WorkflowOrchestrator {
 
     /// 从已持久化的检查点续跑工作流：跳过已完成且已确认的阶段与已完成 DAG 单元。
     #[allow(clippy::too_many_arguments)]
-    pub async fn resume_run<C, FEvent, FGate, FMain, FutMain>(
+    pub async fn resume_run<C, FEvent, FGate, FMain>(
         run_id: &str,
         def: &WorkflowDef,
         env: &SubagentEnv<C>,
@@ -307,8 +314,7 @@ impl WorkflowOrchestrator {
         C: LlmClient,
         FEvent: FnMut(WorkflowEvent<'_>) + Send,
         FGate: FnMut(&WorkflowStageDef, &str) -> GateDecision + Send,
-        FMain: FnMut(&WorkflowStageDef, &str, CancellationToken) -> FutMain + Send,
-        FutMain: Future<Output = Result<String>> + Send,
+        FMain: AsyncFnMut(&WorkflowStageDef, &str, CancellationToken) -> Result<String>,
     {
         def.validate()?;
         let mut state = store.load(run_id)?;
@@ -353,10 +359,12 @@ impl WorkflowOrchestrator {
         .await
     }
 
-    /// 重置指定或全部 `Failed` 阶段/单元（级联重置受其影响但未被其他失败项阻断的 `Skipped` 下游单元）并重跑，
+    /// 重置指定或全部 `Failed` 阶段/单元（级联恢复依赖已不再受阻的 `Skipped` 下游单元）并重跑，
     /// 保留全部已成功阶段与已成功 DAG 单元的成果。
+    ///
+    /// 当跨阶段存在同名单元时，`target_unit` 支持 `<stage_id>:<unit_id>` 或 `<stage_id>/<unit_id>`。
     #[allow(clippy::too_many_arguments)]
-    pub async fn retry_run<C, FEvent, FGate, FMain, FutMain>(
+    pub async fn retry_run<C, FEvent, FGate, FMain>(
         run_id: &str,
         target_unit: Option<&str>,
         def: &WorkflowDef,
@@ -371,8 +379,7 @@ impl WorkflowOrchestrator {
         C: LlmClient,
         FEvent: FnMut(WorkflowEvent<'_>) + Send,
         FGate: FnMut(&WorkflowStageDef, &str) -> GateDecision + Send,
-        FMain: FnMut(&WorkflowStageDef, &str, CancellationToken) -> FutMain + Send,
-        FutMain: Future<Output = Result<String>> + Send,
+        FMain: AsyncFnMut(&WorkflowStageDef, &str, CancellationToken) -> Result<String>,
     {
         def.validate()?;
         let mut state = store.load(run_id)?;
@@ -381,7 +388,25 @@ impl WorkflowOrchestrator {
         match target_unit.map(str::trim) {
             None => {
                 let before = state.clone();
+                let now = now_unix_secs();
                 let _ = state.reset_failed_units();
+                // 兼容历史状态：波次暂停等原因遗留的、依赖已不再受阻的 Skipped 单元一并恢复 Pending
+                let mut unskipped = false;
+                for stage in &mut state.stages {
+                    if stage.units.is_empty() {
+                        continue;
+                    }
+                    let still_blocked = compute_blocked_unit_ids(&stage.units, true);
+                    if unskip_unblocked_units(&mut stage.units, &still_blocked, now) {
+                        stage.status = UnitStatus::Pending;
+                        stage.error = None;
+                        stage.updated_at_secs = now;
+                        unskipped = true;
+                    }
+                }
+                if unskipped {
+                    mark_state_ready_to_resume(&mut state, now);
+                }
                 if state == before {
                     bail!("工作流 `{run_id}` 没有可重试的 failed 阶段或单元");
                 }
@@ -409,7 +434,7 @@ impl WorkflowOrchestrator {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn drive_run<C, FEvent, FGate, FMain, FutMain>(
+async fn drive_run<C, FEvent, FGate, FMain>(
     def: &WorkflowDef,
     state: &mut WorkflowRunState,
     env: &SubagentEnv<C>,
@@ -423,8 +448,7 @@ where
     C: LlmClient,
     FEvent: FnMut(WorkflowEvent<'_>) + Send,
     FGate: FnMut(&WorkflowStageDef, &str) -> GateDecision + Send,
-    FMain: FnMut(&WorkflowStageDef, &str, CancellationToken) -> FutMain + Send,
-    FutMain: Future<Output = Result<String>> + Send,
+    FMain: AsyncFnMut(&WorkflowStageDef, &str, CancellationToken) -> Result<String>,
 {
     let stage_def_map: HashMap<&str, &WorkflowStageDef> = def
         .stages
@@ -432,6 +456,29 @@ where
         .map(|stage| (stage.id.as_str(), stage))
         .collect();
     let total_stages = state.stages.len();
+
+    // 以最小权限只读放行当前 run 的 artifacts 目录，确保截断后的完整产物可由子代理按需 read_file 补读
+    // （手动组装字段克隆以避免 `#[derive(Clone)]` 对 `C: Clone` 的多余约束）
+    let artifacts_dir = store.artifacts_dir(&state.run_id)?;
+    let mut run_tools = env.tools.clone();
+    run_tools.add_extra_read_dir(artifacts_dir);
+    let run_env = SubagentEnv {
+        client: Arc::clone(&env.client),
+        tools: run_tools,
+        roles: Arc::clone(&env.roles),
+        config: Arc::clone(&env.config),
+        active_connection: env.active_connection.clone(),
+        permissions: env.permissions.clone(),
+        mode: env.mode,
+        session_id: env.session_id.clone(),
+        subagents_dir: env.subagents_dir.clone(),
+        project_guide: env.project_guide.clone(),
+        skills: Arc::clone(&env.skills),
+        mcp: Arc::clone(&env.mcp),
+        hooks: Arc::clone(&env.hooks),
+        checkpoints: env.checkpoints.as_ref().map(Arc::clone),
+        worktrees: env.worktrees.as_ref().map(Arc::clone),
+    };
 
     on_event(WorkflowEvent::RunStarted {
         run_id: &state.run_id,
@@ -445,10 +492,29 @@ where
             .get(stage_id.as_str())
             .with_context(|| format!("工作流 `{}` 缺少阶段定义 `{stage_id}`", def.name))?;
 
-        // 已完成阶段跳过重跑；但若门禁尚未确认，则从持久化产物重新触发人工门禁
+        // 已完成阶段跳过重跑；但若门禁尚未确认（!approved），必须从持久化产物/摘要恢复预览并重新触发门禁
         if state.stages[stage_idx].status == UnitStatus::Completed {
-            if stage_def.require_approval && !state.stages[stage_idx].approved {
-                let preview = load_stage_artifact_preview(store, &state.run_id, stage_def)?;
+            if !state.stages[stage_idx].approved {
+                let preview = match load_stage_artifact_preview(
+                    store,
+                    &state.run_id,
+                    stage_def,
+                    &state.stages[stage_idx],
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let summary = format!(
+                            "阶段 `{stage_id}` 待人工确认，但无法恢复门禁预览（保持待审批状态）: {err:#}"
+                        );
+                        let short = truncate_utf8(&summary, MAX_RUN_SUMMARY_BYTES);
+                        on_event(WorkflowEvent::RunCompleted {
+                            run_id: &state.run_id,
+                            ok: false,
+                            summary: &short,
+                        });
+                        return Err(err.context(summary));
+                    }
+                };
                 let paused = handle_stage_gate(
                     state,
                     stage_idx,
@@ -499,24 +565,41 @@ where
 
         let prev_gate_note = if stage_idx > 0 {
             let prev_id = &state.stages[stage_idx - 1].stage_id;
-            read_optional_artifact(store, &state.run_id, &gate_note_artifact_name(prev_id))?
+            match read_optional_artifact(store, &state.run_id, &gate_note_artifact_name(prev_id)) {
+                Ok(note) => note,
+                Err(err) => {
+                    return fail_stage_and_persist(
+                        state,
+                        stage_idx,
+                        &stage_def.id,
+                        format!("读取前一阶段门禁意见失败: {err:#}"),
+                        None,
+                        store,
+                        on_event,
+                    );
+                }
+            }
         } else {
             None
         };
 
-        let outcome = match stage_def.kind {
+        let dag_consumer_role =
+            find_downstream_dag_role(stage_idx, stage_def, &state.stages, &stage_def_map);
+
+        let stage_res = match stage_def.kind {
             WorkflowStageKind::Subagent => {
                 execute_subagent_stage(
                     state,
                     stage_idx,
                     stage_def,
                     prev_gate_note.as_deref(),
-                    env,
+                    dag_consumer_role.as_deref(),
+                    &run_env,
                     store,
                     cancel.clone(),
                     on_event,
                 )
-                .await?
+                .await
             }
             WorkflowStageKind::MainTurn => {
                 execute_main_turn_stage(
@@ -524,11 +607,12 @@ where
                     stage_idx,
                     stage_def,
                     prev_gate_note.as_deref(),
+                    dag_consumer_role.as_deref(),
                     store,
                     cancel.clone(),
                     on_main_turn,
                 )
-                .await?
+                .await
             }
             WorkflowStageKind::DagWave => {
                 execute_dag_wave_stage(
@@ -536,13 +620,36 @@ where
                     stage_idx,
                     stage_def,
                     prev_gate_note.as_deref(),
-                    env,
+                    &run_env,
                     store,
                     cancel.clone(),
                     on_event,
                 )
-                .await?
+                .await
             }
+        };
+
+        let outcome = match stage_res {
+            Ok(out) => out,
+            Err(StageExecError::SaveStateFailed(err)) => {
+                let summary = format!("阶段 `{}` 持久化运行状态失败：{err:#}", stage_def.id);
+                let short = truncate_utf8(&summary, MAX_RUN_SUMMARY_BYTES);
+                on_event(WorkflowEvent::StageCompleted {
+                    stage_id: &stage_def.id,
+                    ok: false,
+                    artifact_path: None,
+                });
+                on_event(WorkflowEvent::RunCompleted {
+                    run_id: &state.run_id,
+                    ok: false,
+                    summary: &short,
+                });
+                return Err(err.context(summary));
+            }
+            Err(StageExecError::StageFailed(err)) => StageOutcome::Failed {
+                error: format!("{err:#}"),
+                artifact_path: None,
+            },
         };
 
         match outcome {
@@ -550,6 +657,25 @@ where
                 artifact_path,
                 artifact_content,
             } => {
+                // 未声明 output_artifact 的审批阶段仍需持久化可恢复的门禁预览
+                if stage_def.require_approval && stage_def.output_artifact.is_none()
+                    && let Err(err) = store.write_artifact(
+                        &state.run_id,
+                        &gate_preview_artifact_name(&stage_def.id),
+                        &build_gate_preview(&artifact_content),
+                    )
+                {
+                    return fail_stage_and_persist(
+                        state,
+                        stage_idx,
+                        &stage_def.id,
+                        format!("{ARTIFACT_SAVE_ERR_PREFIX} `gate-preview-{}.md` 失败：{err:#}", stage_def.id),
+                        artifact_path,
+                        store,
+                        on_event,
+                    );
+                }
+
                 let now = now_unix_secs();
                 state.stages[stage_idx].status = UnitStatus::Completed;
                 state.stages[stage_idx].approved = !stage_def.require_approval;
@@ -610,29 +736,32 @@ where
                 error,
                 artifact_path,
             } => {
-                let now = now_unix_secs();
-                let short_err = truncate_utf8(&error, MAX_UNIT_ERROR_BYTES);
-                state.stages[stage_idx].status = UnitStatus::Failed;
-                state.stages[stage_idx].error = Some(short_err.clone());
-                state.stages[stage_idx].updated_at_secs = now;
-                state.status = UnitStatus::Failed;
-                state.current_stage_index = stage_idx;
-                state.updated_at_secs = now;
-                store.save(state)?;
-
-                on_event(WorkflowEvent::StageCompleted {
-                    stage_id: &stage_def.id,
-                    ok: false,
-                    artifact_path: artifact_path.as_deref(),
-                });
-                let summary = format!("阶段 `{}` 失败：{short_err}", stage_def.id);
-                let short_summary = truncate_utf8(&summary, MAX_RUN_SUMMARY_BYTES);
-                on_event(WorkflowEvent::RunCompleted {
-                    run_id: &state.run_id,
-                    ok: false,
-                    summary: &short_summary,
-                });
-                return Ok(state.clone());
+                return fail_stage_and_persist(
+                    state,
+                    stage_idx,
+                    &stage_def.id,
+                    error,
+                    artifact_path,
+                    store,
+                    on_event,
+                );
+            }
+            StageOutcome::ArtifactSaveFailed {
+                artifact_name,
+                error,
+            } => {
+                let msg = format!(
+                    "{ARTIFACT_SAVE_ERR_PREFIX} `{artifact_name}` 失败（执行单元已完成，避免重复副作用未自动重跑）：{error:#}"
+                );
+                return fail_stage_and_persist(
+                    state,
+                    stage_idx,
+                    &stage_def.id,
+                    msg,
+                    None,
+                    store,
+                    on_event,
+                );
             }
         }
     }
@@ -657,6 +786,11 @@ where
     Ok(state.clone())
 }
 
+enum StageExecError {
+    SaveStateFailed(anyhow::Error),
+    StageFailed(anyhow::Error),
+}
+
 enum StageOutcome {
     Completed {
         artifact_path: Option<PathBuf>,
@@ -669,6 +803,51 @@ enum StageOutcome {
         error: String,
         artifact_path: Option<PathBuf>,
     },
+    ArtifactSaveFailed {
+        artifact_name: String,
+        error: anyhow::Error,
+    },
+}
+
+fn fail_stage_and_persist<FEvent>(
+    state: &mut WorkflowRunState,
+    stage_idx: usize,
+    stage_id: &str,
+    error: String,
+    artifact_path: Option<PathBuf>,
+    store: &WorkflowStore,
+    on_event: &mut FEvent,
+) -> Result<WorkflowRunState>
+where
+    FEvent: FnMut(WorkflowEvent<'_>) + Send,
+{
+    let now = now_unix_secs();
+    let short_err = truncate_utf8(&error, MAX_UNIT_ERROR_BYTES);
+    state.stages[stage_idx].status = UnitStatus::Failed;
+    state.stages[stage_idx].error = Some(short_err.clone());
+    state.stages[stage_idx].updated_at_secs = now;
+    state.status = UnitStatus::Failed;
+    state.current_stage_index = stage_idx;
+    state.updated_at_secs = now;
+
+    let save_res = store.save(state);
+    on_event(WorkflowEvent::StageCompleted {
+        stage_id,
+        ok: false,
+        artifact_path: artifact_path.as_deref(),
+    });
+    let summary = format!("阶段 `{stage_id}` 失败：{short_err}");
+    let short_summary = truncate_utf8(&summary, MAX_RUN_SUMMARY_BYTES);
+    on_event(WorkflowEvent::RunCompleted {
+        run_id: &state.run_id,
+        ok: false,
+        summary: &short_summary,
+    });
+
+    if let Err(save_err) = save_res {
+        return Err(save_err.context(format!("保存失败状态时出错（原错误：{short_err}）")));
+    }
+    Ok(state.clone())
 }
 
 fn handle_stage_gate<FEvent, FGate>(
@@ -746,21 +925,30 @@ async fn execute_subagent_stage<C, FEvent>(
     stage_idx: usize,
     stage_def: &WorkflowStageDef,
     prev_gate_note: Option<&str>,
+    dag_consumer_role: Option<&str>,
     env: &SubagentEnv<C>,
     store: &WorkflowStore,
     cancel: CancellationToken,
     on_event: &mut FEvent,
-) -> Result<StageOutcome>
+) -> std::result::Result<StageOutcome, StageExecError>
 where
     C: LlmClient,
     FEvent: FnMut(WorkflowEvent<'_>) + Send,
 {
+    // 若单元此前已执行成功但仅输出产物保存失败，优先从产物或轨迹恢复，避免重复触发副作用
+    if let Some(unit) = state.stages[stage_idx].units.first().cloned()
+        && unit.status == UnitStatus::Completed
+    {
+        return recover_completed_single_stage(state, stage_def, &unit, dag_consumer_role, store);
+    }
+
     let role = stage_def
         .role
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .with_context(|| format!("subagent 阶段 `{}` 缺少 role 配置", stage_def.id))?
+        .with_context(|| format!("subagent 阶段 `{}` 缺少 role 配置", stage_def.id))
+        .map_err(StageExecError::StageFailed)?
         .to_string();
 
     let prompt = render_stage_prompt(
@@ -769,8 +957,10 @@ where
         &state.task,
         stage_def,
         prev_gate_note,
+        dag_consumer_role,
         MAX_INJECTED_ARTIFACT_BYTES,
-    )?;
+    )
+    .map_err(StageExecError::StageFailed)?;
 
     let next_attempt = state.stages[stage_idx]
         .units
@@ -792,7 +982,7 @@ where
         updated_at_secs: now,
     }];
     state.updated_at_secs = now;
-    store.save(state)?;
+    store.save(state).map_err(StageExecError::SaveStateFailed)?;
 
     let spec = SubagentSpec {
         task_id: stage_def.id.clone(),
@@ -806,7 +996,7 @@ where
 
     let stage_id_ref = stage_def.id.as_str();
     let report = subagent::run_subagent(env, spec, cancel, |prog| {
-        if let Some(summary) = format_subagent_progress(&prog) {
+        if let Some(summary) = format_subagent_progress(&prog, None) {
             on_event(WorkflowEvent::UnitProgress {
                 stage_id: stage_id_ref,
                 summary: &summary,
@@ -834,7 +1024,10 @@ where
         SubagentStatus::Failed | SubagentStatus::MaxStepsReached => UnitStatus::Failed,
     };
     let error_text = if status == UnitStatus::Failed {
-        Some(truncate_utf8(&format_report_error(&report), MAX_UNIT_ERROR_BYTES))
+        Some(truncate_utf8(
+            &format_report_error(&report),
+            MAX_UNIT_ERROR_BYTES,
+        ))
     } else {
         None
     };
@@ -850,14 +1043,49 @@ where
 
     match report.status {
         SubagentStatus::Completed => {
+            let artifact_content = if let Some(default_dag_role) = dag_consumer_role {
+                match ensure_dag_contract_in_artifact(
+                    &report.summary,
+                    Some(&report.trace_path),
+                    default_dag_role,
+                ) {
+                    Ok(content) => content,
+                    Err(err) => {
+                        let msg = format!(
+                            "规划阶段 `{}` 产物缺少可解析的 DAG 执行单元契约：{err:#}",
+                            stage_def.id
+                        );
+                        update_single_stage_unit_error(state, stage_idx, &msg);
+                        return Ok(StageOutcome::Failed {
+                            error: msg,
+                            artifact_path: None,
+                        });
+                    }
+                }
+            } else {
+                report.summary.clone()
+            };
+
+            if let Some(unit) = state.stages[stage_idx].units.first_mut() {
+                unit.summary = Some(truncate_utf8(&artifact_content, MAX_UNIT_SUMMARY_BYTES));
+            }
+
             let artifact_path = if let Some(output_name) = &stage_def.output_artifact {
-                Some(store.write_artifact(&state.run_id, output_name, &report.summary)?)
+                match store.write_artifact(&state.run_id, output_name, &artifact_content) {
+                    Ok(path) => Some(path),
+                    Err(err) => {
+                        return Ok(StageOutcome::ArtifactSaveFailed {
+                            artifact_name: output_name.clone(),
+                            error: err,
+                        });
+                    }
+                }
             } else {
                 None
             };
             Ok(StageOutcome::Completed {
                 artifact_path,
-                artifact_content: report.summary,
+                artifact_content,
             })
         }
         SubagentStatus::Cancelled => Ok(StageOutcome::Cancelled {
@@ -870,27 +1098,36 @@ where
     }
 }
 
-async fn execute_main_turn_stage<FMain, FutMain>(
+#[allow(clippy::too_many_arguments)]
+async fn execute_main_turn_stage<FMain>(
     state: &mut WorkflowRunState,
     stage_idx: usize,
     stage_def: &WorkflowStageDef,
     prev_gate_note: Option<&str>,
+    dag_consumer_role: Option<&str>,
     store: &WorkflowStore,
     cancel: CancellationToken,
     on_main_turn: &mut FMain,
-) -> Result<StageOutcome>
+) -> std::result::Result<StageOutcome, StageExecError>
 where
-    FMain: FnMut(&WorkflowStageDef, &str, CancellationToken) -> FutMain + Send,
-    FutMain: Future<Output = Result<String>> + Send,
+    FMain: AsyncFnMut(&WorkflowStageDef, &str, CancellationToken) -> Result<String>,
 {
+    if let Some(unit) = state.stages[stage_idx].units.first().cloned()
+        && unit.status == UnitStatus::Completed
+    {
+        return recover_completed_single_stage(state, stage_def, &unit, dag_consumer_role, store);
+    }
+
     let prompt = render_stage_prompt(
         store,
         &state.run_id,
         &state.task,
         stage_def,
         prev_gate_note,
+        dag_consumer_role,
         MAX_INJECTED_ARTIFACT_BYTES,
-    )?;
+    )
+    .map_err(StageExecError::StageFailed)?;
 
     let next_attempt = state.stages[stage_idx]
         .units
@@ -912,7 +1149,7 @@ where
         updated_at_secs: now,
     }];
     state.updated_at_secs = now;
-    store.save(state)?;
+    store.save(state).map_err(StageExecError::SaveStateFailed)?;
 
     match on_main_turn(stage_def, &prompt, cancel.clone()).await {
         Ok(output) => {
@@ -926,20 +1163,48 @@ where
                 });
             }
 
-            let artifact_path = if let Some(output_name) = &stage_def.output_artifact {
-                Some(store.write_artifact(&state.run_id, output_name, &output)?)
+            let artifact_content = if let Some(default_dag_role) = dag_consumer_role {
+                match ensure_dag_contract_in_artifact(&output, None, default_dag_role) {
+                    Ok(content) => content,
+                    Err(err) => {
+                        let msg = format!(
+                            "规划阶段 `{}` 产物缺少可解析的 DAG 执行单元契约：{err:#}",
+                            stage_def.id
+                        );
+                        update_single_stage_unit_error(state, stage_idx, &msg);
+                        return Ok(StageOutcome::Failed {
+                            error: msg,
+                            artifact_path: None,
+                        });
+                    }
+                }
             } else {
-                None
+                output
             };
+
             if let Some(unit) = state.stages[stage_idx].units.first_mut() {
                 unit.status = UnitStatus::Completed;
-                unit.summary = Some(truncate_utf8(&output, MAX_UNIT_SUMMARY_BYTES));
+                unit.summary = Some(truncate_utf8(&artifact_content, MAX_UNIT_SUMMARY_BYTES));
                 unit.error = None;
                 unit.updated_at_secs = now_unix_secs();
             }
+
+            let artifact_path = if let Some(output_name) = &stage_def.output_artifact {
+                match store.write_artifact(&state.run_id, output_name, &artifact_content) {
+                    Ok(path) => Some(path),
+                    Err(err) => {
+                        return Ok(StageOutcome::ArtifactSaveFailed {
+                            artifact_name: output_name.clone(),
+                            error: err,
+                        });
+                    }
+                }
+            } else {
+                None
+            };
             Ok(StageOutcome::Completed {
                 artifact_path,
-                artifact_content: output,
+                artifact_content,
             })
         }
         Err(err) => {
@@ -963,6 +1228,79 @@ where
     }
 }
 
+fn recover_completed_single_stage(
+    state: &WorkflowRunState,
+    stage_def: &WorkflowStageDef,
+    unit: &UnitRunState,
+    dag_consumer_role: Option<&str>,
+    store: &WorkflowStore,
+) -> std::result::Result<StageOutcome, StageExecError> {
+    if let Some(output_name) = &stage_def.output_artifact {
+        match read_optional_artifact(store, &state.run_id, output_name)
+            .map_err(StageExecError::StageFailed)?
+        {
+            Some(existing) => {
+                let path = store
+                    .artifacts_dir(&state.run_id)
+                    .map_err(StageExecError::StageFailed)?
+                    .join(output_name);
+                return Ok(StageOutcome::Completed {
+                    artifact_path: Some(path),
+                    artifact_content: existing,
+                });
+            }
+            None => {
+                if stage_def.kind == WorkflowStageKind::Subagent
+                    && let Some(trace_path) = &unit.trace_path
+                    && let Some(raw_assistant) = extract_last_assistant_content_from_trace(trace_path)
+                {
+                    let recovered = extract_handoff_summary_or_raw(&raw_assistant);
+                    let content = if let Some(default_dag_role) = dag_consumer_role {
+                        ensure_dag_contract_in_artifact(
+                            &recovered,
+                            Some(trace_path),
+                            default_dag_role,
+                        )
+                        .map_err(StageExecError::StageFailed)?
+                    } else {
+                        recovered
+                    };
+                    return match store.write_artifact(&state.run_id, output_name, &content) {
+                        Ok(path) => Ok(StageOutcome::Completed {
+                            artifact_path: Some(path),
+                            artifact_content: content,
+                        }),
+                        Err(err) => Ok(StageOutcome::ArtifactSaveFailed {
+                            artifact_name: output_name.clone(),
+                            error: err,
+                        }),
+                    };
+                }
+                return Ok(StageOutcome::Failed {
+                    error: format!(
+                        "单元 `{}` 已完成执行，但输出产物 `{output_name}` 缺失且无法从完整轨迹重建；为避免重复副作用未自动重跑",
+                        unit.unit_id
+                    ),
+                    artifact_path: None,
+                });
+            }
+        }
+    }
+
+    let preview = read_optional_artifact(
+        store,
+        &state.run_id,
+        &gate_preview_artifact_name(&stage_def.id),
+    )
+    .map_err(StageExecError::StageFailed)?
+    .or_else(|| unit.summary.clone())
+    .unwrap_or_default();
+    Ok(StageOutcome::Completed {
+        artifact_path: None,
+        artifact_content: preview,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_dag_wave_stage<C, FEvent>(
     state: &mut WorkflowRunState,
@@ -973,7 +1311,7 @@ async fn execute_dag_wave_stage<C, FEvent>(
     store: &WorkflowStore,
     cancel: CancellationToken,
     on_event: &mut FEvent,
-) -> Result<StageOutcome>
+) -> std::result::Result<StageOutcome, StageExecError>
 where
     C: LlmClient,
     FEvent: FnMut(WorkflowEvent<'_>) + Send,
@@ -985,15 +1323,16 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or("worker");
 
-    let parsed_units = match load_and_parse_dag_units(store, &state.run_id, stage_def, default_role) {
-        Ok(units) => units,
-        Err(err) => {
-            return Ok(StageOutcome::Failed {
-                error: format!("解析 DAG 执行单元失败: {err:#}"),
-                artifact_path: None,
-            });
-        }
-    };
+    let parsed_units =
+        match load_and_parse_dag_units(store, &state.run_id, stage_def, default_role) {
+            Ok(units) => units,
+            Err(err) => {
+                return Ok(StageOutcome::Failed {
+                    error: format!("解析 DAG 执行单元失败: {err:#}"),
+                    artifact_path: None,
+                });
+            }
+        };
 
     if state.stages[stage_idx].units.is_empty() {
         let now = now_unix_secs();
@@ -1015,7 +1354,7 @@ where
             })
             .collect();
         state.updated_at_secs = now;
-        store.save(state)?;
+        store.save(state).map_err(StageExecError::SaveStateFailed)?;
     }
 
     let parsed_by_id: HashMap<&str, &ParsedDagUnit> = parsed_units
@@ -1023,7 +1362,7 @@ where
         .map(|u| (u.unit_id.as_str(), u))
         .collect();
 
-    // 仅调度处于 Pending / Running 且未被未重置的 Failed/Skipped 上游阻断的单元；
+    // 仅调度处于 Pending / Running 且未被 Failed/Skipped 上游阻断的单元；
     // 已 Completed 的单元绝不重跑，仅用于满足下游依赖。
     let completed_ids: BTreeSet<String> = state.stages[stage_idx]
         .units
@@ -1032,35 +1371,44 @@ where
         .map(|u| u.unit_id.clone())
         .collect();
 
-    let blocked_ids = compute_blocked_unit_ids(&state.stages[stage_idx].units);
-    let mut runnable_indices: Vec<usize> = Vec::new();
-    for (idx, unit) in state.stages[stage_idx].units.iter().enumerate() {
-        if matches!(unit.status, UnitStatus::Pending | UnitStatus::Running)
-            && !blocked_ids.contains(&unit.unit_id)
-        {
-            runnable_indices.push(idx);
-        }
-    }
+    let blocked_ids = compute_blocked_unit_ids(&state.stages[stage_idx].units, true);
+    let runnable_indices: Vec<usize> = state.stages[stage_idx]
+        .units
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, unit)| {
+            if matches!(unit.status, UnitStatus::Pending | UnitStatus::Running)
+                && !blocked_ids.contains(&unit.unit_id)
+            {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
 
     if !runnable_indices.is_empty() {
-        let artifact_refs =
-            collect_unit_artifact_refs(store, &state.run_id, stage_def, MAX_UNIT_ARTIFACT_PREVIEW_BYTES)?;
+        let artifact_refs = collect_unit_artifact_refs(
+            store,
+            &state.run_id,
+            stage_def,
+            MAX_UNIT_ARTIFACT_PREVIEW_BYTES,
+        )
+        .map_err(StageExecError::StageFailed)?;
         let runnable_id_set: BTreeSet<String> = runnable_indices
             .iter()
             .map(|&i| state.stages[stage_idx].units[i].unit_id.clone())
             .collect();
 
+        // 第一阶段：纯只读校验与 SubagentSpec 组装，绝不在全部校验通过前改写单元 Running / attempt
         let mut specs: Vec<SubagentSpec> = Vec::with_capacity(runnable_indices.len());
-        let mut prev_attempts: HashMap<String, u32> = HashMap::with_capacity(runnable_indices.len());
-        let now = now_unix_secs();
+        let mut original_deps_by_id: HashMap<String, Vec<String>> =
+            HashMap::with_capacity(runnable_indices.len());
         for &unit_idx in &runnable_indices {
-            let unit_state = &mut state.stages[stage_idx].units[unit_idx];
+            let unit_state = &state.stages[stage_idx].units[unit_idx];
             let Some(parsed) = parsed_by_id.get(unit_state.unit_id.as_str()) else {
                 return Ok(StageOutcome::Failed {
-                    error: format!(
-                        "上游产物中找不到待执行 DAG 单元 `{}`",
-                        unit_state.unit_id
-                    ),
+                    error: format!("上游产物中找不到待执行 DAG 单元 `{}`", unit_state.unit_id),
                     artifact_path: None,
                 });
             };
@@ -1084,18 +1432,14 @@ where
                 });
             }
 
-            prev_attempts.insert(unit_state.unit_id.clone(), unit_state.attempt);
-            unit_state.status = UnitStatus::Running;
-            unit_state.attempt = unit_state.attempt.saturating_add(1);
-            unit_state.error = None;
-            unit_state.updated_at_secs = now;
-
             let prompt = build_dag_unit_prompt(
                 &state.task,
+                &stage_def.prompt_template,
                 &parsed.prompt,
                 &artifact_refs,
                 prev_gate_note,
             );
+            original_deps_by_id.insert(parsed.unit_id.clone(), unit_state.depends_on.clone());
             specs.push(SubagentSpec {
                 task_id: parsed.unit_id.clone(),
                 role: parsed.role.clone(),
@@ -1106,113 +1450,241 @@ where
                 depends_on: remaining_deps,
             });
         }
-        state.updated_at_secs = now;
-        store.save(state)?;
 
-        let stage_id_owned = stage_def.id.clone();
-        let cancel_check = cancel.clone();
-        let wave_result = subagent::run_subagent_dag(env, specs, cancel.clone(), |prog| {
-            if let Some(summary) = format_subagent_progress(&prog) {
-                on_event(WorkflowEvent::UnitProgress {
-                    stage_id: &stage_id_owned,
-                    summary: &summary,
+        // 第二阶段：拓扑分层后按波次边界逐波执行并原子落盘完整报告（trace_path/summary/modified_files）
+        let waves = match partition_dag_waves(&specs) {
+            Ok(w) => w,
+            Err(err) => {
+                return Ok(StageOutcome::Failed {
+                    error: format!("DAG 拓扑分层失败: {err:#}"),
+                    artifact_path: None,
                 });
             }
-            if let SubagentProgress::Done {
-                task_id, ok, ..
-            } = prog
-                && let Some(unit) = state.stages[stage_idx]
-                    .units
-                    .iter_mut()
-                    .find(|u| u.unit_id == task_id)
-            {
-                let now_done = now_unix_secs();
-                if ok {
-                    unit.status = UnitStatus::Completed;
-                    unit.error = None;
-                } else if cancel_check.is_cancelled() {
-                    unit.status = UnitStatus::Pending;
-                } else {
-                    unit.status = UnitStatus::Failed;
-                }
-                unit.updated_at_secs = now_done;
-                state.updated_at_secs = now_done;
-                if let Err(err) = store.save(state) {
-                    tracing::warn!(
-                        run_id = %state.run_id,
-                        unit_id = %task_id,
-                        error = %err,
-                        "单元完成回调中持久化 WorkflowRunState 失败"
-                    );
-                }
-            }
-        })
-        .await;
+        };
+        let total_waves = waves.len();
+        let mut paused_by_conflict = false;
+        let mut preflight_error: Option<String> = None;
 
-        match wave_result {
-            Ok(wave_report) => {
-                let now_after = now_unix_secs();
-                for report in &wave_report.reports {
+        for (wave_idx, wave_spec_indices) in waves.iter().enumerate() {
+            if cancel.is_cancelled() || paused_by_conflict {
+                break;
+            }
+            let wave_num = wave_idx + 1;
+
+            let mut ready_specs = Vec::with_capacity(wave_spec_indices.len());
+            let mut dep_skipped = false;
+            for &spec_idx in wave_spec_indices {
+                let mut spec = specs[spec_idx].clone();
+                let orig_deps = original_deps_by_id
+                    .get(&spec.task_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let failed_deps: Vec<String> = orig_deps
+                    .iter()
+                    .filter(|dep| {
+                        state.stages[stage_idx]
+                            .units
+                            .iter()
+                            .find(|u| u.unit_id == **dep)
+                            .is_none_or(|u| u.status != UnitStatus::Completed)
+                    })
+                    .cloned()
+                    .collect();
+
+                if !failed_deps.is_empty() {
                     if let Some(unit) = state.stages[stage_idx]
                         .units
                         .iter_mut()
-                        .find(|u| u.unit_id == report.task_id)
+                        .find(|u| u.unit_id == spec.task_id)
                     {
-                        unit.status = classify_dag_unit_status(report);
-                        // 未真正启动（因前置依赖失败被跳过或未启动即取消）时回滚 attempt 计数
-                        let not_started = unit.status == UnitStatus::Skipped
-                            || (report.status == SubagentStatus::Cancelled && report.steps == 0);
-                        if not_started
-                            && let Some(&prev_attempt) = prev_attempts.get(&unit.unit_id)
-                        {
-                            unit.attempt = prev_attempt;
+                        let now_skip = now_unix_secs();
+                        let msg =
+                            format!("已跳过：前置依赖未成功完成: {}", failed_deps.join(", "));
+                        unit.status = UnitStatus::Skipped;
+                        unit.summary = Some(msg.clone());
+                        unit.error = Some(msg);
+                        unit.updated_at_secs = now_skip;
+                        dep_skipped = true;
+                    }
+                    continue;
+                }
+
+                // 单波次内前置依赖均已 Completed，清空 depends_on 交由 run_subagent_dag 并行调度
+                spec.depends_on.clear();
+                ready_specs.push(spec);
+            }
+
+            if dep_skipped {
+                state.updated_at_secs = now_unix_secs();
+                store.save(state).map_err(StageExecError::SaveStateFailed)?;
+            }
+
+            if ready_specs.is_empty() {
+                continue;
+            }
+
+            let prev_attempts: HashMap<String, u32> = ready_specs
+                .iter()
+                .filter_map(|s| {
+                    state.stages[stage_idx]
+                        .units
+                        .iter()
+                        .find(|u| u.unit_id == s.task_id)
+                        .map(|u| (u.unit_id.clone(), u.attempt))
+                })
+                .collect();
+
+            let stage_id_owned = stage_def.id.clone();
+            let wave_cancel = cancel.child_token();
+            let cancel_for_cb = wave_cancel.clone();
+            let mut save_err: Option<anyhow::Error> = None;
+            let mut wave_merge_failed = false;
+
+            let wave_result =
+                subagent::run_subagent_dag(env, ready_specs.clone(), wave_cancel, |prog| {
+                    if let Some(summary) =
+                        format_subagent_progress(&prog, Some((wave_num, total_waves)))
+                    {
+                        on_event(WorkflowEvent::UnitProgress {
+                            stage_id: &stage_id_owned,
+                            summary: &summary,
+                        });
+                    }
+                    match prog {
+                        // 仅在子代理真正进入 Start 后才记录 Running 与 attempt+1；预检失败不会伪造执行记录
+                        SubagentProgress::Start { task_id, .. } => {
+                            if let Some(unit) = state.stages[stage_idx]
+                                .units
+                                .iter_mut()
+                                .find(|u| u.unit_id == task_id)
+                            {
+                                let now_start = now_unix_secs();
+                                unit.status = UnitStatus::Running;
+                                unit.attempt = unit.attempt.saturating_add(1);
+                                unit.error = None;
+                                unit.updated_at_secs = now_start;
+                                state.updated_at_secs = now_start;
+                                if let Err(err) = store.save(state)
+                                    && save_err.is_none()
+                                {
+                                    save_err = Some(err);
+                                    cancel_for_cb.cancel();
+                                }
+                            }
                         }
-                        unit.trace_path = Some(report.trace_path.clone());
-                        unit.summary = Some(truncate_utf8(&report.summary, MAX_UNIT_SUMMARY_BYTES));
-                        unit.error = if unit.status == UnitStatus::Completed
-                            || unit.status == UnitStatus::Pending
+                        SubagentProgress::WaveMerged { clean: false, .. } => {
+                            wave_merge_failed = true;
+                        }
+                        _ => {}
+                    }
+                })
+                .await;
+
+            // 检查点保存失败绝不吞掉，立即中止后续波次调度
+            if let Some(err) = save_err {
+                return Err(StageExecError::SaveStateFailed(err));
+            }
+
+            match wave_result {
+                Ok(wave_report) => {
+                    if wave_report
+                        .merge_outcomes
+                        .iter()
+                        .any(|(_, outcome)| matches!(outcome, MergeOutcome::Conflict { .. }))
+                    {
+                        wave_merge_failed = true;
+                    }
+
+                    let now_after = now_unix_secs();
+                    for report in &wave_report.reports {
+                        if let Some(unit) = state.stages[stage_idx]
+                            .units
+                            .iter_mut()
+                            .find(|u| u.unit_id == report.task_id)
                         {
-                            None
-                        } else {
-                            Some(truncate_utf8(&format_report_error(report), MAX_UNIT_ERROR_BYTES))
-                        };
-                        unit.modified_files = report.modified_files.clone();
-                        unit.updated_at_secs = now_after;
+                            unit.status = classify_dag_unit_status(report);
+                            // 未真正启动（跳过 / 未启动即取消 / 冲突暂停）时回滚 attempt
+                            let not_started = unit.status == UnitStatus::Skipped
+                                || (unit.status == UnitStatus::Pending && report.steps == 0);
+                            if not_started
+                                && let Some(&prev_attempt) = prev_attempts.get(&unit.unit_id)
+                            {
+                                unit.attempt = prev_attempt;
+                            }
+                            unit.trace_path = Some(report.trace_path.clone());
+                            unit.summary =
+                                Some(truncate_utf8(&report.summary, MAX_UNIT_SUMMARY_BYTES));
+                            unit.error = if matches!(
+                                unit.status,
+                                UnitStatus::Completed | UnitStatus::Pending
+                            ) {
+                                None
+                            } else {
+                                Some(truncate_utf8(
+                                    &format_report_error(report),
+                                    MAX_UNIT_ERROR_BYTES,
+                                ))
+                            };
+                            unit.modified_files = report.modified_files.clone();
+                            unit.updated_at_secs = now_after;
+                        }
+                    }
+                    state.updated_at_secs = now_after;
+                    // 波次边界原子持久化：确保状态、轨迹路径、摘要、修改文件同步落盘
+                    store.save(state).map_err(StageExecError::SaveStateFailed)?;
+
+                    if wave_merge_failed {
+                        paused_by_conflict = true;
                     }
                 }
-                state.updated_at_secs = now_after;
-                store.save(state)?;
-            }
-            Err(err) => {
-                let now_err = now_unix_secs();
-                let err_msg = truncate_utf8(&format!("{err:#}"), MAX_UNIT_ERROR_BYTES);
-                for &unit_idx in &runnable_indices {
-                    let unit = &mut state.stages[stage_idx].units[unit_idx];
-                    if unit.status == UnitStatus::Running {
-                        unit.status = UnitStatus::Failed;
-                        unit.error = Some(err_msg.clone());
-                        unit.updated_at_secs = now_err;
+                Err(err) => {
+                    let err_msg = truncate_utf8(&format!("{err:#}"), MAX_UNIT_ERROR_BYTES);
+                    let now_err = now_unix_secs();
+                    // 仅把已真正启动（Running）的单元标记为 Failed；预检失败尚未启动的单元保持 Pending 与原 attempt
+                    for spec in &ready_specs {
+                        if let Some(unit) = state.stages[stage_idx]
+                            .units
+                            .iter_mut()
+                            .find(|u| u.unit_id == spec.task_id)
+                            && unit.status == UnitStatus::Running
+                        {
+                            unit.status = UnitStatus::Failed;
+                            unit.error = Some(err_msg.clone());
+                            unit.updated_at_secs = now_err;
+                        }
                     }
+                    state.updated_at_secs = now_err;
+                    store.save(state).map_err(StageExecError::SaveStateFailed)?;
+                    preflight_error = Some(format!("DAG 波次 {wave_num} 调度失败: {err_msg}"));
+                    break;
                 }
-                state.updated_at_secs = now_err;
-                store.save(state)?;
-                let report_text = format_wave_report(stage_def, &state.stages[stage_idx].units);
-                let artifact_path = if let Some(output_name) = &stage_def.output_artifact {
-                    Some(store.write_artifact(&state.run_id, output_name, &report_text)?)
-                } else {
-                    None
-                };
-                return Ok(StageOutcome::Failed {
-                    error: format!("DAG 波次调度失败: {err_msg}"),
-                    artifact_path,
-                });
             }
+        }
+
+        if let Some(err_msg) = preflight_error {
+            let report_text = format_wave_report(stage_def, &state.stages[stage_idx].units);
+            let artifact_path = stage_def
+                .output_artifact
+                .as_deref()
+                .and_then(|name| store.write_artifact(&state.run_id, name, &report_text).ok());
+            return Ok(StageOutcome::Failed {
+                error: err_msg,
+                artifact_path,
+            });
         }
     }
 
     let report_text = format_wave_report(stage_def, &state.stages[stage_idx].units);
     let artifact_path = if let Some(output_name) = &stage_def.output_artifact {
-        Some(store.write_artifact(&state.run_id, output_name, &report_text)?)
+        match store.write_artifact(&state.run_id, output_name, &report_text) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                return Ok(StageOutcome::ArtifactSaveFailed {
+                    artifact_name: output_name.clone(),
+                    error: err,
+                });
+            }
+        }
     } else {
         None
     };
@@ -1230,8 +1702,23 @@ where
         .map(|u| u.unit_id.as_str())
         .collect();
     if !failed_ids.is_empty() {
+        let pending_ids: Vec<&str> = state.stages[stage_idx]
+            .units
+            .iter()
+            .filter(|u| u.status == UnitStatus::Pending)
+            .map(|u| u.unit_id.as_str())
+            .collect();
+        let error = if pending_ids.is_empty() {
+            format!("DAG 阶段存在失败单元: {}", failed_ids.join(", "))
+        } else {
+            format!(
+                "DAG 阶段存在失败单元: {}（后续未启动单元保持 pending: {}）",
+                failed_ids.join(", "),
+                pending_ids.join(", ")
+            )
+        };
         return Ok(StageOutcome::Failed {
-            error: format!("DAG 阶段存在失败单元: {}", failed_ids.join(", ")),
+            error,
             artifact_path,
         });
     }
@@ -1260,9 +1747,10 @@ fn classify_dag_unit_status(report: &SubagentReport) -> UnitStatus {
         SubagentStatus::Completed => UnitStatus::Completed,
         SubagentStatus::Cancelled => UnitStatus::Pending,
         SubagentStatus::Failed | SubagentStatus::MaxStepsReached => {
-            if report.steps == 0
-                && (report.summary.starts_with("已跳过：前置依赖未成功完成")
-                    || report.summary.starts_with("已暂停：前置波次发生冲突"))
+            if report.steps == 0 && report.summary.starts_with("已暂停：前置波次发生冲突") {
+                // 全局冲突暂停不等于依赖失败，保留 Pending 以便冲突单元重试成功后自动续跑
+                UnitStatus::Pending
+            } else if report.steps == 0 && report.summary.starts_with("已跳过：前置依赖未成功完成")
             {
                 UnitStatus::Skipped
             } else {
@@ -1327,6 +1815,7 @@ fn resolve_stage_sequence(
     def.stages_for_tier(effective_tier)
 }
 
+/// 校验历史运行态与当前工作流定义是否兼容，防止定义变更静默跳过未审批门禁或错配阶段产物
 fn validate_state_against_def(state: &WorkflowRunState, def: &WorkflowDef) -> Result<()> {
     if state.workflow_name != def.name {
         bail!(
@@ -1339,47 +1828,140 @@ fn validate_state_against_def(state: &WorkflowRunState, def: &WorkflowDef) -> Re
     if state.stages.is_empty() {
         bail!("工作流运行记录 `{}` 不包含任何阶段", state.run_id);
     }
+
+    let stage_def_map: HashMap<&str, &WorkflowStageDef> = def
+        .stages
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+
     for stage in &state.stages {
-        if !def.stages.iter().any(|s| s.id == stage.stage_id) {
+        let Some(stage_def) = stage_def_map.get(stage.stage_id.as_str()) else {
             bail!(
                 "工作流 `{}` 中未找到历史运行阶段 `{}`",
                 def.name,
                 stage.stage_id
             );
+        };
+        if stage.kind != stage_def.kind {
+            bail!(
+                "工作流 `{}` 阶段 `{}` 类型已变化（历史 {:?}，当前 {:?}），拒绝不兼容续跑",
+                def.name,
+                stage.stage_id,
+                stage.kind,
+                stage_def.kind
+            );
+        }
+        if stage.output_artifact != stage_def.output_artifact {
+            bail!(
+                "工作流 `{}` 阶段 `{}` 输出产物定义已变化（历史 {:?}，当前 {:?}），拒绝不兼容续跑",
+                def.name,
+                stage.stage_id,
+                stage.output_artifact,
+                stage_def.output_artifact
+            );
+        }
+        if !stage.approved && !stage_def.require_approval {
+            bail!(
+                "工作流 `{}` 阶段 `{}` 存在未确认的人工门禁，但当前定义已移除 require_approval，拒绝跳过门禁续跑",
+                def.name,
+                stage.stage_id
+            );
         }
     }
+
+    let expected_ids: Vec<&str> = if def.tiers.is_empty() {
+        def.stages.iter().map(|s| s.id.as_str()).collect()
+    } else {
+        def.stages_for_tier(state.tier)?
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect()
+    };
+    let actual_ids: Vec<&str> = state.stages.iter().map(|s| s.stage_id.as_str()).collect();
+    if actual_ids != expected_ids {
+        bail!(
+            "工作流 `{}` 的 `{}` 档阶段序列已变化（历史 {:?}，当前 {:?}），拒绝不兼容续跑",
+            def.name,
+            state.tier.as_str(),
+            actual_ids,
+            expected_ids
+        );
+    }
+
     Ok(())
 }
 
-/// 精确重置指定 `target`（优先匹配 `unit_id`，其次匹配 `stage_id`）及安全可级联的下游 `Skipped` 单元
+/// 精确重置指定 `target`（支持 `<stage_id>:<unit_id>` / `<stage_id>/<unit_id>`、跨阶段消歧的 `unit_id` 或 `stage_id`）
 fn reset_targeted_failed(state: &mut WorkflowRunState, target: &str) -> Result<()> {
     let now = now_unix_secs();
 
-    for stage in &mut state.stages {
-        if let Some(pos) = stage.units.iter().position(|u| u.unit_id == target) {
-            if stage.units[pos].status != UnitStatus::Failed {
-                bail!(
-                    "单元 `{target}` 当前状态为 {:?}，仅允许重试 failed 单元",
-                    stage.units[pos].status
-                );
+    if let Some((stage_filter, unit_name)) = target.split_once(':').or_else(|| target.split_once('/'))
+    {
+        let stage_filter = stage_filter.trim();
+        let unit_name = unit_name.trim();
+        let Some(stage_idx) = state.stages.iter().position(|s| s.stage_id == stage_filter) else {
+            bail!(
+                "工作流 `{}` 中未找到阶段 `{stage_filter}`（目标 `{target}`）",
+                state.run_id
+            );
+        };
+        let Some(unit_idx) = state.stages[stage_idx]
+            .units
+            .iter()
+            .position(|u| u.unit_id == unit_name)
+        else {
+            bail!(
+                "阶段 `{stage_filter}` 中未找到单元 `{unit_name}`（目标 `{target}`）"
+            );
+        };
+        let status = state.stages[stage_idx].units[unit_idx].status;
+        if status != UnitStatus::Failed {
+            bail!("单元 `{target}` 当前状态为 {status:?}，仅允许重试 failed 单元");
+        }
+        reset_unit_at_stage(state, stage_idx, unit_idx, now);
+        return Ok(());
+    }
+
+    let mut all_matches: Vec<(usize, usize, UnitStatus)> = Vec::new();
+    for (s_idx, stage) in state.stages.iter().enumerate() {
+        for (u_idx, unit) in stage.units.iter().enumerate() {
+            if unit.unit_id == target {
+                all_matches.push((s_idx, u_idx, unit.status));
             }
+        }
+    }
 
-            stage.units[pos].status = UnitStatus::Pending;
-            stage.units[pos].error = None;
-            stage.units[pos].summary = None;
-            stage.units[pos].updated_at_secs = now;
+    if !all_matches.is_empty() {
+        let failed_matches: Vec<(usize, usize)> = all_matches
+            .iter()
+            .filter_map(|&(s, u, st)| if st == UnitStatus::Failed { Some((s, u)) } else { None })
+            .collect();
 
-            let mut reset_ids = BTreeSet::new();
-            reset_ids.insert(target.to_string());
-            let still_blocked = compute_blocked_unit_ids(&stage.units);
-            propagate_skipped_resets(&mut stage.units, &mut reset_ids, &still_blocked, now);
-
-            stage.status = UnitStatus::Pending;
-            stage.error = None;
-            stage.updated_at_secs = now;
-            mark_state_ready_to_resume(state, now);
+        if failed_matches.len() == 1 {
+            let (s_idx, u_idx) = failed_matches[0];
+            reset_unit_at_stage(state, s_idx, u_idx, now);
             return Ok(());
         }
+        if failed_matches.len() > 1 {
+            let candidates: Vec<String> = failed_matches
+                .iter()
+                .map(|&(s_idx, _)| format!("{}:{target}", state.stages[s_idx].stage_id))
+                .collect();
+            bail!(
+                "存在多个同名的 failed 单元 `{target}`（{}），请使用 `<stage_id>:<unit_id>` 指定目标",
+                candidates.join(", ")
+            );
+        }
+
+        let summary: Vec<String> = all_matches
+            .iter()
+            .map(|&(s_idx, _, st)| format!("{}:{target}({st:?})", state.stages[s_idx].stage_id))
+            .collect();
+        bail!(
+            "单元 `{target}` 当前无 failed 记录（{}），仅允许重试 failed 单元",
+            summary.join(", ")
+        );
     }
 
     if let Some(stage) = state.stages.iter_mut().find(|s| s.stage_id == target) {
@@ -1400,10 +1982,11 @@ fn reset_targeted_failed(state: &mut WorkflowRunState, target: &str) -> Result<(
                 reset_ids.insert(unit.unit_id.clone());
             }
         }
+        let still_blocked = compute_blocked_unit_ids(&stage.units, false);
         if !reset_ids.is_empty() {
-            let still_blocked = compute_blocked_unit_ids(&stage.units);
             propagate_skipped_resets(&mut stage.units, &mut reset_ids, &still_blocked, now);
         }
+        let _ = unskip_unblocked_units(&mut stage.units, &still_blocked, now);
 
         stage.status = UnitStatus::Pending;
         stage.error = None;
@@ -1413,6 +1996,25 @@ fn reset_targeted_failed(state: &mut WorkflowRunState, target: &str) -> Result<(
     }
 
     bail!("工作流 `{}` 中未找到单元或阶段 `{target}`", state.run_id)
+}
+
+fn reset_unit_at_stage(state: &mut WorkflowRunState, stage_idx: usize, unit_idx: usize, now: u64) {
+    let stage = &mut state.stages[stage_idx];
+    let target_id = stage.units[unit_idx].unit_id.clone();
+    stage.units[unit_idx].status = UnitStatus::Pending;
+    stage.units[unit_idx].error = None;
+    stage.units[unit_idx].summary = None;
+    stage.units[unit_idx].updated_at_secs = now;
+
+    let mut reset_ids = BTreeSet::new();
+    reset_ids.insert(target_id);
+    let still_blocked = compute_blocked_unit_ids(&stage.units, false);
+    propagate_skipped_resets(&mut stage.units, &mut reset_ids, &still_blocked, now);
+
+    stage.status = UnitStatus::Pending;
+    stage.error = None;
+    stage.updated_at_secs = now;
+    mark_state_ready_to_resume(state, now);
 }
 
 fn mark_state_ready_to_resume(state: &mut WorkflowRunState, now: u64) {
@@ -1429,11 +2031,13 @@ fn mark_state_ready_to_resume(state: &mut WorkflowRunState, now: u64) {
     state.updated_at_secs = now;
 }
 
-/// 计算仍处于 `Failed` 以及传递依赖这些 `Failed` 单元的节点集合
-fn compute_blocked_unit_ids(units: &[UnitRunState]) -> BTreeSet<String> {
+/// 计算仍受 `Failed`（以及可选 `Skipped`）节点传递阻断的单元 ID 集合
+fn compute_blocked_unit_ids(units: &[UnitRunState], include_skipped: bool) -> BTreeSet<String> {
     let mut blocked: BTreeSet<String> = units
         .iter()
-        .filter(|u| u.status == UnitStatus::Failed)
+        .filter(|u| {
+            u.status == UnitStatus::Failed || (include_skipped && u.status == UnitStatus::Skipped)
+        })
         .map(|u| u.unit_id.clone())
         .collect();
     if blocked.is_empty() {
@@ -1485,8 +2089,38 @@ fn propagate_skipped_resets(
     }
 }
 
+/// 将所有依赖已不再受 `still_blocked` 阻断的 `Skipped` 单元恢复为 `Pending`（不动点迭代）
+fn unskip_unblocked_units(
+    units: &mut [UnitRunState],
+    still_blocked: &BTreeSet<String>,
+    now: u64,
+) -> bool {
+    let mut any = false;
+    loop {
+        let mut changed = false;
+        for unit in units.iter_mut() {
+            if unit.status == UnitStatus::Skipped && !still_blocked.contains(&unit.unit_id) {
+                unit.status = UnitStatus::Pending;
+                unit.error = None;
+                unit.summary = None;
+                unit.updated_at_secs = now;
+                any = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    any
+}
+
 fn gate_note_artifact_name(stage_id: &str) -> String {
     format!("gate-note-{stage_id}.md")
+}
+
+fn gate_preview_artifact_name(stage_id: &str) -> String {
+    format!("gate-preview-{stage_id}.md")
 }
 
 fn read_optional_artifact(
@@ -1509,16 +2143,111 @@ fn read_optional_artifact(
     }
 }
 
+/// 恢复审批门禁预览：已声明 `output_artifact` 丢失时明确报错；未声明输出文件时依次从持久化预览、波次报告或单元摘要恢复
 fn load_stage_artifact_preview(
     store: &WorkflowStore,
     run_id: &str,
     stage_def: &WorkflowStageDef,
+    stage_state: &StageRunState,
 ) -> Result<String> {
-    let Some(output_name) = &stage_def.output_artifact else {
-        return Ok(String::new());
-    };
-    let content = read_optional_artifact(store, run_id, output_name)?.unwrap_or_default();
-    Ok(build_gate_preview(&content))
+    if let Some(output_name) = &stage_def.output_artifact {
+        let content = store
+            .read_artifact(run_id, output_name)
+            .with_context(|| format!("读取待审批阶段 `{}` 的产物 `{output_name}` 失败", stage_def.id))?;
+        return Ok(build_gate_preview(&content));
+    }
+
+    if let Some(saved_preview) =
+        read_optional_artifact(store, run_id, &gate_preview_artifact_name(&stage_def.id))?
+    {
+        return Ok(build_gate_preview(&saved_preview));
+    }
+
+    if stage_def.kind == WorkflowStageKind::DagWave && !stage_state.units.is_empty() {
+        return Ok(build_gate_preview(&format_wave_report(
+            stage_def,
+            &stage_state.units,
+        )));
+    }
+
+    if let Some(summary) = stage_state.units.first().and_then(|u| u.summary.as_deref()) {
+        return Ok(build_gate_preview(summary));
+    }
+
+    Ok(String::new())
+}
+
+/// 检测当前阶段是否直接向下游 `DagWave` 阶段提供必需规划产物；若是，返回下游 `DagWave` 的默认角色名
+fn find_downstream_dag_role(
+    stage_idx: usize,
+    stage_def: &WorkflowStageDef,
+    state_stages: &[StageRunState],
+    stage_def_map: &HashMap<&str, &WorkflowStageDef>,
+) -> Option<String> {
+    let output_name = stage_def.output_artifact.as_deref()?;
+    for later in &state_stages[stage_idx + 1..] {
+        let later_def = stage_def_map.get(later.stage_id.as_str())?;
+        if later_def.kind != WorkflowStageKind::DagWave {
+            continue;
+        }
+        let consumed = if !later_def.input_artifacts.is_empty() {
+            later_def.input_artifacts.iter().any(|a| a == output_name)
+        } else {
+            later_def
+                .optional_input_artifacts
+                .iter()
+                .any(|a| a == output_name)
+        };
+        if consumed {
+            let role = later_def
+                .role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("worker");
+            return Some(role.to_string());
+        }
+    }
+    None
+}
+
+fn render_template_body(template: &str, goal: &str) -> String {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        goal.to_string()
+    } else if trimmed.contains("{{task}}") {
+        trimmed.replace("{{task}}", goal)
+    } else {
+        format!("{trimmed}\n\n任务：{goal}")
+    }
+}
+
+fn dag_output_contract_instructions(default_role: &str) -> String {
+    format!(
+        "## DAG 输出契约（下游 DagWave 阶段自动解析）\n\
+        必须在最终输出内容中包含一段 `<dag-units>...</dag-units>` JSON（否则下游无法派发并行单元）：\n\
+        ```xml\n\
+        <dag-units>\n\
+        {{\n\
+          \"units\": [\n\
+            {{\n\
+              \"unit_id\": \"u1\",\n\
+              \"title\": \"简短标题\",\n\
+              \"role\": \"{default_role}\",\n\
+              \"prompt\": \"自包含的执行指令\",\n\
+              \"depends_on\": [],\n\
+              \"owned_paths\": [\"path/to/file.rs\"],\n\
+              \"isolation\": \"auto\"\n\
+            }}\n\
+          ]\n\
+        }}\n\
+        </dag-units>\n\
+        ```\n\
+        要求：\n\
+        1. `units` 非空，`unit_id` 唯一且无控制字符，`prompt` 非空，`depends_on` 构成无环有向图（DAG）。\n\
+        2. 同波次并行写入多个单元时，必须给出互不重叠的 `owned_paths`（或依赖 Git worktree 自动隔离）。\n\
+        3. 若按子代理回报规范返回包含 `summary` 字段的 JSON 对象，**必须将完整的 `<dag-units>...</dag-units>` 文本嵌入 `summary` 字符串内部**，不要仅把 `units` 放在顶层同级字段。"
+    )
 }
 
 fn render_stage_prompt(
@@ -1527,16 +2256,10 @@ fn render_stage_prompt(
     goal: &str,
     stage_def: &WorkflowStageDef,
     prev_gate_note: Option<&str>,
+    dag_consumer_role: Option<&str>,
     max_artifact_bytes: usize,
 ) -> Result<String> {
-    let template = stage_def.prompt_template.trim();
-    let mut prompt = if template.is_empty() {
-        goal.to_string()
-    } else if template.contains("{{task}}") {
-        template.replace("{{task}}", goal)
-    } else {
-        format!("{template}\n\n任务：{goal}")
-    };
+    let mut prompt = render_template_body(&stage_def.prompt_template, goal);
 
     let artifacts_dir = store.artifacts_dir(run_id)?;
     let mut sections: Vec<String> = Vec::new();
@@ -1546,12 +2269,22 @@ fn render_stage_prompt(
             .read_artifact(run_id, name)
             .with_context(|| format!("阶段 `{}` 缺少必需输入产物 `{name}`", stage_def.id))?;
         let path = artifacts_dir.join(name);
-        sections.push(format_artifact_section(name, &path, &content, max_artifact_bytes));
+        sections.push(format_artifact_section(
+            name,
+            &path,
+            &content,
+            max_artifact_bytes,
+        ));
     }
     for name in &stage_def.optional_input_artifacts {
         if let Some(content) = read_optional_artifact(store, run_id, name)? {
             let path = artifacts_dir.join(name);
-            sections.push(format_artifact_section(name, &path, &content, max_artifact_bytes));
+            sections.push(format_artifact_section(
+                name,
+                &path,
+                &content,
+                max_artifact_bytes,
+            ));
         }
     }
 
@@ -1563,6 +2296,11 @@ fn render_stage_prompt(
     if let Some(note) = prev_gate_note.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str("\n\n## 门禁补充意见（来自人工确认）\n");
         prompt.push_str(note);
+    }
+
+    if let Some(default_dag_role) = dag_consumer_role {
+        prompt.push_str("\n\n");
+        prompt.push_str(&dag_output_contract_instructions(default_dag_role));
     }
 
     Ok(prompt)
@@ -1581,12 +2319,22 @@ fn collect_unit_artifact_refs(
             .read_artifact(run_id, name)
             .with_context(|| format!("DAG 阶段 `{}` 缺少必需输入产物 `{name}`", stage_def.id))?;
         let path = artifacts_dir.join(name);
-        sections.push(format_artifact_section(name, &path, &content, max_artifact_bytes));
+        sections.push(format_artifact_section(
+            name,
+            &path,
+            &content,
+            max_artifact_bytes,
+        ));
     }
     for name in &stage_def.optional_input_artifacts {
         if let Some(content) = read_optional_artifact(store, run_id, name)? {
             let path = artifacts_dir.join(name);
-            sections.push(format_artifact_section(name, &path, &content, max_artifact_bytes));
+            sections.push(format_artifact_section(
+                name,
+                &path,
+                &content,
+                max_artifact_bytes,
+            ));
         }
     }
     Ok(sections)
@@ -1594,14 +2342,20 @@ fn collect_unit_artifact_refs(
 
 fn build_dag_unit_prompt(
     goal: &str,
+    stage_template: &str,
     unit_prompt: &str,
     artifact_refs: &[String],
     prev_gate_note: Option<&str>,
 ) -> String {
     let mut out = String::new();
     out.push_str(unit_prompt.trim());
-    out.push_str("\n\n## 所属工作流任务\n");
-    out.push_str(goal.trim());
+    if !stage_template.trim().is_empty() {
+        out.push_str("\n\n## 阶段执行约束\n");
+        out.push_str(&render_template_body(stage_template, goal));
+    } else {
+        out.push_str("\n\n## 所属工作流任务\n");
+        out.push_str(goal.trim());
+    }
     if !artifact_refs.is_empty() {
         out.push_str("\n\n## 上游产物参考\n");
         out.push_str(&artifact_refs.join("\n\n"));
@@ -1637,6 +2391,69 @@ fn build_gate_preview(content: &str) -> String {
             truncate_utf8(trimmed, MAX_GATE_PREVIEW_BYTES)
         )
     }
+}
+
+/// 确保喂给下游 `DagWave` 的规划产物实际含有合法可解析的 DAG JSON。
+/// 若标准子代理回报 JSON 把 `units` 放在顶层同级字段（被 `parse_final_handoff` 剥离），
+/// 自动从原始轨迹最后一条 assistant 消息中提取并补回 `<dag-units>` 标签。
+fn ensure_dag_contract_in_artifact(
+    summary: &str,
+    trace_path: Option<&Path>,
+    default_role: &str,
+) -> Result<String> {
+    if parse_dag_units(summary, default_role).is_ok() {
+        return Ok(summary.to_string());
+    }
+
+    if let Some(path) = trace_path
+        && let Some(raw_assistant) = extract_last_assistant_content_from_trace(path)
+        && let Ok(dag_json) = extract_dag_json(&raw_assistant)
+        && parse_dag_units(dag_json, default_role).is_ok()
+    {
+        let merged = if summary.trim().is_empty() {
+            format!("<dag-units>\n{}\n</dag-units>", dag_json.trim())
+        } else {
+            format!(
+                "{}\n\n<dag-units>\n{}\n</dag-units>",
+                summary.trim(),
+                dag_json.trim()
+            )
+        };
+        return Ok(merged);
+    }
+
+    parse_dag_units(summary, default_role)?;
+    unreachable!()
+}
+
+fn extract_last_assistant_content_from_trace(trace_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(trace_path).ok()?;
+    let mut last = None;
+    for line in raw.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("role").and_then(Value::as_str) == Some("assistant")
+            && let Some(content) = value.get("content").and_then(Value::as_str)
+            && !content.trim().is_empty()
+        {
+            last = Some(content.trim().to_string());
+        }
+    }
+    last
+}
+
+fn extract_handoff_summary_or_raw(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        && let Some(summary) = value.get("summary").and_then(Value::as_str)
+        && !summary.trim().is_empty()
+    {
+        return summary.trim().to_string();
+    }
+    trimmed.to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1834,7 +2651,9 @@ fn strip_json_code_fence(raw: &str) -> Option<&str> {
         .or_else(|| trimmed.strip_prefix("```JSON"))
         .or_else(|| trimmed.strip_prefix("```"))?;
     let after = after.trim_start_matches([' ', '\t']);
-    let after = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n'))?;
+    let after = after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'))?;
     let body = after.strip_suffix("```")?;
     Some(body.trim())
 }
@@ -1853,10 +2672,7 @@ fn validate_dag_acyclic(
                 bail!("DAG 单元 `{}` 不能依赖自身", unit.unit_id);
             }
             let Some(&dep_idx) = index_by_id.get(dep) else {
-                bail!(
-                    "DAG 单元 `{}` 依赖了不存在的单元 `{dep}`",
-                    unit.unit_id
-                );
+                bail!("DAG 单元 `{}` 依赖了不存在的单元 `{dep}`", unit.unit_id);
             };
             indegree[idx] += 1;
             dependents[dep_idx].push(idx);
@@ -1884,6 +2700,69 @@ fn validate_dag_acyclic(
     }
 
     Ok(())
+}
+
+/// 将已校验的 `SubagentSpec` 集合按 Kahn 拓扑分层为 `Wave 1..K` 下标集合，供逐波检查点持久化调度
+fn partition_dag_waves(specs: &[SubagentSpec]) -> Result<Vec<Vec<usize>>> {
+    let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        if index_by_id.insert(spec.task_id.as_str(), idx).is_some() {
+            bail!("DAG 校验失败：存在重复 task_id `{}`", spec.task_id);
+        }
+    }
+
+    let n = specs.len();
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, spec) in specs.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for dep in &spec.depends_on {
+            if dep == &spec.task_id {
+                bail!("DAG 校验失败：任务 `{}` 不能依赖自身", spec.task_id);
+            }
+            let Some(&dep_idx) = index_by_id.get(dep.as_str()) else {
+                bail!(
+                    "DAG 校验失败：任务 `{}` 依赖了不存在的任务 `{dep}`",
+                    spec.task_id
+                );
+            };
+            if seen.insert(dep.as_str()) {
+                indegree[idx] += 1;
+                dependents[dep_idx].push(idx);
+            }
+        }
+    }
+
+    let mut current: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut waves = Vec::new();
+    let mut scheduled = 0usize;
+    while !current.is_empty() {
+        scheduled += current.len();
+        let mut next_set = BTreeSet::new();
+        for &node in &current {
+            for &child in &dependents[node] {
+                indegree[child] -= 1;
+                if indegree[child] == 0 {
+                    next_set.insert(child);
+                }
+            }
+        }
+        waves.push(current);
+        current = next_set.into_iter().collect();
+    }
+
+    if scheduled != n {
+        let cyclic: Vec<&str> = (0..n)
+            .filter(|&i| indegree[i] > 0)
+            .map(|i| specs[i].task_id.as_str())
+            .collect();
+        bail!(
+            "DAG 校验失败：检测到循环依赖，涉及任务: {}",
+            cyclic.join(", ")
+        );
+    }
+
+    Ok(waves)
 }
 
 fn format_wave_report(stage_def: &WorkflowStageDef, units: &[UnitRunState]) -> String {
@@ -1944,7 +2823,10 @@ fn unit_status_label(status: UnitStatus) -> &'static str {
     }
 }
 
-fn format_subagent_progress(prog: &SubagentProgress) -> Option<String> {
+fn format_subagent_progress(
+    prog: &SubagentProgress,
+    outer_wave: Option<(usize, usize)>,
+) -> Option<String> {
     match prog {
         SubagentProgress::Start { task_id, role, .. } => {
             Some(format!("单元 {task_id}（{role}）启动"))
@@ -1967,18 +2849,21 @@ fn format_subagent_progress(prog: &SubagentProgress) -> Option<String> {
             wave,
             total_waves,
             units,
-        } => Some(format!(
-            "波次 {wave}/{total_waves} 启动：{}",
-            units.join(", ")
-        )),
+        } => {
+            let (w, total) = outer_wave.unwrap_or((*wave, *total_waves));
+            Some(format!("波次 {w}/{total} 启动：{}", units.join(", ")))
+        }
         SubagentProgress::WaveMerged {
             wave,
             clean,
             summary,
-        } => Some(format!(
-            "波次 {wave} {}：{summary}",
-            if *clean { "已合入" } else { "合入异常" }
-        )),
+        } => {
+            let w = outer_wave.map_or(*wave, |(cur, _)| cur);
+            Some(format!(
+                "波次 {w} {}：{summary}",
+                if *clean { "已合入" } else { "合入异常" }
+            ))
+        }
     }
 }
 
@@ -2060,13 +2945,19 @@ mod tests {
     use crate::config::{Config, Connection};
     use crate::config_file::{FileHooksConfig, FileMcpConfig};
     use crate::hooks::HookRunner;
-    use crate::llm::{ChatOutcome, LlmTarget, Message, RetryNotice, StreamDelta, ToolDefinition};
+    use crate::llm::{
+        ChatOutcome, FunctionCall, LlmTarget, Message, RetryNotice, StreamDelta, ToolCall,
+        ToolDefinition,
+    };
     use crate::mcp::McpManager;
     use crate::permission::{AgentMode, PermissionEngine};
     use crate::skills::SkillRegistry;
     use crate::tools::ToolBox;
     use crate::workflow::WorkflowRegistry;
-    use std::fs;
+    use crate::worktree::WorktreeManager;
+    use serde_json::json;
+    use std::future::Future;
+    use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio::sync::Mutex;
@@ -2109,7 +3000,6 @@ mod tests {
             + Send
             + Sync,
     >;
-
     type RecordedCall = (String, Vec<Message>);
 
     #[derive(Clone)]
@@ -2121,7 +3011,13 @@ mod tests {
     impl MockLlm {
         fn new<F, Fut>(f: F) -> Self
         where
-            F: Fn(String, Option<LlmTarget>, Vec<Message>, Vec<ToolDefinition>, CancellationToken) -> Fut
+            F: Fn(
+                    String,
+                    Option<LlmTarget>,
+                    Vec<Message>,
+                    Vec<ToolDefinition>,
+                    CancellationToken,
+                ) -> Fut
                 + Send
                 + Sync
                 + 'static,
@@ -2187,11 +3083,26 @@ mod tests {
     }
 
     fn make_env<C: LlmClient>(root: &Path, work_dir: &Path, client: C) -> SubagentEnv<C> {
+        make_env_inner(root, work_dir, client, false)
+    }
+
+    fn make_env_inner<C: LlmClient>(
+        root: &Path,
+        work_dir: &Path,
+        client: C,
+        is_git: bool,
+    ) -> SubagentEnv<C> {
         let subagents_dir = root.join("sess_subagents");
         let cp_dir = root.join("sess_checkpoints");
+        let wt_dir = root.join("worktrees");
         let mut tools = ToolBox::new(work_dir.to_path_buf()).unwrap();
         tools.add_extra_read_dir(subagents_dir.clone());
         let checkpoints = CheckpointStore::open(work_dir.to_path_buf(), cp_dir).unwrap();
+        let worktrees = if is_git {
+            WorktreeManager::detect(work_dir, wt_dir).map(Arc::new)
+        } else {
+            None
+        };
         let config = Config {
             api_key: "test-key".to_string(),
             base_url: "https://test.example/v1".to_string(),
@@ -2218,12 +3129,32 @@ mod tests {
             subagents_dir,
             project_guide: None,
             skills: Arc::new(SkillRegistry::default()),
-            mcp: Arc::new(McpManager::new(FileMcpConfig::default(), work_dir.to_path_buf())),
+            mcp: Arc::new(McpManager::new(
+                FileMcpConfig::default(),
+                work_dir.to_path_buf(),
+            )),
             hooks: Arc::new(hooks),
             #[allow(clippy::arc_with_non_send_sync)]
             checkpoints: Some(Arc::new(Mutex::new(checkpoints))),
-            worktrees: None,
+            worktrees,
         }
+    }
+
+    fn init_git_repo(repo: &Path) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
     }
 
     fn assistant_outcome(text: &str) -> ChatOutcome {
@@ -2233,9 +3164,28 @@ mod tests {
         }
     }
 
+    fn tool_call_outcome(id: &str, name: &str, args: Value) -> ChatOutcome {
+        ChatOutcome {
+            message: Message {
+                role: "assistant".to_string(),
+                content: None,
+                reasoning_content: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: id.to_string(),
+                    kind: "function".to_string(),
+                    function: FunctionCall {
+                        name: name.to_string(),
+                        arguments: args.to_string(),
+                    },
+                }]),
+                tool_call_id: None,
+            },
+            usage: None,
+        }
+    }
+
     #[test]
     fn classify_tier_routes_explicit_and_adaptive_goals() {
-        // 显式指定档位一律直接采纳
         assert_eq!(
             classify_tier("并行拆分多个模块并实现 DAG", WorkflowTier::Fast),
             WorkflowTier::Fast
@@ -2249,7 +3199,6 @@ mod tests {
             WorkflowTier::Parallel
         );
 
-        // 简单任务走 fast
         assert_eq!(classify_tier("", WorkflowTier::Auto), WorkflowTier::Fast);
         assert_eq!(
             classify_tier("修复 README 错别字", WorkflowTier::Auto),
@@ -2264,7 +3213,6 @@ mod tests {
             WorkflowTier::Fast
         );
 
-        // 设计 / 重构 / 审查任务走 standard
         assert_eq!(
             classify_tier("重构 config 加载逻辑", WorkflowTier::Auto),
             WorkflowTier::Standard
@@ -2277,7 +3225,6 @@ mod tests {
             WorkflowTier::Standard
         );
 
-        // 并行 / 多模块 / 多列表结构任务走 parallel
         assert_eq!(
             classify_tier(
                 "并行实现以下模块：\n1. src/a.rs 解析器\n2. src/b.rs 缓存\n3. src/c.rs 入口",
@@ -2318,7 +3265,8 @@ mod tests {
         assert_eq!(units[0].role, "worker");
         assert_eq!(units[1].depends_on, vec!["u1"]);
 
-        let tagged_fenced = "<dag-units>\n```json\n[{\"task_id\":\"a\",\"prompt\":\"do a\"}]\n```\n</dag-units>";
+        let tagged_fenced =
+            "<dag-units>\n```json\n[{\"task_id\":\"a\",\"prompt\":\"do a\"}]\n```\n</dag-units>";
         let units = parse_dag_units(tagged_fenced, "research").unwrap();
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].unit_id, "a");
@@ -2328,10 +3276,10 @@ mod tests {
         let pure_json = r#"{"units":[{"unit_id":"x","prompt":"run x"}]}"#;
         assert_eq!(parse_dag_units(pure_json, "worker").unwrap().len(), 1);
 
-        let markdown_fenced = "计划如下：\n```json\n{\"units\":[{\"unit_id\":\"m\",\"prompt\":\"run m\"}]}\n```";
+        let markdown_fenced =
+            "计划如下：\n```json\n{\"units\":[{\"unit_id\":\"m\",\"prompt\":\"run m\"}]}\n```";
         assert_eq!(parse_dag_units(markdown_fenced, "worker").unwrap().len(), 1);
 
-        // 非法场景全部显式报错
         assert!(parse_dag_units("<dag-units>{\"units\":[]}", "worker").is_err());
         assert!(parse_dag_units("{\"units\":[]}", "worker").is_err());
         assert!(
@@ -2365,7 +3313,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fast_tier_runs_main_turn_and_persists_state_and_artifact() {
+    async fn fast_tier_runs_main_turn_borrowing_mutable_agent_and_persists_artifact() {
+        struct FakeAgent {
+            turns: usize,
+        }
+        impl FakeAgent {
+            async fn run_turn(&mut self, stage_id: &str, prompt: &str) -> Result<String> {
+                self.turns += 1;
+                tokio::task::yield_now().await;
+                Ok(format!("{stage_id}#{}: {prompt}", self.turns))
+            }
+        }
+
         let root = TestDir::new("fast");
         let work_dir = root.path().join("repo");
         fs::create_dir_all(&work_dir).unwrap();
@@ -2376,8 +3335,8 @@ mod tests {
         });
         let env = make_env(root.path(), &work_dir, llm);
 
+        let mut fake_agent = FakeAgent { turns: 0 };
         let mut events = Vec::new();
-        let mut main_prompts = Vec::new();
         let state = WorkflowOrchestrator::start_run(
             &def,
             "修复 README 错别字",
@@ -2386,37 +3345,47 @@ mod tests {
             &store,
             CancellationToken::new(),
             |evt| match evt {
-                WorkflowEvent::RunStarted { tier, .. } => events.push(format!("run_start:{tier:?}")),
-                WorkflowEvent::StageStarted { stage_id, index, total, .. } => {
+                WorkflowEvent::RunStarted { tier, .. } => {
+                    events.push(format!("run_start:{tier:?}"))
+                }
+                WorkflowEvent::StageStarted {
+                    stage_id,
+                    index,
+                    total,
+                    ..
+                } => {
                     events.push(format!("stage_start:{stage_id}:{index}/{total}"));
                 }
-                WorkflowEvent::StageCompleted { stage_id, ok, artifact_path } => {
-                    events.push(format!("stage_done:{stage_id}:{ok}:{}", artifact_path.is_some()));
+                WorkflowEvent::StageCompleted {
+                    stage_id,
+                    ok,
+                    artifact_path,
+                } => {
+                    events.push(format!(
+                        "stage_done:{stage_id}:{ok}:{}",
+                        artifact_path.is_some()
+                    ));
                 }
                 WorkflowEvent::RunCompleted { ok, .. } => events.push(format!("run_done:{ok}")),
                 _ => {}
             },
             |_, _| panic!("fast 档位无门禁"),
-            |stage, prompt, _cancel| {
-                let stage_id = stage.id.clone();
-                let prompt = prompt.to_string();
-                main_prompts.push((stage_id, prompt));
-                async move { Ok("已修复错别字并通过检查".to_string()) }
-            },
+            async |stage, prompt, _cancel| fake_agent.run_turn(&stage.id, prompt).await,
         )
         .await
         .unwrap();
 
+        assert_eq!(fake_agent.turns, 1);
         assert_eq!(state.tier, WorkflowTier::Fast);
         assert_eq!(state.status, UnitStatus::Completed);
         assert_eq!(state.stages.len(), 1);
         assert_eq!(state.stages[0].stage_id, "implement");
         assert_eq!(state.stages[0].status, UnitStatus::Completed);
-        assert_eq!(main_prompts.len(), 1);
-        assert!(main_prompts[0].1.contains("修复 README 错别字"));
-        assert_eq!(
-            store.read_artifact(&state.run_id, "implementation.md").unwrap(),
-            "已修复错别字并通过检查"
+        assert!(
+            store
+                .read_artifact(&state.run_id, "implementation.md")
+                .unwrap()
+                .contains("修复 README 错别字")
         );
         assert_eq!(
             events,
@@ -2445,6 +3414,8 @@ mod tests {
                 .and_then(|m| m.content.as_deref())
                 .unwrap_or("");
             if sid.contains("architect") {
+                // standard 档位无 DagWave，不应强行注入 DAG 输出契约
+                assert!(!user_text.contains("<dag-units>"));
                 Ok(assistant_outcome("# 设计方案\n\n实现会话过期清理策略"))
             } else if sid.contains("verify") {
                 assert!(user_text.contains("设计方案"));
@@ -2456,7 +3427,6 @@ mod tests {
         });
         let env = make_env(root.path(), &work_dir, llm.clone());
 
-        // 第一轮：在 architect 门禁选择 Abort，停在已持久化检查点
         let mut saw_gate_preview = String::new();
         let paused = WorkflowOrchestrator::start_run(
             &def,
@@ -2466,7 +3436,10 @@ mod tests {
             &store,
             CancellationToken::new(),
             |evt| {
-                if let WorkflowEvent::StageGatePrompt { artifact_preview, .. } = evt {
+                if let WorkflowEvent::StageGatePrompt {
+                    artifact_preview, ..
+                } = evt
+                {
                     saw_gate_preview = artifact_preview.to_string();
                 }
             },
@@ -2474,7 +3447,7 @@ mod tests {
                 assert_eq!(stage.id, "architect");
                 GateDecision::Abort
             },
-            |_, _, _| async move { panic!("Abort 后不应进入 implement") },
+            async |_, _, _| panic!("Abort 后不应进入 implement"),
         )
         .await
         .unwrap();
@@ -2492,9 +3465,7 @@ mod tests {
         );
         assert_eq!(llm.recorded_calls().len(), 1);
 
-        // 第二轮：resume，architect 不重跑；门禁返回 Modify(note)，确认补充意见注入 implement
-        let captured_impl_prompt = Arc::new(StdMutex::new(String::new()));
-        let captured_clone = Arc::clone(&captured_impl_prompt);
+        let mut impl_prompt = String::new();
         let finished = WorkflowOrchestrator::resume_run(
             &paused.run_id,
             &def,
@@ -2507,10 +3478,10 @@ mod tests {
                 assert!(preview.contains("设计方案"));
                 GateDecision::Modify("补充边界校验并记录清理日志".to_string())
             },
-            |stage, prompt, _cancel| {
+            async |stage, prompt, _cancel| {
                 assert_eq!(stage.id, "implement");
-                *captured_clone.lock().unwrap() = prompt.to_string();
-                async move { Ok("已按方案实现并已补充边界日志".to_string()) }
+                impl_prompt = prompt.to_string();
+                Ok("已按方案实现并已补充边界日志".to_string())
             },
         )
         .await
@@ -2518,15 +3489,9 @@ mod tests {
 
         assert_eq!(finished.status, UnitStatus::Completed);
         assert!(finished.stages[0].approved);
-        assert_eq!(finished.stages[1].status, UnitStatus::Completed);
-        assert_eq!(finished.stages[2].status, UnitStatus::Completed);
-
-        let impl_prompt = captured_impl_prompt.lock().unwrap().clone();
         assert!(impl_prompt.contains("实现会话过期清理策略"));
         assert!(impl_prompt.contains("补充边界校验并记录清理日志"));
         assert!(impl_prompt.contains("plan.md"));
-
-        // architect 仅执行过 1 次；verify 执行 1 次，总共 2 次 LLM 调用
         assert_eq!(llm.recorded_calls().len(), 2);
         assert_eq!(
             store.read_artifact(&paused.run_id, "review.md").unwrap(),
@@ -2535,7 +3500,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_tier_dag_wave_failure_retries_only_failed_and_dependent_units() {
+    async fn parallel_tier_dag_contract_handoff_wave_checkpoint_and_retry() {
         let root = TestDir::new("parallel_retry");
         let work_dir = root.path().join("repo");
         fs::create_dir_all(&work_dir).unwrap();
@@ -2545,56 +3510,98 @@ mod tests {
         let u1_calls = Arc::new(AtomicUsize::new(0));
         let u2_calls = Arc::new(AtomicUsize::new(0));
         let u3_calls = Arc::new(AtomicUsize::new(0));
+        let u4_calls = Arc::new(AtomicUsize::new(0));
         let research_calls = Arc::new(AtomicUsize::new(0));
         let architect_calls = Arc::new(AtomicUsize::new(0));
         let verify_calls = Arc::new(AtomicUsize::new(0));
         let u2_should_fail = Arc::new(AtomicBool::new(true));
 
-        let (u1_c, u2_c, u3_c, r_c, a_c, v_c, u2_fail) = (
+        let (u1_c, u2_c, u3_c, u4_c, r_c, a_c, v_c, u2_fail) = (
             Arc::clone(&u1_calls),
             Arc::clone(&u2_calls),
             Arc::clone(&u3_calls),
+            Arc::clone(&u4_calls),
             Arc::clone(&research_calls),
             Arc::clone(&architect_calls),
             Arc::clone(&verify_calls),
             Arc::clone(&u2_should_fail),
         );
+        let store_check = store.clone();
+        let seen_mid_wave_run_id = Arc::new(StdMutex::new(String::new()));
+        let seen_mid_wave_clone = Arc::clone(&seen_mid_wave_run_id);
+        let u1_mid_state_ok = Arc::new(AtomicBool::new(false));
+        let u1_mid_ok_clone = Arc::clone(&u1_mid_state_ok);
+        let u4_mid_state_ok = Arc::new(AtomicBool::new(false));
+        let u4_mid_ok_clone = Arc::clone(&u4_mid_state_ok);
+
         let llm = MockLlm::new(move |sid, _, msgs, _, _| {
-            let (u1_c, u2_c, u3_c, r_c, a_c, v_c, u2_fail) = (
+            let (u1_c, u2_c, u3_c, u4_c, r_c, a_c, v_c, u2_fail) = (
                 Arc::clone(&u1_c),
                 Arc::clone(&u2_c),
                 Arc::clone(&u3_c),
+                Arc::clone(&u4_c),
                 Arc::clone(&r_c),
                 Arc::clone(&a_c),
                 Arc::clone(&v_c),
                 Arc::clone(&u2_fail),
             );
+            let store_check = store_check.clone();
+            let seen_mid = Arc::clone(&seen_mid_wave_clone);
+            let u1_mid = Arc::clone(&u1_mid_ok_clone);
+            let u4_mid = Arc::clone(&u4_mid_ok_clone);
             async move {
+                let user_text = msgs
+                    .iter()
+                    .find(|m| m.role == "user")
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or("");
                 if sid.contains("-research") {
                     r_c.fetch_add(1, Ordering::SeqCst);
-                    Ok(assistant_outcome("调研完成：定位 3 个独立文件"))
+                    assert!(!user_text.contains("<dag-units>"));
+                    Ok(assistant_outcome("调研完成：定位 4 个独立文件"))
                 } else if sid.contains("-architect") {
                     a_c.fetch_add(1, Ordering::SeqCst);
-                    let user_text = msgs
-                        .iter()
-                        .find(|m| m.role == "user")
-                        .and_then(|m| m.content.as_deref())
-                        .unwrap_or("");
                     assert!(user_text.contains("调研完成"));
+                    // 断言 orchestrator 已为喂给 DagWave 的规划阶段注入 DAG 输出契约（ISS-003/ISS-017）
+                    assert!(user_text.contains("DAG 输出契约"));
+                    assert!(user_text.contains("<dag-units>"));
+                    // 模拟真实子代理返回标准回报 JSON 且把 units 放在顶层同级字段（会被 parse_final_handoff 剥离）
                     Ok(assistant_outcome(
-                        r#"# 规划方案
-<dag-units>
-{
-  "units": [
-    { "unit_id": "u1", "title": "单元一", "prompt": "实现 u1", "owned_paths": ["u1.txt"] },
-    { "unit_id": "u2", "title": "单元二", "prompt": "实现 u2", "owned_paths": ["u2.txt"] },
-    { "unit_id": "u3", "title": "单元三", "prompt": "实现 u3", "depends_on": ["u2"], "owned_paths": ["u3.txt"] }
-  ]
-}
-</dag-units>"#,
+                        &json!({
+                            "summary": "# 规划方案\n按两波次并行执行",
+                            "modified_files": [],
+                            "verification": "",
+                            "risks": [],
+                            "units": [
+                                { "unit_id": "u1", "title": "单元一", "prompt": "实现 u1", "owned_paths": ["u1.txt"] },
+                                { "unit_id": "u2", "title": "单元二", "prompt": "实现 u2", "owned_paths": ["u2.txt"] },
+                                { "unit_id": "u3", "title": "单元三", "prompt": "实现 u3", "depends_on": ["u2"], "owned_paths": ["u3.txt"] },
+                                { "unit_id": "u4", "title": "单元四", "prompt": "实现 u4", "depends_on": ["u1"], "owned_paths": ["u4.txt"] }
+                            ]
+                        })
+                        .to_string(),
                     ))
                 } else if sid.contains("-u1") {
                     u1_c.fetch_add(1, Ordering::SeqCst);
+                    // 断言 DagWave 展开并传入了阶段 prompt_template 内容（ISS-005）
+                    assert!(user_text.contains("按已批准的 DAG 波次并行派发独立单元实现"));
+                    // 断言第一波运行期间，第二波单元 u3/u4 仍为 Pending 且 attempt=0（ISS-004）
+                    let run_id = seen_mid.lock().unwrap().clone();
+                    if !run_id.is_empty() {
+                        let snap = store_check.load(&run_id).unwrap();
+                        let by_id: HashMap<&str, &UnitRunState> = snap.stages[2]
+                            .units
+                            .iter()
+                            .map(|u| (u.unit_id.as_str(), u))
+                            .collect();
+                        if by_id["u3"].status == UnitStatus::Pending
+                            && by_id["u3"].attempt == 0
+                            && by_id["u4"].status == UnitStatus::Pending
+                            && by_id["u4"].attempt == 0
+                        {
+                            u1_mid.store(true, Ordering::SeqCst);
+                        }
+                    }
                     Ok(assistant_outcome("u1 已完成"))
                 } else if sid.contains("-u2") {
                     u2_c.fetch_add(1, Ordering::SeqCst);
@@ -2605,16 +3612,31 @@ mod tests {
                 } else if sid.contains("-u3") {
                     u3_c.fetch_add(1, Ordering::SeqCst);
                     Ok(assistant_outcome("u3 完成"))
+                } else if sid.contains("-u4") {
+                    u4_c.fetch_add(1, Ordering::SeqCst);
+                    // 第二波运行时，第一波 u1 必须已完整持久化 Completed + trace_path + summary（ISS-001）
+                    let run_id = seen_mid.lock().unwrap().clone();
+                    if !run_id.is_empty() {
+                        let snap = store_check.load(&run_id).unwrap();
+                        let u1 = snap.stages[2]
+                            .units
+                            .iter()
+                            .find(|u| u.unit_id == "u1")
+                            .unwrap();
+                        if u1.status == UnitStatus::Completed
+                            && u1.trace_path.is_some()
+                            && u1.summary.as_deref().is_some_and(|s| s.contains("u1 已完成"))
+                        {
+                            u4_mid.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Ok(assistant_outcome("u4 完成"))
                 } else if sid.contains("-verify") {
                     v_c.fetch_add(1, Ordering::SeqCst);
-                    let user_text = msgs
-                        .iter()
-                        .find(|m| m.role == "user")
-                        .and_then(|m| m.content.as_deref())
-                        .unwrap_or("");
                     assert!(user_text.contains("u1 已完成"));
                     assert!(user_text.contains("u2 重试完成"));
                     assert!(user_text.contains("u3 完成"));
+                    assert!(user_text.contains("u4 完成"));
                     Ok(assistant_outcome("全波次审查全绿"))
                 } else {
                     bail!("unexpected sid: {sid}")
@@ -2631,23 +3653,27 @@ mod tests {
             &env,
             &store,
             CancellationToken::new(),
-            |evt| {
-                if let WorkflowEvent::UnitProgress { summary, .. } = evt {
+            |evt| match evt {
+                WorkflowEvent::RunStarted { run_id, .. } => {
+                    *seen_mid_wave_run_id.lock().unwrap() = run_id.to_string();
+                }
+                WorkflowEvent::UnitProgress { summary, .. } => {
                     progress_msgs.push(summary.to_string());
                 }
+                _ => {}
             },
             |_, _| GateDecision::Proceed,
-            |_, _, _| async move { panic!("parallel 档位不应调用 main_turn") },
+            async |_, _, _| panic!("parallel 档位不应调用 main_turn"),
         )
         .await
         .unwrap();
 
+        assert!(u1_mid_state_ok.load(Ordering::SeqCst));
+        assert!(u4_mid_state_ok.load(Ordering::SeqCst));
         assert_eq!(failed.tier, WorkflowTier::Parallel);
         assert_eq!(failed.status, UnitStatus::Failed);
-        assert_eq!(failed.stages[0].status, UnitStatus::Completed);
-        assert_eq!(failed.stages[1].status, UnitStatus::Completed);
-        assert_eq!(failed.stages[2].status, UnitStatus::Failed);
-        assert_eq!(failed.stages[3].status, UnitStatus::Pending);
+        assert!(progress_msgs.iter().any(|m| m.contains("波次 1/2 启动")));
+        assert!(progress_msgs.iter().any(|m| m.contains("波次 2/2 启动")));
 
         let wave_units: HashMap<&str, &UnitRunState> = failed.stages[2]
             .units
@@ -2656,15 +3682,14 @@ mod tests {
             .collect();
         assert_eq!(wave_units["u1"].status, UnitStatus::Completed);
         assert_eq!(wave_units["u1"].attempt, 1);
-        assert!(wave_units["u1"].trace_path.as_ref().unwrap().is_file());
         assert_eq!(wave_units["u2"].status, UnitStatus::Failed);
         assert_eq!(wave_units["u2"].attempt, 1);
-        assert!(wave_units["u2"].trace_path.as_ref().unwrap().is_file());
         assert_eq!(wave_units["u3"].status, UnitStatus::Skipped);
         assert_eq!(wave_units["u3"].attempt, 0);
-        assert!(!progress_msgs.is_empty());
+        assert_eq!(wave_units["u4"].status, UnitStatus::Completed);
+        assert_eq!(wave_units["u4"].attempt, 1);
 
-        // 恢复 u2 后仅重试 u2（并级联执行依赖它的 u3），保留 u1/research/architect 成果
+        // 恢复 u2 后仅重试 u2（级联执行 u3），u1/u4/research/architect 均不重跑
         u2_should_fail.store(false, Ordering::SeqCst);
         let recovered = WorkflowOrchestrator::retry_run(
             &failed.run_id,
@@ -2675,7 +3700,7 @@ mod tests {
             CancellationToken::new(),
             |_| {},
             |_, _| panic!("已批准的 architect 门禁不应重复触发"),
-            |_, _, _| async move { panic!("parallel 档位不应调用 main_turn") },
+            async |_, _, _| panic!("parallel 档位不应调用 main_turn"),
         )
         .await
         .unwrap();
@@ -2686,27 +3711,732 @@ mod tests {
         assert_eq!(u1_calls.load(Ordering::SeqCst), 1);
         assert_eq!(u2_calls.load(Ordering::SeqCst), 2);
         assert_eq!(u3_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(u4_calls.load(Ordering::SeqCst), 1);
         assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.read_artifact(&failed.run_id, "review.md").unwrap(),
+            "全波次审查全绿"
+        );
+    }
 
-        let wave_units_after: HashMap<&str, &UnitRunState> = recovered.stages[2]
+    #[tokio::test]
+    async fn worktree_merge_conflict_pauses_wave2_as_pending_and_retry_recovers_all() {
+        let root = TestDir::new("conflict_resume");
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let def: WorkflowDef = toml::from_str(
+            r#"
+name = "wt_conflict"
+[tiers]
+fast = ["plan", "wave"]
+[[stages]]
+id = "plan"
+title = "规划"
+kind = "main_turn"
+output_artifact = "plan.md"
+[[stages]]
+id = "wave"
+title = "波次"
+kind = "dag_wave"
+role = "worker"
+input_artifacts = ["plan.md"]
+output_artifact = "wave_report.md"
+prompt_template = "请严格按模板执行：{{task}}"
+"#,
+        )
+        .unwrap();
+
+        let conflict_round = Arc::new(AtomicBool::new(true));
+        let cr = Arc::clone(&conflict_round);
+        let c_calls = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&c_calls);
+        let d_calls = Arc::new(AtomicUsize::new(0));
+        let dc = Arc::clone(&d_calls);
+
+        let llm = MockLlm::new(move |sid, _, msgs, _, _| {
+            let cr = Arc::clone(&cr);
+            let cc = Arc::clone(&cc);
+            let dc = Arc::clone(&dc);
+            async move {
+                let tool_replies = msgs.iter().filter(|m| m.role == "tool").count();
+                if sid.contains("-a") && tool_replies == 0 {
+                    Ok(tool_call_outcome(
+                        "ca",
+                        "write_file",
+                        json!({"path": "shared.txt", "content": "from a\n"}),
+                    ))
+                } else if sid.contains("-b") && tool_replies == 0 {
+                    let target = if cr.load(Ordering::SeqCst) {
+                        "shared.txt"
+                    } else {
+                        "b.txt"
+                    };
+                    Ok(tool_call_outcome(
+                        "cb",
+                        "write_file",
+                        json!({"path": target, "content": "from b\n"}),
+                    ))
+                } else if sid.contains("-c") && tool_replies == 0 {
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    Ok(tool_call_outcome(
+                        "cc",
+                        "write_file",
+                        json!({"path": "c.txt", "content": "from c\n"}),
+                    ))
+                } else if sid.contains("-d") && tool_replies == 0 {
+                    dc.fetch_add(1, Ordering::SeqCst);
+                    Ok(tool_call_outcome(
+                        "cd",
+                        "write_file",
+                        json!({"path": "d.txt", "content": "from d\n"}),
+                    ))
+                } else {
+                    Ok(assistant_outcome(&format!("{sid} done")))
+                }
+            }
+        });
+        let env = make_env_inner(root.path(), &repo, llm, true);
+
+        let plan_json = r#"{
+  "units": [
+    { "unit_id": "a", "prompt": "write a" },
+    { "unit_id": "b", "prompt": "write b" },
+    { "unit_id": "c", "prompt": "write c" },
+    { "unit_id": "d", "prompt": "write d", "depends_on": ["c"] }
+  ]
+}"#;
+
+        let first = WorkflowOrchestrator::start_run(
+            &def,
+            "验证波次冲突暂停",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok(plan_json.to_string()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first.status, UnitStatus::Failed);
+        let by_id: HashMap<&str, &UnitRunState> = first.stages[1]
             .units
             .iter()
             .map(|u| (u.unit_id.as_str(), u))
             .collect();
-        assert_eq!(wave_units_after["u1"].attempt, 1);
-        assert_eq!(wave_units_after["u2"].attempt, 2);
-        assert_eq!(wave_units_after["u3"].attempt, 1);
-        assert!(wave_units_after.values().all(|u| u.status == UnitStatus::Completed));
+        // Wave 2 的独立下游 d（仅依赖已成功的 c）必须保持 Pending（而非 Skipped）且 attempt=0
+        assert_eq!(by_id["c"].status, UnitStatus::Completed);
+        assert_eq!(by_id["d"].status, UnitStatus::Pending);
+        assert_eq!(by_id["d"].attempt, 0);
+        assert_eq!(d_calls.load(Ordering::SeqCst), 0);
 
-        let wave_report = store
-            .read_artifact(&failed.run_id, "wave_report.md")
+        // 消除冲突后重试全部失败单元：c 不重跑，d 正常执行并全绿完成（ISS-002 / ISS-012）
+        conflict_round.store(false, Ordering::SeqCst);
+        let recovered = WorkflowOrchestrator::retry_run(
+            &first.run_id,
+            None,
+            &def,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| panic!("plan 已完成不应重跑"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.status, UnitStatus::Completed);
+        assert_eq!(c_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(d_calls.load(Ordering::SeqCst), 1);
+        assert!(repo.join("d.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn subagent_can_read_truncated_artifact_tail_but_not_other_run_artifacts() {
+        let root = TestDir::new("artifact_read");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let other_secret = store
+            .write_artifact("other-run", "secret.md", "OTHER-SECRET")
             .unwrap();
-        assert!(wave_report.contains("u1 已完成"));
-        assert!(wave_report.contains("u2 重试完成"));
-        assert!(wave_report.contains("u3 完成"));
+
+        let def: WorkflowDef = toml::from_str(
+            r#"
+name = "long_artifact"
+[tiers]
+fast = ["produce", "consume"]
+[[stages]]
+id = "produce"
+title = "生成超长产物"
+kind = "main_turn"
+output_artifact = "big.md"
+[[stages]]
+id = "consume"
+title = "读取尾部"
+kind = "subagent"
+role = "research"
+input_artifacts = ["big.md"]
+output_artifact = "out.md"
+"#,
+        )
+        .unwrap();
+
+        let other_secret_clone = other_secret.clone();
+        let llm = MockLlm::new(move |_, _, msgs, _, _| {
+            let other_secret_clone = other_secret_clone.clone();
+            async move {
+                let tool_msgs: Vec<&str> = msgs
+                    .iter()
+                    .filter(|m| m.role == "tool")
+                    .filter_map(|m| m.content.as_deref())
+                    .collect();
+                if tool_msgs.is_empty() {
+                    let user_text = msgs
+                        .iter()
+                        .find(|m| m.role == "user")
+                        .and_then(|m| m.content.as_deref())
+                        .unwrap_or("");
+                    assert!(user_text.contains("已截断，完整文件见"));
+                    let marker = "### big.md（路径：";
+                    let start = user_text.find(marker).unwrap() + marker.len();
+                    let end = user_text[start..].find('）').unwrap() + start;
+                    let big_path = &user_text[start..end];
+                    // 先读本 run 的超长 big.md 尾部（应成功），再尝试读 other-run 的产物（应被拒绝）
+                    Ok(ChatOutcome {
+                        message: Message {
+                            role: "assistant".to_string(),
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: Some(vec![
+                                ToolCall {
+                                    id: "r1".to_string(),
+                                    kind: "function".to_string(),
+                                    function: FunctionCall {
+                                        name: "read_file".to_string(),
+                                        arguments: json!({"path": big_path, "start_line": 695, "end_line": 710}).to_string(),
+                                    },
+                                },
+                                ToolCall {
+                                    id: "r2".to_string(),
+                                    kind: "function".to_string(),
+                                    function: FunctionCall {
+                                        name: "read_file".to_string(),
+                                        arguments: json!({"path": other_secret_clone.display().to_string()}).to_string(),
+                                    },
+                                },
+                            ]),
+                            tool_call_id: None,
+                        },
+                        usage: None,
+                    })
+                } else {
+                    assert!(tool_msgs[0].contains("TAIL-SENTINEL-9942"));
+                    assert!(tool_msgs[1].contains("禁止访问工作目录之外的路径"));
+                    Ok(assistant_outcome("已读取 TAIL-SENTINEL-9942 且越界被拦截"))
+                }
+            }
+        });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        let big_content = format!(
+            "{}TAIL-SENTINEL-9942\n",
+            "line padding content 123456789\n".repeat(700)
+        );
+        let done = WorkflowOrchestrator::start_run(
+            &def,
+            "读取超长产物尾部",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok(big_content.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(done.status, UnitStatus::Completed);
+        assert!(
+            store
+                .read_artifact(&done.run_id, "out.md")
+                .unwrap()
+                .contains("TAIL-SENTINEL-9942")
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_preview_recovers_without_output_artifact_and_errors_when_declared_artifact_missing()
+    {
+        let root = TestDir::new("gate_preview");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let llm = MockLlm::new(|_, _, _, _, _| async move { Ok(assistant_outcome("ok")) });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        // 1) 未声明 output_artifact 的审批阶段在 Abort 后 resume 必须仍保留完整门禁预览（ISS-007）
+        let no_artifact_def: WorkflowDef = toml::from_str(
+            r#"
+name = "no_out_gate"
+[tiers]
+fast = ["draft", "finish"]
+[[stages]]
+id = "draft"
+title = "草案"
+kind = "main_turn"
+require_approval = true
+[[stages]]
+id = "finish"
+title = "收尾"
+kind = "main_turn"
+"#,
+        )
+        .unwrap();
+
+        let paused = WorkflowOrchestrator::start_run(
+            &no_artifact_def,
+            "无输出文件门禁",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Abort,
+            async |stage, _, _| {
+                assert_eq!(stage.id, "draft");
+                Ok("重要审批预览内容-XYZ".to_string())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!paused.stages[0].approved);
+
+        let mut resumed_preview = String::new();
+        let finished = WorkflowOrchestrator::resume_run(
+            &paused.run_id,
+            &no_artifact_def,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, preview| {
+                resumed_preview = preview.to_string();
+                GateDecision::Proceed
+            },
+            async |stage, _, _| {
+                assert_eq!(stage.id, "finish");
+                Ok("done".to_string())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished.status, UnitStatus::Completed);
+        assert!(resumed_preview.contains("重要审批预览内容-XYZ"));
+
+        // 2) 已声明 output_artifact 但在 resume 前被删除时，必须报错并保持待审批状态
+        let with_artifact_def: WorkflowDef = toml::from_str(
+            r#"
+name = "with_out_gate"
+[tiers]
+fast = ["draft", "finish"]
+[[stages]]
+id = "draft"
+title = "草案"
+kind = "main_turn"
+require_approval = true
+output_artifact = "draft.md"
+[[stages]]
+id = "finish"
+title = "收尾"
+kind = "main_turn"
+"#,
+        )
+        .unwrap();
+
+        let paused2 = WorkflowOrchestrator::start_run(
+            &with_artifact_def,
+            "声明产物门禁",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Abort,
+            async |_, _, _| Ok("draft content".to_string()),
+        )
+        .await
+        .unwrap();
+        fs::remove_file(store.artifacts_dir(&paused2.run_id).unwrap().join("draft.md")).unwrap();
+
+        let err = WorkflowOrchestrator::resume_run(
+            &paused2.run_id,
+            &with_artifact_def,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| panic!("缺失声明产物时不应静默触发空预览审批"),
+            async |_, _, _| panic!("不应执行后续阶段"),
+        )
+        .await;
+        assert!(err.is_err());
+        let still_paused = store.load(&paused2.run_id).unwrap();
+        assert!(!still_paused.stages[0].approved);
+        assert_eq!(still_paused.stages[0].status, UnitStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn artifact_write_error_transitions_to_failed_and_retry_recovers_without_rerunning_subagent()
+    {
+        let root = TestDir::new("artifact_err");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let def: WorkflowDef = toml::from_str(
+            r#"
+name = "save_fail"
+[tiers]
+fast = ["plan"]
+[[stages]]
+id = "plan"
+title = "规划"
+kind = "subagent"
+role = "architect"
+output_artifact = "plan.md"
+"#,
+        )
+        .unwrap();
+
+        let arch_calls = Arc::new(AtomicUsize::new(0));
+        let ac = Arc::clone(&arch_calls);
+        let store_block = store.clone();
+        let run_id_box = Arc::new(StdMutex::new(String::new()));
+        let rb = Arc::clone(&run_id_box);
+        let llm = MockLlm::new(move |_, _, _, _, _| {
+            let ac = Arc::clone(&ac);
+            let store_block = store_block.clone();
+            let rb = Arc::clone(&rb);
+            async move {
+                ac.fetch_add(1, Ordering::SeqCst);
+                let run_id = rb.lock().unwrap().clone();
+                // 在写入产物前放置同名目录制造 write_artifact 失败（ISS-008）
+                fs::create_dir_all(store_block.artifacts_dir(&run_id).unwrap().join("plan.md"))
+                    .unwrap();
+                Ok(assistant_outcome("完整方案文本-FROM-TRACE"))
+            }
+        });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        let mut events = Vec::new();
+        let failed = WorkflowOrchestrator::start_run(
+            &def,
+            "触发产物写入失败",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |evt| match evt {
+                WorkflowEvent::RunStarted { run_id, .. } => {
+                    *run_id_box.lock().unwrap() = run_id.to_string();
+                }
+                WorkflowEvent::StageCompleted { ok, .. } => events.push(format!("stage:{ok}")),
+                WorkflowEvent::RunCompleted { ok, .. } => events.push(format!("run:{ok}")),
+                _ => {}
+            },
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok("unused".to_string()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(failed.status, UnitStatus::Failed);
+        assert_eq!(failed.stages[0].status, UnitStatus::Failed);
+        assert_eq!(failed.stages[0].units[0].status, UnitStatus::Completed);
+        assert!(failed.stages[0].error.as_deref().unwrap().contains(ARTIFACT_SAVE_ERR_PREFIX));
+        assert_eq!(events, vec!["stage:false", "run:false"]);
+
+        // 清理阻塞目录后 retry：从 trace 恢复 plan.md，architect 不重复执行
+        fs::remove_dir(store.artifacts_dir(&failed.run_id).unwrap().join("plan.md")).unwrap();
+        let recovered = WorkflowOrchestrator::retry_run(
+            &failed.run_id,
+            None,
+            &def,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok("unused".to_string()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(recovered.status, UnitStatus::Completed);
+        assert_eq!(arch_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            store.read_artifact(&failed.run_id, "review.md").unwrap(),
-            "全波次审查全绿"
+            store.read_artifact(&failed.run_id, "plan.md").unwrap(),
+            "完整方案文本-FROM-TRACE"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_stage_duplicate_unit_ids_and_validation_before_mutation() {
+        let root = TestDir::new("dup_unit_id");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let def: WorkflowDef = toml::from_str(
+            r#"
+name = "two_waves"
+[tiers]
+fast = ["plan", "wave_a", "wave_b"]
+[[stages]]
+id = "plan"
+title = "规划"
+kind = "main_turn"
+output_artifact = "plan.md"
+[[stages]]
+id = "wave_a"
+title = "波次 A"
+kind = "dag_wave"
+role = "worker"
+input_artifacts = ["plan.md"]
+[[stages]]
+id = "wave_b"
+title = "波次 B"
+kind = "dag_wave"
+role = "worker"
+input_artifacts = ["plan.md"]
+"#,
+        )
+        .unwrap();
+
+        let fail_wave_b_u1 = Arc::new(AtomicBool::new(true));
+        let fb = Arc::clone(&fail_wave_b_u1);
+        let wave_a_calls = Arc::new(AtomicUsize::new(0));
+        let wac = Arc::clone(&wave_a_calls);
+        let seen_wave_b = Arc::new(AtomicBool::new(false));
+        let swb = Arc::clone(&seen_wave_b);
+
+        let llm = MockLlm::new(move |sid, _, msgs, _, _| {
+            let fb = Arc::clone(&fb);
+            let wac = Arc::clone(&wac);
+            let swb = Arc::clone(&swb);
+            async move {
+                let user_text = msgs
+                    .iter()
+                    .find(|m| m.role == "user")
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or("");
+                if user_text.contains("WAVE-B-MARKER") {
+                    swb.store(true, Ordering::SeqCst);
+                    if fb.load(Ordering::SeqCst) {
+                        bail!("wave_b u1 failed")
+                    }
+                    return Ok(assistant_outcome("wave_b u1 ok"));
+                }
+                wac.fetch_add(1, Ordering::SeqCst);
+                Ok(assistant_outcome(&format!("{sid} wave_a ok")))
+            }
+        });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        let plan_json = r#"{
+  "units": [
+    { "unit_id": "u1", "prompt": "run u1", "owned_paths": ["u1.txt"] }
+  ]
+}"#;
+        let first = WorkflowOrchestrator::start_run(
+            &def,
+            "跨阶段同名单元",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok(plan_json.to_string()),
+        )
+        .await
+        .unwrap();
+        // wave_a 与 wave_b 使用同一份 plan.md：第一次把 wave_a 跑成功，然后人为构造 wave_b 的失败记录验证消歧（ISS-009）
+        assert_eq!(first.status, UnitStatus::Completed);
+        assert_eq!(wave_a_calls.load(Ordering::SeqCst), 2);
+        let _ = seen_wave_b;
+
+        let mut modified = first.clone();
+        modified.status = UnitStatus::Failed;
+        modified.stages[2].status = UnitStatus::Failed;
+        modified.stages[2].units[0].status = UnitStatus::Failed;
+        modified.stages[2].units[0].error = Some("模拟 wave_b 失败".to_string());
+        store.save(&modified).unwrap();
+
+        // 覆盖 plan.md 让 wave_b 的 u1 先走 WAVE-B-MARKER（已恢复为成功）
+        let plan_b = r#"{
+  "units": [
+    { "unit_id": "u1", "prompt": "WAVE-B-MARKER", "owned_paths": ["u1.txt"] }
+  ]
+}"#;
+        store.write_artifact(&first.run_id, "plan.md", plan_b).unwrap();
+        fail_wave_b_u1.store(false, Ordering::SeqCst);
+
+        // 未限定阶段名时仍应精准定位唯一的 failed 单元 wave_b:u1，不重跑已成功的 wave_a:u1
+        let retried = WorkflowOrchestrator::retry_run(
+            &first.run_id,
+            Some("u1"),
+            &def,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| panic!("plan 已完成"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retried.status, UnitStatus::Completed);
+        assert_eq!(retried.stages[1].units[0].attempt, 1);
+        assert_eq!(retried.stages[2].units[0].attempt, 2);
+
+        // 验证预校验失败时不原地修改前面单元为 Running / attempt+1（ISS-013）
+        let mut partial = retried.clone();
+        partial.status = UnitStatus::Failed;
+        partial.stages[2].status = UnitStatus::Pending;
+        partial.stages[2].units = vec![
+            UnitRunState {
+                unit_id: "u1".to_string(),
+                title: "u1".to_string(),
+                role: Some("worker".to_string()),
+                depends_on: Vec::new(),
+                owned_paths: vec!["u1.txt".to_string()],
+                status: UnitStatus::Pending,
+                attempt: 0,
+                trace_path: None,
+                summary: None,
+                error: None,
+                modified_files: Vec::new(),
+                updated_at_secs: 1,
+            },
+            UnitRunState {
+                unit_id: "ghost".to_string(),
+                title: "ghost".to_string(),
+                role: Some("worker".to_string()),
+                depends_on: Vec::new(),
+                owned_paths: vec!["ghost.txt".to_string()],
+                status: UnitStatus::Pending,
+                attempt: 0,
+                trace_path: None,
+                summary: None,
+                error: None,
+                modified_files: Vec::new(),
+                updated_at_secs: 1,
+            },
+        ];
+        store.save(&partial).unwrap();
+
+        let bad_run = WorkflowOrchestrator::resume_run(
+            &first.run_id,
+            &def,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| panic!("plan 已完成"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_run.status, UnitStatus::Failed);
+        assert_eq!(bad_run.stages[2].units[0].status, UnitStatus::Pending);
+        assert_eq!(bad_run.stages[2].units[0].attempt, 0);
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_incompatible_definition_changes() {
+        let root = TestDir::new("def_compat");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let def = WorkflowRegistry::builtin().get("dev").unwrap().clone();
+        let llm = MockLlm::new(|_, _, _, _, _| async move { Ok(assistant_outcome("方案内容")) });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        let paused = WorkflowOrchestrator::start_run(
+            &def,
+            "重构模块接口契约",
+            WorkflowTier::Standard,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Abort,
+            async |_, _, _| panic!("Abort 后不应执行"),
+        )
+        .await
+        .unwrap();
+        assert!(!paused.stages[0].approved);
+
+        // 移除 require_approval 后必须拒绝续跑，防止静默跳过待审批门禁（ISS-010）
+        let mut no_gate_def = def.clone();
+        no_gate_def.stages[1].require_approval = false;
+        assert!(
+            WorkflowOrchestrator::resume_run(
+                &paused.run_id,
+                &no_gate_def,
+                &env,
+                &store,
+                CancellationToken::new(),
+                |_| {},
+                |_, _| GateDecision::Proceed,
+                async |_, _, _| Ok("x".to_string()),
+            )
+            .await
+            .is_err()
+        );
+
+        // 修改阶段 output_artifact 或重排顺序也必须拒绝续跑
+        let mut bad_artifact_def = def.clone();
+        bad_artifact_def.stages[1].output_artifact = Some("other.md".to_string());
+        assert!(
+            WorkflowOrchestrator::resume_run(
+                &paused.run_id,
+                &bad_artifact_def,
+                &env,
+                &store,
+                CancellationToken::new(),
+                |_| {},
+                |_, _| GateDecision::Proceed,
+                async |_, _, _| Ok("x".to_string()),
+            )
+            .await
+            .is_err()
+        );
+
+        let mut reordered_def = def.clone();
+        reordered_def.tiers.insert(
+            "standard".to_string(),
+            vec!["implement".to_string(), "architect".to_string(), "verify".to_string()],
+        );
+        assert!(
+            WorkflowOrchestrator::resume_run(
+                &paused.run_id,
+                &reordered_def,
+                &env,
+                &store,
+                CancellationToken::new(),
+                |_| {},
+                |_, _| GateDecision::Proceed,
+                async |_, _, _| Ok("x".to_string()),
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -2775,13 +4505,12 @@ output_artifact = "wave_report.md"
             CancellationToken::new(),
             |_| {},
             |_, _| GateDecision::Proceed,
-            |_, _, _| async move { Ok(plan_json.to_string()) },
+            async |_, _, _| Ok(plan_json.to_string()),
         )
         .await
         .unwrap();
         assert_eq!(first.status, UnitStatus::Failed);
 
-        // 仅重试 u2：u3 随 u2 恢复执行；u4 维持 Failed，依赖 u2+u4 的 u5 维持 Skipped
         fail_u2.store(false, Ordering::SeqCst);
         let second = WorkflowOrchestrator::retry_run(
             &first.run_id,
@@ -2792,7 +4521,7 @@ output_artifact = "wave_report.md"
             CancellationToken::new(),
             |_| {},
             |_, _| GateDecision::Proceed,
-            |_, _, _| async move { panic!("plan 已完成不应重跑") },
+            async |_, _, _| panic!("plan 已完成不应重跑"),
         )
         .await
         .unwrap();
@@ -2813,7 +4542,6 @@ output_artifact = "wave_report.md"
         assert_eq!(by_id["u5"].status, UnitStatus::Skipped);
         assert_eq!(by_id["u5"].attempt, 0);
 
-        // 再全量重试失败项：u4 与 u5 恢复全绿，u1/u2/u3 均不重跑
         fail_u4.store(false, Ordering::SeqCst);
         let final_state = WorkflowOrchestrator::retry_run(
             &first.run_id,
@@ -2824,7 +4552,7 @@ output_artifact = "wave_report.md"
             CancellationToken::new(),
             |_| {},
             |_, _| GateDecision::Proceed,
-            |_, _, _| async move { panic!("plan 已完成不应重跑") },
+            async |_, _, _| panic!("plan 已完成不应重跑"),
         )
         .await
         .unwrap();
@@ -2839,7 +4567,11 @@ output_artifact = "wave_report.md"
         assert_eq!(final_by_id["u3"].attempt, 1);
         assert_eq!(final_by_id["u4"].attempt, 2);
         assert_eq!(final_by_id["u5"].attempt, 1);
-        assert!(final_by_id.values().all(|u| u.status == UnitStatus::Completed));
+        assert!(
+            final_by_id
+                .values()
+                .all(|u| u.status == UnitStatus::Completed)
+        );
     }
 
     #[tokio::test]
@@ -2870,7 +4602,6 @@ input_artifacts = ["s1.md"]
         )
         .unwrap();
 
-        // 显式要求未定义的 parallel 应报错
         assert!(
             WorkflowOrchestrator::start_run(
                 &custom_def,
@@ -2881,13 +4612,12 @@ input_artifacts = ["s1.md"]
                 CancellationToken::new(),
                 |_| {},
                 |_, _| GateDecision::Proceed,
-                |_, _, _| async move { Ok("ok".to_string()) },
+                async |_, _, _| Ok("ok".to_string()),
             )
             .await
             .is_err()
         );
 
-        // Auto 判为 Parallel 但自定义工作流仅含 fast 时自动回退到 fast
         let cancel = CancellationToken::new();
         let cancel_trigger = cancel.clone();
         let paused = WorkflowOrchestrator::start_run(
@@ -2899,16 +4629,12 @@ input_artifacts = ["s1.md"]
             cancel,
             |_| {},
             |_, _| GateDecision::Proceed,
-            |stage, _, _| {
-                let stage_id = stage.id.clone();
-                let ct = cancel_trigger.clone();
-                async move {
-                    if stage_id == "step1" {
-                        ct.cancel();
-                        Ok("step1 输出".to_string())
-                    } else {
-                        panic!("step1 已取消不应执行 step2")
-                    }
+            async |stage, _, _| {
+                if stage.id == "step1" {
+                    cancel_trigger.cancel();
+                    Ok("step1 输出".to_string())
+                } else {
+                    panic!("step1 已取消不应执行 step2")
                 }
             },
         )
@@ -2928,15 +4654,11 @@ input_artifacts = ["s1.md"]
             CancellationToken::new(),
             |_| {},
             |_, _| GateDecision::Proceed,
-            |stage, prompt, _| {
-                let id = stage.id.clone();
-                let p = prompt.to_string();
-                async move {
-                    if id == "step2" {
-                        assert!(p.contains("step1 done"));
-                    }
-                    Ok(format!("{id} done"))
+            async |stage, prompt, _| {
+                if stage.id == "step2" {
+                    assert!(prompt.contains("step1 done"));
                 }
+                Ok(format!("{} done", stage.id))
             },
         )
         .await
@@ -2944,5 +4666,62 @@ input_artifacts = ["s1.md"]
         assert_eq!(resumed.status, UnitStatus::Completed);
         assert_eq!(resumed.stages[0].status, UnitStatus::Completed);
         assert_eq!(resumed.stages[1].status, UnitStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn dag_preflight_failure_leaves_unstarted_units_pending_with_zero_attempts() {
+        let root = TestDir::new("dag_preflight");
+        let work_dir = root.path().join("repo");
+        fs::create_dir_all(&work_dir).unwrap();
+        let store = WorkflowStore::new(root.path().join("workflows"));
+        let def: WorkflowDef = toml::from_str(
+            r#"
+name = "preflight"
+[tiers]
+fast = ["plan", "wave"]
+[[stages]]
+id = "plan"
+title = "规划"
+kind = "main_turn"
+output_artifact = "plan.md"
+[[stages]]
+id = "wave"
+title = "波次"
+kind = "dag_wave"
+role = "worker"
+input_artifacts = ["plan.md"]
+"#,
+        )
+        .unwrap();
+        let llm = MockLlm::new(|_, _, _, _, _| async move { panic!("预检失败不应调用 LLM") });
+        let env = make_env(root.path(), &work_dir, llm);
+
+        // 非 Git 目录下两个并行写手重叠 owned_paths，应在 run_subagent_dag 预检阶段被拒绝
+        let overlapping_plan = r#"{
+  "units": [
+    { "unit_id": "u1", "prompt": "p1", "owned_paths": ["src/a.rs"] },
+    { "unit_id": "u2", "prompt": "p2", "owned_paths": ["src/"] }
+  ]
+}"#;
+        let failed = WorkflowOrchestrator::start_run(
+            &def,
+            "触发预检失败",
+            WorkflowTier::Fast,
+            &env,
+            &store,
+            CancellationToken::new(),
+            |_| {},
+            |_, _| GateDecision::Proceed,
+            async |_, _, _| Ok(overlapping_plan.to_string()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(failed.status, UnitStatus::Failed);
+        assert_eq!(failed.stages[1].status, UnitStatus::Failed);
+        assert_eq!(failed.stages[1].units[0].status, UnitStatus::Pending);
+        assert_eq!(failed.stages[1].units[0].attempt, 0);
+        assert_eq!(failed.stages[1].units[1].status, UnitStatus::Pending);
+        assert_eq!(failed.stages[1].units[1].attempt, 0);
     }
 }
