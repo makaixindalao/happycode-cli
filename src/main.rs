@@ -983,17 +983,114 @@ fn open_or_fork_session(
         ));
     }
 
-    // 跨目录恢复时隔离会话日志与快照：fork 到当前工作区的新会话，保护原会话历史与绑定表不被污染，
-    // 同时保持当前会话及后续 /clear 的自动快照保护能力。
+    // 跨目录恢复时隔离会话日志与快照：复制原会话只读归档目录（跳过软链接）并重写消息中的归档路径引用，
+    // 确保 fork 后及再次恢复时历史 trace/full_report/paste 仍可按需点读，同时原会话日志与文件快照零污染。
     let new_id = generate_session_id();
-    let forked =
-        SessionStore::fork(sessions_dir.to_path_buf(), new_id.clone(), work_dir, model, &msgs)?;
+    let forked_placeholder =
+        SessionStore::create(sessions_dir.to_path_buf(), new_id.clone(), work_dir, model)?;
+    let replacements = archive_dir_replacements(&store, &forked_placeholder);
+    let rewritten_msgs: Vec<crate::llm::Message> = msgs
+        .into_iter()
+        .map(|msg| rewrite_message_archive_refs(msg, &replacements))
+        .collect();
+    // 清理占位会话文件后使用 rewritten_msgs 执行标准 fork 写入（确保原子干净）
+    let placeholder_path = forked_placeholder.file_path().to_path_buf();
+    let forked_subagents = forked_placeholder.subagents_dir();
+    let forked_outputs = forked_placeholder.outputs_dir();
+    let forked_pastes = forked_placeholder.pastes_dir();
+    drop(forked_placeholder);
+    let _ = std::fs::remove_file(&placeholder_path);
+
+    let forked = SessionStore::fork(
+        sessions_dir.to_path_buf(),
+        new_id.clone(),
+        work_dir,
+        model,
+        &rewritten_msgs,
+    )?;
+    for (src, dst) in [
+        (store.pastes_dir(), forked_pastes),
+        (store.subagents_dir(), forked_subagents),
+        (store.outputs_dir(), forked_outputs),
+    ] {
+        if let Err(err) = copy_dir_regular_files(&src, &dst) {
+            tracing::warn!(
+                src = %src.display(),
+                dst = %dst.display(),
+                error = %err,
+                "跨目录 fork 复制历史归档目录失败"
+            );
+        }
+    }
     let notice = format!(
-        "原会话 {target_id} 属于 {}，与当前目录 {} 不一致；已 fork 为新会话 {new_id}（{count} 条活跃消息），并启用独立文件快照",
+        "原会话 {target_id} 属于 {}，与当前目录 {} 不一致；已 fork 为新会话 {new_id}（{count} 条活跃消息），已复制历史归档并启用独立文件快照",
         meta.work_dir,
         work_dir.display()
     );
-    Ok((forked, msgs, Some(notice)))
+    Ok((forked, rewritten_msgs, Some(notice)))
+}
+
+fn archive_dir_replacements(source: &SessionStore, target: &SessionStore) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for (src, dst) in [
+        (source.pastes_dir(), target.pastes_dir()),
+        (source.subagents_dir(), target.subagents_dir()),
+        (source.outputs_dir(), target.outputs_dir()),
+    ] {
+        let dst_str = dst.to_string_lossy().into_owned();
+        let src_str = src.to_string_lossy().into_owned();
+        if !pairs.iter().any(|(old, _)| old == &src_str) {
+            pairs.push((src_str, dst_str.clone()));
+        }
+        if let Ok(canon) = src.canonicalize() {
+            let canon_str = canon.to_string_lossy().into_owned();
+            if !pairs.iter().any(|(old, _)| old == &canon_str) {
+                pairs.push((canon_str, dst_str));
+            }
+        }
+    }
+    pairs
+}
+
+fn rewrite_message_archive_refs(
+    mut msg: crate::llm::Message,
+    replacements: &[(String, String)],
+) -> crate::llm::Message {
+    if let Some(content) = msg.content.as_mut() {
+        for (old, new) in replacements {
+            if !old.is_empty() && content.contains(old.as_str()) {
+                *content = content.replace(old.as_str(), new.as_str());
+            }
+        }
+    }
+    msg
+}
+
+fn copy_dir_regular_files(src: &Path, dst: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry_res in std::fs::read_dir(src)? {
+        let entry = entry_res?;
+        let src_path = entry.path();
+        let entry_meta = std::fs::symlink_metadata(&src_path)?;
+        let dst_path = dst.join(entry.file_name());
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        if entry_meta.file_type().is_dir() {
+            copy_dir_regular_files(&src_path, &dst_path)?;
+        } else if entry_meta.file_type().is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 fn build_agent_options(
@@ -1274,21 +1371,50 @@ mod tests {
 
         let store_a =
             SessionStore::create(sessions_dir.clone(), "sess_a".into(), &dir_a, "mock").unwrap();
+        std::fs::create_dir_all(store_a.subagents_dir()).unwrap();
+        std::fs::create_dir_all(store_a.outputs_dir()).unwrap();
+        std::fs::create_dir_all(store_a.pastes_dir()).unwrap();
+        let orig_trace = store_a.subagents_dir().join("1.jsonl");
+        let orig_report = store_a.outputs_dir().join("dispatch_tasks_1.log");
+        let orig_paste = store_a.pastes_dir().join("paste_001.txt");
+        std::fs::write(&orig_trace, "{\"type\":\"done\"}\n").unwrap();
+        std::fs::write(&orig_report, "FULL_REPORT_BODY\n").unwrap();
+        std::fs::write(&orig_paste, "LARGE_PASTE_BODY\n").unwrap();
+
         store_a
-            .append_message(&crate::llm::Message::user("hello from A"))
+            .append_message(&crate::llm::Message::user(format!(
+                "hello from A {}",
+                orig_paste.display()
+            )))
             .unwrap();
         store_a
-            .append_message(&crate::llm::Message::assistant("reply in A"))
+            .append_message(&crate::llm::Message::assistant(format!(
+                "trace: {}\nfull_report: {}",
+                orig_trace.display(),
+                orig_report.display()
+            )))
             .unwrap();
         let raw_a_before = std::fs::read_to_string(store_a.file_path()).unwrap();
 
-        // 从 dir_b 恢复 dir_a 的会话应 fork 为独立新会话，并启用 dir_b 独立 CheckpointStore
+        // 从 dir_b 恢复 dir_a 的会话应 fork 为独立新会话，并复制/重写归档路径且启用 dir_b 独立 CheckpointStore
         let (store_b, msgs_b, notice) =
             resolve_resume_session(Some("sess_a"), &sessions_dir, &dir_b, "mock").unwrap();
         assert_ne!(store_b.session_id(), "sess_a");
         assert_eq!(msgs_b.len(), 2);
         assert!(notice.unwrap().contains("fork"));
 
+        let new_trace = store_b.subagents_dir().join("1.jsonl");
+        let new_report = store_b.outputs_dir().join("dispatch_tasks_1.log");
+        let new_paste = store_b.pastes_dir().join("paste_001.txt");
+        assert!(new_trace.is_file());
+        assert!(new_report.is_file());
+        assert!(new_paste.is_file());
+        assert!(msgs_b[0].content.as_deref().unwrap().contains(&new_paste.to_string_lossy().to_string()));
+        assert!(msgs_b[1].content.as_deref().unwrap().contains(&new_trace.to_string_lossy().to_string()));
+        assert!(msgs_b[1].content.as_deref().unwrap().contains(&new_report.to_string_lossy().to_string()));
+        assert!(!msgs_b[1].content.as_deref().unwrap().contains(&orig_trace.to_string_lossy().to_string()));
+
+        // 验证 B 的 Agent ToolBox 能读取复制后的 trace/full_report，同时仍拒绝读取 A 的原路径
         let opts_b = build_agent_options(
             &Config::default(),
             &dir_b,
@@ -1297,6 +1423,57 @@ mod tests {
             AgentMode::Build,
         );
         assert!(opts_b.checkpoints.is_some());
+        let agent_b = Agent::new(
+            crate::llm::OpenAiClient::new(&Config::default()).unwrap(),
+            ToolBox::new(dir_b.clone()).unwrap(),
+            opts_b,
+            Some(store_b.clone()),
+            msgs_b,
+        );
+        let cancel = CancellationToken::new();
+        let read_new_trace = agent_b
+            .subagent_env()
+            .tools
+            .execute_sync_read(
+                "read_file",
+                &serde_json::json!({ "path": new_trace.to_string_lossy() }).to_string(),
+                &cancel,
+            )
+            .unwrap();
+        assert!(read_new_trace.contains("done"), "{read_new_trace}");
+        let read_new_report = agent_b
+            .subagent_env()
+            .tools
+            .execute_sync_read(
+                "read_file",
+                &serde_json::json!({ "path": new_report.to_string_lossy() }).to_string(),
+                &cancel,
+            )
+            .unwrap();
+        assert!(read_new_report.contains("FULL_REPORT_BODY"), "{read_new_report}");
+        let read_old_trace = agent_b
+            .subagent_env()
+            .tools
+            .execute_sync_read(
+                "read_file",
+                &serde_json::json!({ "path": orig_trace.to_string_lossy() }).to_string(),
+                &cancel,
+            )
+            .unwrap();
+        assert!(read_old_trace.starts_with("Error:"), "{read_old_trace}");
+
+        // 再次恢复分叉后的会话 B，引用仍指向 B 的独立归档
+        let (_, msgs_b_reopen, _) =
+            resolve_resume_session(Some(store_b.session_id()), &sessions_dir, &dir_b, "mock")
+                .unwrap();
+        assert!(
+            msgs_b_reopen[1]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains(&new_trace.to_string_lossy().to_string())
+        );
+
         store_b
             .append_message(&crate::llm::Message::user("only in B"))
             .unwrap();

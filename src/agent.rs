@@ -59,6 +59,8 @@ static BINDINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Serialize, Deserialize)]
 struct PersistedChatBindings {
     session_id: String,
+    #[serde(default)]
+    epoch: u64,
     bindings: BTreeMap<String, usize>,
 }
 
@@ -288,6 +290,8 @@ pub struct Agent<C: LlmClient> {
     worktrees_base_parent: Option<PathBuf>,
     /// 仅追踪本会话生命周期内仍有效的对话快照边界（跨压缩重映射，跨回退/吸收失效）
     chat_checkpoint_indices: HashMap<String, usize>,
+    /// 会话结构变更版本（压缩/回退递增），用于拒绝并发恢复实例提交过期压缩结果
+    bindings_epoch: u64,
     subagents_dir: PathBuf,
     max_turns: Option<usize>,
     allowed_tools: Option<HashSet<String>>,
@@ -358,14 +362,14 @@ impl<C: LlmClient> Agent<C> {
             .as_ref()
             .map(|c| c.store_dir().to_path_buf());
         let history = ConversationHistory::new(system_prompt, session_store, restored_messages);
-        let chat_checkpoint_indices = match &options.checkpoints {
+        let (chat_checkpoint_indices, bindings_epoch) = match &options.checkpoints {
             Some(cp) => load_chat_bindings(
                 cp.store_dir(),
                 &session_id,
                 cp,
                 history.settled_len(),
             ),
-            None => HashMap::new(),
+            None => (HashMap::new(), 0),
         };
 
         let worktrees_base_parent = options.worktrees.as_ref().map(|wt| {
@@ -408,6 +412,7 @@ impl<C: LlmClient> Agent<C> {
             worktrees: options.worktrees.map(Arc::new),
             worktrees_base_parent,
             chat_checkpoint_indices,
+            bindings_epoch,
             subagents_dir,
             max_turns: options.max_turns,
             allowed_tools: options.allowed_tools,
@@ -583,7 +588,7 @@ impl<C: LlmClient> Agent<C> {
         if let Some(keep_settled) = message_index {
             self.history
                 .rewind_to(keep_settled, Some(checkpoint_id.to_string()))?;
-            self.update_chat_bindings(|bindings| {
+            self.update_chat_bindings(true, |bindings| {
                 bindings.retain(|_, &mut idx| idx <= keep_settled);
             });
             self.last_usage = None;
@@ -696,6 +701,7 @@ impl<C: LlmClient> Agent<C> {
         self.last_sent_mode = None;
         self.active_plan_file = None;
         self.chat_checkpoint_indices.clear();
+        self.bindings_epoch = 0;
         self.permissions.clear_session_grants();
 
         if let Some(store) = new_store {
@@ -711,12 +717,14 @@ impl<C: LlmClient> Agent<C> {
                 ) {
                     Ok(cp) => {
                         let store_dir = cp.store_dir().to_path_buf();
-                        self.chat_checkpoint_indices = load_chat_bindings(
+                        let (bindings, epoch) = load_chat_bindings(
                             &store_dir,
                             &self.session_id,
                             &cp,
                             0,
                         );
+                        self.chat_checkpoint_indices = bindings;
+                        self.bindings_epoch = epoch;
                         self.checkpoints_store_dir = Some(store_dir);
                         #[cfg_attr(test, allow(clippy::arc_with_non_send_sync))]
                         {
@@ -1634,23 +1642,42 @@ impl<C: LlmClient> Agent<C> {
         effective != AgentIsolation::ReadOnly
     }
 
-    fn update_chat_bindings(&mut self, mut op: impl FnMut(&mut HashMap<String, usize>)) {
+    fn update_chat_bindings(
+        &mut self,
+        bump_epoch: bool,
+        mut op: impl FnMut(&mut HashMap<String, usize>),
+    ) {
         let Some(store_dir) = self.checkpoints_store_dir.clone() else {
             op(&mut self.chat_checkpoint_indices);
+            if bump_epoch {
+                self.bindings_epoch = self.bindings_epoch.saturating_add(1);
+            }
             return;
         };
         let res = with_bindings_lock(&store_dir, || {
-            let mut latest = load_chat_bindings_raw(&store_dir, &self.session_id)?;
-            op(&mut latest);
-            write_chat_bindings_atomic_unlocked(&store_dir, &self.session_id, &latest)?;
-            Ok(latest)
+            let mut doc = load_chat_bindings_doc(&store_dir, &self.session_id)?;
+            op(&mut doc.bindings);
+            if bump_epoch {
+                doc.epoch = doc.epoch.saturating_add(1);
+            }
+            write_chat_bindings_atomic_unlocked(
+                &store_dir,
+                &self.session_id,
+                doc.epoch,
+                &doc.bindings,
+            )?;
+            Ok(doc)
         });
         match res {
-            Ok(merged) => {
-                self.chat_checkpoint_indices = merged;
+            Ok(doc) => {
+                self.chat_checkpoint_indices = doc.bindings;
+                self.bindings_epoch = doc.epoch;
             }
             Err(err) => {
                 op(&mut self.chat_checkpoint_indices);
+                if bump_epoch {
+                    self.bindings_epoch = self.bindings_epoch.saturating_add(1);
+                }
                 let path = store_dir.join(CHAT_BINDINGS_FILE);
                 let _ = fs::remove_file(&path);
                 tracing::warn!(
@@ -1686,7 +1713,7 @@ impl<C: LlmClient> Agent<C> {
             Ok(summary) => {
                 if let Some(chat_idx) = turn_settled_len {
                     let cp_id = summary.id.clone();
-                    self.update_chat_bindings(|bindings| {
+                    self.update_chat_bindings(false, |bindings| {
                         bindings.insert(cp_id.clone(), chat_idx);
                     });
                 }
@@ -2038,6 +2065,7 @@ impl<C: LlmClient> Agent<C> {
 
         let mut report_by_task_id: HashMap<String, SubagentReport> = HashMap::new();
         let mut wave_error: Option<String> = None;
+        let mut started_unfinished: HashSet<usize> = HashSet::new();
 
         if !specs.is_empty() {
             let mut env = self.subagent_env();
@@ -2046,7 +2074,13 @@ impl<C: LlmClient> Agent<C> {
             let child_cancel = cancel.child_token();
 
             match subagent::run_subagent_dag(&env, specs, child_cancel, |progress| {
-                forward_subagent_progress(progress, &ui_ids, emit_parallel_progress, on_event);
+                forward_subagent_progress(
+                    progress,
+                    &ui_ids,
+                    emit_parallel_progress,
+                    Some(&mut started_unfinished),
+                    on_event,
+                );
             })
             .await
             {
@@ -2091,7 +2125,11 @@ impl<C: LlmClient> Agent<C> {
                     wave_error: false,
                 }
             } else {
-                let is_wave_err = wave_error.is_some();
+                // 仅对已发出 SubagentStart 但未收到 SubagentDone 的任务补发 SubagentDone，保证事件严格配对
+                let needs_done = wave_error.is_some()
+                    && plan
+                        .ui_id
+                        .is_some_and(|id| started_unfinished.contains(&id));
                 DeferredSubagentOutcome {
                     role: plan.role,
                     arguments: plan.arguments,
@@ -2103,7 +2141,7 @@ impl<C: LlmClient> Agent<C> {
                             .clone()
                             .unwrap_or_else(|| "Error: 子代理未返回报告".to_string()),
                     ),
-                    wave_error: is_wave_err,
+                    wave_error: needs_done,
                 }
             };
             deferred.insert(plan.call_idx, outcome);
@@ -2326,7 +2364,7 @@ impl<C: LlmClient> Agent<C> {
         env.permissions = env_permissions;
         let child_cancel = cancel.child_token();
         let dag_result = subagent::run_subagent_dag(&env, args.tasks, child_cancel, |p| {
-            forward_subagent_progress(p, &ui_ids, true, on_event);
+            forward_subagent_progress(p, &ui_ids, true, None, on_event);
         })
         .await
         .map_err(|err| format!("Error: dispatch_tasks 调度失败: {err:#}"));
@@ -2888,6 +2926,7 @@ impl<C: LlmClient> Agent<C> {
             return Ok(None);
         };
 
+        let expected_epoch = self.bindings_epoch;
         let outcome = self
             .client
             .chat_once(&self.session_id, &plan.summary_request_messages, cancel)
@@ -2899,6 +2938,61 @@ impl<C: LlmClient> Agent<C> {
 
         let summary_text = outcome.message.content.as_deref().unwrap_or("").trim();
         let result = compact::finalize_compaction(self.history.messages(), &plan, summary_text);
+        let record = CompactionRecord {
+            summary_message: result.summary_message.clone(),
+            ack_message: result.ack_message.clone(),
+            kept_messages: result.kept_messages.clone(),
+            read_files: result.read_files.clone(),
+            modified_files: result.modified_files.clone(),
+            created_at_secs: now_unix_secs(),
+        };
+
+        let cut_index = plan.cut_index;
+        if let Some(store_dir) = self.checkpoints_store_dir.clone() {
+            // 在跨进程文件锁内原子校验历史版本、追加 CompactionRecord 并推进 epoch，
+            // 杜绝两个并发恢复实例基于同一旧历史重复重映射绑定表。
+            let (remapped, next_epoch) = with_bindings_lock(&store_dir, || {
+                let latest = load_chat_bindings_doc(&store_dir, &self.session_id)?;
+                if latest.epoch != expected_epoch {
+                    bail!(
+                        "检测到其他会话实例已更新历史版本（期望 epoch={expected_epoch}，实际 epoch={}），已拒绝提交过期压缩结果",
+                        latest.epoch
+                    );
+                }
+                let remapped: HashMap<String, usize> = latest
+                    .bindings
+                    .into_iter()
+                    .filter_map(|(cp_id, old_idx)| {
+                        remap_settled_index(old_idx, cut_index).map(|new_idx| (cp_id, new_idx))
+                    })
+                    .collect();
+                let next_epoch = latest.epoch.saturating_add(1);
+                self.history.append_compaction(&record)?;
+                if let Err(err) = write_chat_bindings_atomic_unlocked(
+                    &store_dir,
+                    &self.session_id,
+                    next_epoch,
+                    &remapped,
+                ) {
+                    let _ = fs::remove_file(store_dir.join(CHAT_BINDINGS_FILE));
+                    return Err(err);
+                }
+                Ok((remapped, next_epoch))
+            })?;
+            self.chat_checkpoint_indices = remapped;
+            self.bindings_epoch = next_epoch;
+        } else {
+            let remapped: HashMap<String, usize> = self
+                .chat_checkpoint_indices
+                .drain()
+                .filter_map(|(cp_id, old_idx)| {
+                    remap_settled_index(old_idx, cut_index).map(|new_idx| (cp_id, new_idx))
+                })
+                .collect();
+            self.chat_checkpoint_indices = remapped;
+            self.bindings_epoch = self.bindings_epoch.saturating_add(1);
+            let _ = self.history.append_compaction(&record);
+        }
 
         self.history.replace_after_compaction(
             result.summary_message.clone(),
@@ -2907,18 +3001,6 @@ impl<C: LlmClient> Agent<C> {
             plan.cut_index,
         );
         self.last_usage = None;
-
-        // 在跨进程文件锁内基于最新绑定表重映射并落盘，避免并发实例整表覆盖丢失绑定
-        let cut_index = plan.cut_index;
-        self.update_chat_bindings(|bindings| {
-            let remapped: HashMap<String, usize> = bindings
-                .drain()
-                .filter_map(|(cp_id, old_idx)| {
-                    remap_settled_index(old_idx, cut_index).map(|new_idx| (cp_id, new_idx))
-                })
-                .collect();
-            *bindings = remapped;
-        });
         if let Some(slot) = turn_settled_len {
             *slot = slot.and_then(|old| remap_settled_index(old, plan.cut_index));
         }
@@ -2930,18 +3012,9 @@ impl<C: LlmClient> Agent<C> {
             after_tokens = result.after_tokens,
             summarized_count = result.summarized_count,
             kept_count = result.kept_count,
+            epoch = self.bindings_epoch,
             "上下文压缩完成"
         );
-
-        let record = CompactionRecord {
-            summary_message: result.summary_message.clone(),
-            ack_message: result.ack_message.clone(),
-            kept_messages: result.kept_messages.clone(),
-            read_files: result.read_files.clone(),
-            modified_files: result.modified_files.clone(),
-            created_at_secs: now_unix_secs(),
-        };
-        let _ = self.history.append_compaction(&record);
 
         Ok(Some(result))
     }
@@ -2959,7 +3032,7 @@ impl<C: LlmClient> Agent<C> {
                 );
                 self.history.truncate_to(turn_checkpoint);
             }
-            self.update_chat_bindings(|bindings| {
+            self.update_chat_bindings(true, |bindings| {
                 bindings.retain(|_, &mut idx| idx <= keep_settled);
             });
         } else {
@@ -3002,6 +3075,7 @@ fn forward_subagent_progress(
     progress: SubagentProgress,
     ui_ids: &[usize],
     emit_parallel_progress: bool,
+    started_unfinished: Option<&mut HashSet<usize>>,
     on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
 ) {
     match progress {
@@ -3009,6 +3083,9 @@ fn forward_subagent_progress(
             id, role, prompt, ..
         } => {
             let mapped = ui_ids.get(id.saturating_sub(1)).copied().unwrap_or(id);
+            if let Some(set) = started_unfinished {
+                set.insert(mapped);
+            }
             on_event(AgentEvent::SubagentStart {
                 id: mapped,
                 role: &role,
@@ -3037,6 +3114,9 @@ fn forward_subagent_progress(
             ..
         } => {
             let mapped = ui_ids.get(id.saturating_sub(1)).copied().unwrap_or(id);
+            if let Some(set) = started_unfinished {
+                set.remove(&mapped);
+            }
             on_event(AgentEvent::SubagentDone {
                 id: mapped,
                 role: &role,
@@ -3089,11 +3169,21 @@ fn with_bindings_lock<T>(store_dir: &Path, f: impl FnOnce() -> Result<T>) -> Res
     res
 }
 
-fn load_chat_bindings_raw(store_dir: &Path, session_id: &str) -> Result<HashMap<String, usize>> {
+struct ChatBindingsDoc {
+    epoch: u64,
+    bindings: HashMap<String, usize>,
+}
+
+fn load_chat_bindings_doc(store_dir: &Path, session_id: &str) -> Result<ChatBindingsDoc> {
     let path = store_dir.join(CHAT_BINDINGS_FILE);
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ChatBindingsDoc {
+                epoch: 0,
+                bindings: HashMap::new(),
+            });
+        }
         Err(err) => return Err(err.into()),
     };
     let parsed: PersistedChatBindings = serde_json::from_str(&raw)?;
@@ -3103,7 +3193,10 @@ fn load_chat_bindings_raw(store_dir: &Path, session_id: &str) -> Result<HashMap<
             parsed.session_id
         );
     }
-    Ok(parsed.bindings.into_iter().collect())
+    Ok(ChatBindingsDoc {
+        epoch: parsed.epoch,
+        bindings: parsed.bindings.into_iter().collect(),
+    })
 }
 
 fn load_chat_bindings(
@@ -3111,25 +3204,29 @@ fn load_chat_bindings(
     session_id: &str,
     cp: &CheckpointStore,
     settled_len: usize,
-) -> HashMap<String, usize> {
-    let bindings = with_bindings_lock(store_dir, || load_chat_bindings_raw(store_dir, session_id));
-    match bindings {
-        Ok(map) => map
-            .into_iter()
-            .filter(|(id, idx)| {
-                *idx <= settled_len
-                    && cp
-                        .get(id)
-                        .is_some_and(|record| is_chat_checkpoint_trigger(record.trigger))
-            })
-            .collect(),
+) -> (HashMap<String, usize>, u64) {
+    let doc = with_bindings_lock(store_dir, || load_chat_bindings_doc(store_dir, session_id));
+    match doc {
+        Ok(doc) => {
+            let filtered = doc
+                .bindings
+                .into_iter()
+                .filter(|(id, idx)| {
+                    *idx <= settled_len
+                        && cp
+                            .get(id)
+                            .is_some_and(|record| is_chat_checkpoint_trigger(record.trigger))
+                })
+                .collect();
+            (filtered, doc.epoch)
+        }
         Err(err) => {
             tracing::warn!(
                 store_dir = %store_dir.display(),
                 error = %err,
                 "读取对话快照绑定文件失败，已忽略"
             );
-            HashMap::new()
+            (HashMap::new(), 0)
         }
     }
 }
@@ -3137,10 +3234,12 @@ fn load_chat_bindings(
 fn write_chat_bindings_atomic_unlocked(
     store_dir: &Path,
     session_id: &str,
+    epoch: u64,
     bindings: &HashMap<String, usize>,
 ) -> Result<()> {
     let payload = PersistedChatBindings {
         session_id: session_id.to_string(),
+        epoch,
         bindings: bindings.iter().map(|(k, &v)| (k.clone(), v)).collect(),
     };
     let encoded = serde_json::to_vec(&payload)?;
@@ -6696,6 +6795,186 @@ for line in sys.stdin:
         let listed: Vec<String> = agent_c.list_checkpoints().into_iter().map(|c| c.id).collect();
         assert!(listed.contains(&cp_id_a), "丢失了实例 A 的快照绑定: {listed:?}");
         assert!(listed.contains(&cp_id_b), "丢失了实例 B 的快照绑定: {listed:?}");
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_preflight_error_does_not_emit_orphan_subagent_done() {
+        let dir = make_temp_dir("sub_preflight_no_orphan_done");
+        let mock = MockLlm::with_stream(vec![
+            tool_calls_reply(vec![
+                (
+                    "w1",
+                    "spawn_subagent",
+                    r#"{"role":"worker","prompt":"写 a.txt"}"#,
+                ),
+                (
+                    "w2",
+                    "spawn_subagent",
+                    r#"{"role":"worker","prompt":"写 b.txt"}"#,
+                ),
+            ]),
+            text_reply("处理预检失败"),
+        ]);
+        let mut agent = Agent::new(
+            mock,
+            ToolBox::new(dir.clone()).unwrap(),
+            AgentOptions::default(),
+            None,
+            Vec::new(),
+        );
+
+        let mut starts = 0usize;
+        let mut dones = 0usize;
+        let mut outputs = Vec::new();
+        agent
+            .run_turn(
+                "触发非 Git 无 owned_paths 并行预检拒绝",
+                &CancellationToken::new(),
+                |ev| match ev {
+                    AgentEvent::SubagentStart { .. } => starts += 1,
+                    AgentEvent::SubagentDone { .. } => dones += 1,
+                    AgentEvent::ToolResult { output, .. } => outputs.push(output.to_string()),
+                    _ => {}
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(starts, 0);
+        assert_eq!(dones, 0);
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs[0].contains("子代理波次调度失败"), "{outputs:?}");
+
+        let _ = fs::remove_dir_all(agent.subagents_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_compactions_reject_stale_epoch_and_prevent_double_remap() {
+        let base = make_temp_dir("cp_concurrent_compact");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), "v0\n").unwrap();
+
+        // 先创建两轮各 4 条消息的历史，并在第二轮前建立 cp2（bound = 4）
+        let store_seed =
+            SessionStore::create(sessions_dir.clone(), "sess_cc".into(), &work, "mock").unwrap();
+        let cp_seed = CheckpointStore::open(work.clone(), store_seed.checkpoints_dir()).unwrap();
+        let mut seed_agent = Agent::new(
+            MockLlm::with_stream(vec![
+                tool_calls_reply(vec![("r1", "read_file", r#"{"path":"f.txt"}"#)]),
+                text_reply("t1 done"),
+                tool_calls_reply(vec![(
+                    "w2",
+                    "write_file",
+                    r#"{"path":"f.txt","content":"v1\n"}"#,
+                )]),
+                text_reply("t2 done"),
+            ]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_seed),
+                ..AgentOptions::default()
+            },
+            Some(store_seed),
+            Vec::new(),
+        );
+        let mut cp2 = String::new();
+        seed_agent
+            .run_turn(
+                "turn 1",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        seed_agent
+            .run_turn(
+                "turn 2",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::CheckpointCreated { id, .. } = ev {
+                        cp2 = id.to_string();
+                    }
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seed_agent.settled_len(), 8);
+        assert_eq!(seed_agent.list_checkpoints()[0].message_index, 4);
+        drop(seed_agent);
+
+        // 同时打开两个恢复实例（均处于 epoch=0、切点=5）
+        let (store_a, _, msgs_a) =
+            SessionStore::open_existing(sessions_dir.clone(), "sess_cc").unwrap();
+        let cp_a = CheckpointStore::open(work.clone(), store_a.checkpoints_dir()).unwrap();
+        let mut agent_a = Agent::new(
+            MockLlm::with_both(vec![], vec![text_reply("summary A")]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_a),
+                ..AgentOptions::default()
+            },
+            Some(store_a),
+            msgs_a,
+        );
+
+        let (store_b, _, msgs_b) =
+            SessionStore::open_existing(sessions_dir.clone(), "sess_cc").unwrap();
+        let cp_b = CheckpointStore::open(work.clone(), store_b.checkpoints_dir()).unwrap();
+        let mut agent_b = Agent::new(
+            MockLlm::with_both(vec![], vec![text_reply("summary B stale")]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_b),
+                ..AgentOptions::default()
+            },
+            Some(store_b),
+            msgs_b,
+        );
+
+        // 实例 A 先压缩成功（cp2: 4 -> 2, epoch: 0 -> 1）
+        agent_a
+            .compact(None, &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent_a.list_checkpoints()[0].message_index, 2);
+
+        // 实例 B 仍基于旧 epoch=0 提交压缩 -> 必须被拒绝，不得重复重映射或追加过期 CompactionRecord
+        let stale_err = agent_b
+            .compact(None, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(stale_err.to_string().contains("epoch"), "{stale_err:#}");
+
+        // 重新打开会话：cp2 仍保留在重映射索引 2，且仍可安全 fork 出 [summary, ack]
+        let (store_c, _, msgs_c) = SessionStore::open_existing(sessions_dir, "sess_cc").unwrap();
+        let cp_c = CheckpointStore::open(work.clone(), store_c.checkpoints_dir()).unwrap();
+        let agent_c = Agent::new(
+            MockLlm::with_stream(vec![]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp_c),
+                ..AgentOptions::default()
+            },
+            Some(store_c),
+            msgs_c,
+        );
+        let listed = agent_c.list_checkpoints();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, cp2);
+        assert_eq!(listed[0].message_index, 2);
+        let forked = agent_c.fork_messages(Some(&cp2)).unwrap();
+        assert_eq!(forked.len(), 2);
+        assert!(compact::is_compaction_summary(&forked[0]));
+        assert!(forked[0].content.as_deref().unwrap().contains("summary A"));
 
         fs::remove_dir_all(base).unwrap();
     }
