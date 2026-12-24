@@ -619,12 +619,15 @@ impl WorktreeManager {
 
         let base_dir_canon = resolve_path(&self.base_dir);
         let repo_root_canon = resolve_path(&self.repo_root);
-        let root_meta = fs::symlink_metadata(worktrees_root).ok();
+        // 通过路径组件消除尾部分隔符与末尾 `.`，保留原始末级目录名，避免 Unix 上
+        // 对 `link/` 或 `link/.` 调用 symlink_metadata 时提前解引用符号链接。
+        let root_path: PathBuf = worktrees_root.components().collect();
+        let root_meta = fs::symlink_metadata(&root_path).ok();
         let root_is_real_dir = root_meta
             .as_ref()
             .is_some_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
         if root_is_real_dir {
-            let root_canon = resolve_path(worktrees_root);
+            let root_canon = resolve_path(&root_path);
             if root_canon == repo_root_canon
                 || base_dir_canon.parent() != Some(root_canon.as_path())
             {
@@ -4122,8 +4125,20 @@ mod tests {
         {
             let link_root = root.path().join("worktrees_link");
             std::os::unix::fs::symlink(&worktrees_root, &link_root).expect("create root symlink");
-            mgr_new.reclaim_orphans_under_root_with(&link_root, probe);
-            assert!(dead_wt.is_dir(), "传入符号链接根目录时不得扫描并回收 sess_old_dead");
+            let link_root_slash = link_root.join("");
+            let link_root_dot = link_root.join(".");
+            let link_root_dot_slash = link_root.join(".").join(".");
+            assert!(link_root_slash.to_string_lossy().ends_with('/'));
+            assert!(link_root_dot.to_string_lossy().ends_with("/."));
+            assert!(link_root_dot_slash.to_string_lossy().ends_with("/./."));
+            for bad_root in [link_root.as_path(), link_root_slash.as_path(), link_root_dot.as_path(), link_root_dot_slash.as_path()] {
+                mgr_new.reclaim_orphans_under_root_with(bad_root, probe);
+                assert!(
+                    dead_wt.is_dir(),
+                    "传入符号链接根目录 {} 时不得扫描并回收 sess_old_dead",
+                    bad_root.display()
+                );
+            }
             let _ = fs::remove_file(&link_root);
         }
 
