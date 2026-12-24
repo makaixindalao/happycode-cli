@@ -202,15 +202,40 @@ impl Config {
 
     /// 仅在内存中更新指定模型别名（或通用默认）的思考等级，不写盘。
     /// 若 `name` 为 `presets_with_effort` 中的显式预设，则仅更新该预设；否则仅更新 `preferred_effort`。
+    /// 当 `self.model_name.trim() == name.trim()` 时同步更新 `self.reasoning_effort`。
     pub fn set_effort(&mut self, name: &str, effort: Option<String>) {
         let key = name.trim();
         if self.presets_with_effort.contains(key)
             && let Some(profile) = self.models.get_mut(key)
         {
-            profile.reasoning_effort = effort;
+            profile.reasoning_effort = effort.clone();
         } else {
-            self.preferred_effort = effort;
+            self.preferred_effort = effort.clone();
         }
+        if self.model_name.trim() == key {
+            self.reasoning_effort = effort;
+        }
+    }
+
+    /// 将运行时激活的模型与思考等级同步回内存 `Config`。
+    /// 严格保持 `self.default_base_url` 与顶层 `self.context_window` 不被预设覆盖。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_active_model(
+        &mut self,
+        name: &str,
+        profile: &ModelProfile,
+        effective_effort: Option<String>,
+    ) {
+        let trimmed = name.trim();
+        self.base_url = profile.base_url.clone();
+        self.api_key = profile.api_key.clone();
+        self.model = profile.model.clone();
+        self.model_name = if trimmed.is_empty() {
+            profile.model.clone()
+        } else {
+            trimmed.to_string()
+        };
+        self.reasoning_effort = effective_effort;
     }
 
     /// 记住思考等级并保存，返回写入的路径。预设单独指定了等级时改预设，否则改通用等级
@@ -1939,5 +1964,146 @@ model = "deepseek-v4.1-flash"
         }
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn apply_active_model_syncs_provider_routing_and_guards_save_model() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "happycode_apply_active_model_{nanos}_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let initial_toml = r#"base_url = "https://a.example/v1"
+api_key = "sk-a"
+model = "a-model"
+context_window = 128000
+reasoning_effort = "low"
+
+[models.alt]
+model = "b-model"
+base_url = "https://b.example/v1"
+api_key = "sk-b"
+context_window = 200000
+reasoning_effort = "high"
+
+[models.alt_inherit]
+model = "b-inherit-model"
+base_url = "https://b.example/v1"
+api_key = "sk-b"
+"#;
+        fs::write(&path, initial_toml).unwrap();
+
+        let mut cfg = config_from(initial_toml, Some(path.clone()));
+        let alt = cfg.resolve_model("alt");
+        cfg.apply_active_model("alt", &alt, Some("medium".to_string()));
+
+        assert_eq!(cfg.base_url, "https://b.example/v1");
+        assert_eq!(cfg.api_key, "sk-b");
+        assert_eq!(cfg.model, "b-model");
+        assert_eq!(cfg.model_name, "alt");
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(cfg.default_base_url, "https://a.example/v1");
+        assert_eq!(cfg.context_window, Some(128_000));
+
+        // 切换至提供商 B 预设后解析裸模型 ID，应复用提供商 B 的 base_url 与 api_key
+        let bare = cfg.resolve_model("b-bare-model");
+        assert_eq!(bare.alias, "b-bare-model");
+        assert_eq!(bare.model, "b-bare-model");
+        assert_eq!(bare.base_url, "https://b.example/v1");
+        assert_eq!(bare.api_key, "sk-b");
+
+        // 因 base_url != default_base_url，save_model 返回 Ok(None) 且不得污染磁盘 config.toml
+        assert_eq!(cfg.save_model("b-bare-model", &bare).unwrap(), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial_toml);
+
+        // 命名预设仍可正常保存
+        assert_eq!(cfg.save_model("alt", &alt).unwrap(), Some(path.clone()));
+        assert_eq!(
+            config_from(&fs::read_to_string(&path).unwrap(), Some(path.clone())).model_name,
+            "alt"
+        );
+
+        // 切换回默认接口上的模型（并验证空白 name 回退到 profile.model）后可正常 save_model
+        let default_profile = ModelProfile {
+            alias: "a-model".to_string(),
+            model: "a-model".to_string(),
+            base_url: "https://a.example/v1".to_string(),
+            api_key: "sk-a".to_string(),
+            context_window: 128_000,
+            reasoning_effort: None,
+        };
+        cfg.apply_active_model("   ", &default_profile, None);
+        assert_eq!(cfg.model_name, "a-model");
+        assert_eq!(cfg.reasoning_effort, None);
+        let a_bare = cfg.resolve_model("a-bare-model");
+        assert_eq!(a_bare.base_url, "https://a.example/v1");
+        assert_eq!(a_bare.api_key, "sk-a");
+        assert_eq!(
+            cfg.save_model("a-bare-model", &a_bare).unwrap(),
+            Some(path.clone())
+        );
+        assert_eq!(
+            config_from(&fs::read_to_string(&path).unwrap(), Some(path)).model,
+            "a-bare-model"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn set_effort_syncs_reasoning_effort_only_for_active_model_name() {
+        let mut cfg = config_from(
+            r#"base_url = "https://a.example/v1"
+api_key = "sk-a"
+model = "a-model"
+reasoning_effort = "low"
+
+[models.alt]
+model = "b-model"
+base_url = "https://b.example/v1"
+api_key = "sk-b"
+reasoning_effort = "high"
+
+[models.flash]
+model = "a-flash"
+"#,
+            None,
+        );
+
+        // 1) 激活显式预设 alt：更新 alt 同步刷新 reasoning_effort，不影响 preferred_effort
+        let alt = cfg.resolve_model("alt");
+        cfg.apply_active_model("alt", &alt, alt.reasoning_effort.clone());
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("high"));
+
+        cfg.set_effort(" alt ", Some("max".to_string()));
+        assert_eq!(cfg.effort_for("alt").as_deref(), Some("max"));
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(cfg.preferred_effort.as_deref(), Some("low"));
+
+        // 更新非激活模型不覆盖当前 reasoning_effort
+        cfg.set_effort("flash", Some("medium".to_string()));
+        assert_eq!(cfg.preferred_effort.as_deref(), Some("medium"));
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("max"));
+
+        // 2) 激活继承通用等级的预设 flash：set_effort 同步刷新 preferred_effort 与 reasoning_effort
+        let flash = cfg.resolve_model("flash");
+        cfg.apply_active_model("flash", &flash, flash.reasoning_effort.clone());
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("medium"));
+
+        cfg.set_effort("flash", None);
+        assert_eq!(cfg.preferred_effort, None);
+        assert_eq!(cfg.reasoning_effort, None);
+
+        // 3) 激活裸模型 ID：同样同步更新 reasoning_effort
+        let bare = cfg.resolve_model("bare-id");
+        cfg.apply_active_model("bare-id", &bare, None);
+        cfg.set_effort("bare-id", Some("low".to_string()));
+        assert_eq!(cfg.preferred_effort.as_deref(), Some("low"));
+        assert_eq!(cfg.reasoning_effort.as_deref(), Some("low"));
     }
 }
