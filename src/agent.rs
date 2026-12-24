@@ -1040,17 +1040,13 @@ impl<C: LlmClient> Agent<C> {
             self.history.clear(None);
         }
 
-        self.worktrees = self
-            .worktrees_base_parent
-            .as_ref()
-            .and_then(|parent| {
-                let dir = parent.join(&self.session_id);
-                WorktreeManager::detect(self.tools.root(), dir)
-            })
-            .map(|wt| {
-                wt.reclaim_orphans();
-                Arc::new(wt)
-            });
+        self.worktrees = None;
+        self.worktrees = self.worktrees_base_parent.as_ref().and_then(|parent| {
+            let dir = parent.join(&self.session_id);
+            let wt = WorktreeManager::detect(self.tools.root(), dir)?;
+            wt.reclaim_orphans_under_root(parent);
+            Some(Arc::new(wt))
+        });
         self.refresh_system_prompt();
     }
 
@@ -1074,8 +1070,34 @@ impl<C: LlmClient> Agent<C> {
         &mut self,
         user_input: &str,
         cancel: &CancellationToken,
+        on_event: impl FnMut(AgentEvent<'_>) + Send,
+        on_approve: impl FnMut(ToolApprovalRequest<'_>) -> ApprovalDecision + Send,
+    ) -> Result<()> {
+        self.run_turn_inner(user_input, cancel, on_event, on_approve, true)
+            .await
+    }
+
+    /// 执行一轮隔离的阶段对话（供工作流 MainTurn 使用）：
+    /// 全程不消费也不修改 `self.inbox`，保证即使中途取消、报错或 panic 也不会破坏或泄露外层收件箱。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub async fn run_turn_isolated(
+        &mut self,
+        user_input: &str,
+        cancel: &CancellationToken,
+        on_event: impl FnMut(AgentEvent<'_>) + Send,
+        on_approve: impl FnMut(ToolApprovalRequest<'_>) -> ApprovalDecision + Send,
+    ) -> Result<()> {
+        self.run_turn_inner(user_input, cancel, on_event, on_approve, false)
+            .await
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        user_input: &str,
+        cancel: &CancellationToken,
         mut on_event: impl FnMut(AgentEvent<'_>) + Send,
         mut on_approve: impl FnMut(ToolApprovalRequest<'_>) -> ApprovalDecision + Send,
+        allow_follow_ups: bool,
     ) -> Result<()> {
         let mut turn_checkpoint = self.history.len();
         let mut turn_settled_len = Some(self.history.settled_len());
@@ -1105,6 +1127,7 @@ impl<C: LlmClient> Agent<C> {
                 cancel,
                 &mut on_event,
                 &mut on_approve,
+                allow_follow_ups,
             )
             .await
         {
@@ -1184,6 +1207,7 @@ impl<C: LlmClient> Agent<C> {
         tool_defs
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_loop(
         &mut self,
         turn_checkpoint: &mut usize,
@@ -1192,6 +1216,7 @@ impl<C: LlmClient> Agent<C> {
         cancel: &CancellationToken,
         on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
         on_approve: &mut (impl FnMut(ToolApprovalRequest<'_>) -> ApprovalDecision + Send),
+        allow_follow_ups: bool,
     ) -> Result<()> {
         let mut step = 0usize;
         let mut persisted_up_to = *turn_checkpoint;
@@ -1220,7 +1245,9 @@ impl<C: LlmClient> Agent<C> {
                 bail!("已达到最大轮次上限（max_turns = {limit}）");
             }
 
-            self.deliver_follow_ups(on_event);
+            if allow_follow_ups {
+                self.deliver_follow_ups(on_event);
+            }
 
             match self
                 .maybe_auto_manage_context(cancel, on_event, turn_settled_len, step == 0)
@@ -1428,8 +1455,8 @@ impl<C: LlmClient> Agent<C> {
                 self.history
                     .persist_range(persisted_up_to..self.history.len());
                 persisted_up_to = self.history.len();
-                // 回复期间用户又发来内容：接着处理，不结束本轮
-                if self.inbox.has_ready() {
+                // 回复期间用户又发来内容：仅普通轮次接着处理，隔离轮次不触碰收件箱
+                if allow_follow_ups && self.inbox.has_ready() {
                     continue;
                 }
                 if self.hooks.has_hooks_for(HookEvent::Stop) {
@@ -4116,12 +4143,15 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    type SeenMessage = (String, Option<String>);
+
     struct MockLlm {
         stream_replies: StdMutex<VecDeque<Result<ChatOutcome>>>,
         once_replies: StdMutex<VecDeque<Result<ChatOutcome>>>,
         switched: StdMutex<Vec<LlmTarget>>,
         seen_tools: StdMutex<Vec<Vec<String>>>,
         seen_system_prompts: StdMutex<Vec<String>>,
+        seen_messages: StdMutex<Vec<Vec<SeenMessage>>>,
     }
 
     impl MockLlm {
@@ -4132,6 +4162,7 @@ mod tests {
                 switched: StdMutex::new(Vec::new()),
                 seen_tools: StdMutex::new(Vec::new()),
                 seen_system_prompts: StdMutex::new(Vec::new()),
+                seen_messages: StdMutex::new(Vec::new()),
             }
         }
 
@@ -4142,6 +4173,7 @@ mod tests {
                 switched: StdMutex::new(Vec::new()),
                 seen_tools: StdMutex::new(Vec::new()),
                 seen_system_prompts: StdMutex::new(Vec::new()),
+                seen_messages: StdMutex::new(Vec::new()),
             }
         }
     }
@@ -4167,6 +4199,12 @@ mod tests {
             if let Some(sys) = messages.first().and_then(|m| m.content.as_deref()) {
                 self.seen_system_prompts.lock().unwrap().push(sys.to_string());
             }
+            self.seen_messages.lock().unwrap().push(
+                messages
+                    .iter()
+                    .map(|m| (m.role.clone(), m.content.clone()))
+                    .collect(),
+            );
             let outcome = self
                 .stream_replies
                 .lock()
@@ -9888,6 +9926,257 @@ for line in sys.stdin:
             "首次原子恢复提交前失败不得清空 read_tracker: {t3_outputs:?}"
         );
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "concurrent_a\n");
+
+        let _ = fs::remove_dir_all(agent.subagents_dir());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_turn_isolated_preserves_inbox_and_run_turn_consumes_it() {
+        let dir = make_temp_dir("isolated_turn_inbox");
+
+        // 1) 隔离轮次：启动前预存 SendMode::Now 可直达消息 + 工具阶段与回复阶段写入的新消息均不被消费
+        let mock_iso = MockLlm::with_stream(vec![
+            list_dir_reply("iso_call_1"),
+            text_reply("阶段产物回复"),
+        ]);
+        let mut agent_iso = Agent::new(
+            mock_iso,
+            ToolBox::new(dir.clone()).unwrap(),
+            AgentOptions::default(),
+            None,
+            Vec::new(),
+        );
+        let iso_inbox = Inbox::default();
+        assert_eq!(crate::inbox::SendMode::default(), crate::inbox::SendMode::Now);
+        iso_inbox.push("预存立刻消息".into(), Some("预存立刻消息".into()));
+        agent_iso.set_inbox(iso_inbox.clone());
+
+        let mut iso_follow_ups = Vec::new();
+        agent_iso
+            .run_turn_isolated(
+                "执行当前阶段",
+                &CancellationToken::new(),
+                |event| match event {
+                    AgentEvent::ToolCall { .. } => {
+                        iso_inbox.push("工具期间立刻消息".into(), Some("工具期间立刻消息".into()));
+                    }
+                    AgentEvent::TextDelta("阶段产物回复") => {
+                        iso_inbox.push("回复期间立刻消息".into(), Some("回复期间立刻消息".into()));
+                    }
+                    AgentEvent::FollowUp { text } => iso_follow_ups.push(text.to_string()),
+                    _ => {}
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+
+        assert!(iso_follow_ups.is_empty());
+        assert_eq!(agent_iso.last_assistant_text(), Some("阶段产物回复"));
+        {
+            let seen = agent_iso.client().seen_messages.lock().unwrap();
+            assert_eq!(seen.len(), 2, "隔离轮次不应因 inbox.has_ready() 续跑");
+            for msgs in seen.iter() {
+                let user_msgs: Vec<_> = msgs
+                    .iter()
+                    .filter(|(role, _)| role == "user")
+                    .map(|(_, content)| content.as_deref().unwrap_or(""))
+                    .collect();
+                assert_eq!(user_msgs, ["执行当前阶段"]);
+            }
+        }
+        assert!(iso_inbox.has_ready());
+        assert_eq!(
+            iso_inbox.drain(),
+            ["预存立刻消息", "工具期间立刻消息", "回复期间立刻消息"]
+        );
+
+        // 2) 中途取消安全：预存消息完整留在收件箱中
+        let mock_cancel = MockLlm::with_stream(vec![list_dir_reply("iso_cancel_call")]);
+        let mut agent_cancel = Agent::new(
+            mock_cancel,
+            ToolBox::new(dir.clone()).unwrap(),
+            AgentOptions::default(),
+            None,
+            Vec::new(),
+        );
+        let cancel_inbox = Inbox::default();
+        cancel_inbox.push("取消前残留消息".into(), Some("取消前残留消息".into()));
+        agent_cancel.set_inbox(cancel_inbox.clone());
+        let cancel = CancellationToken::new();
+        let err = agent_cancel
+            .run_turn_isolated(
+                "将被取消的阶段",
+                &cancel,
+                |event| {
+                    if matches!(event, AgentEvent::ToolCall { .. }) {
+                        cancel.cancel();
+                    }
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_cancelled_error(&err));
+        assert_eq!(cancel_inbox.drain(), ["取消前残留消息"]);
+
+        // 3) 对照验证：普通 run_turn 仍正常消费预存 SendMode::Now 跟进消息
+        let mock_normal = MockLlm::with_stream(vec![text_reply("普通回复")]);
+        let mut agent_normal = Agent::new(
+            mock_normal,
+            ToolBox::new(dir.clone()).unwrap(),
+            AgentOptions::default(),
+            None,
+            Vec::new(),
+        );
+        let normal_inbox = Inbox::default();
+        normal_inbox.push("正常跟进消息".into(), Some("正常跟进消息".into()));
+        agent_normal.set_inbox(normal_inbox.clone());
+
+        let mut normal_follow_ups = Vec::new();
+        agent_normal
+            .run_turn(
+                "普通输入",
+                &CancellationToken::new(),
+                |event| {
+                    if let AgentEvent::FollowUp { text } = event {
+                        normal_follow_ups.push(text.to_string());
+                    }
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(normal_follow_ups, ["正常跟进消息"]);
+        assert_eq!(agent_normal.last_assistant_text(), Some("普通回复"));
+        {
+            let seen = agent_normal.client().seen_messages.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            let user_msgs: Vec<_> = seen[0]
+                .iter()
+                .filter(|(role, _)| role == "user")
+                .map(|(_, content)| content.as_deref().unwrap_or(""))
+                .collect();
+            assert_eq!(user_msgs, ["普通输入", "正常跟进消息"]);
+        }
+        assert!(normal_inbox.drain().is_empty());
+
+        let _ = fs::remove_dir_all(agent_iso.subagents_dir());
+        let _ = fs::remove_dir_all(agent_cancel.subagents_dir());
+        let _ = fs::remove_dir_all(agent_normal.subagents_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_history_releases_old_worktrees_and_reclaims_cross_session_orphans() {
+        let base = make_temp_dir("clear_cross_session_orphans");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        let wt_parent = base.join("worktrees");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("note.txt"), "v0\n").unwrap();
+
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&work)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let store1 =
+            SessionStore::create(sessions_dir.clone(), "sess_one".into(), &work, "mock").unwrap();
+        let wt1 = WorktreeManager::detect(&work, wt_parent.join("sess_one")).unwrap();
+        let base_commit = wt1.create_baseline_commit().unwrap();
+        let active_old_path = wt1.create_worktree("active_old", &base_commit).unwrap().path;
+        assert!(active_old_path.exists());
+
+        // 在历史会话子目录 old_crashed_sess 下预置属于本仓库的真实死 PID 孤儿 worktree
+        let old_sess_dir = wt_parent.join("old_crashed_sess");
+        let old_dead_wt = old_sess_dir.join("dead_orphan");
+        fs::create_dir_all(&old_sess_dir).unwrap();
+        let head = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&work)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let add_status = std::process::Command::new("git")
+            .args(["worktree", "add", "--detach"])
+            .arg(&old_dead_wt)
+            .arg(head.trim())
+            .current_dir(&work)
+            .status()
+            .unwrap();
+        assert!(add_status.success());
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let dead_pid = child.id();
+        let owners_dir = old_sess_dir.join(".hac-owners");
+        fs::create_dir_all(&owners_dir).unwrap();
+        let owner_json = serde_json::json!({
+            "pid": dead_pid,
+            "unit_id": "dead_orphan",
+            "repo_root": work.canonicalize().unwrap(),
+            "worktree_path": old_dead_wt.canonicalize().unwrap(),
+            "instance_id": "dead-cross-sess",
+        });
+        fs::write(
+            owners_dir.join("dead_orphan.json"),
+            serde_json::to_vec(&owner_json).unwrap(),
+        )
+        .unwrap();
+
+        let new_sess_wt_dir = wt_parent.join("sess_new");
+        assert!(!new_sess_wt_dir.exists());
+
+        let mut agent = Agent::new(
+            MockLlm::with_stream(vec![]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                worktrees: Some(wt1),
+                ..AgentOptions::default()
+            },
+            Some(store1),
+            Vec::new(),
+        );
+
+        let store_new =
+            SessionStore::create(sessions_dir, "sess_new".into(), &work, "mock").unwrap();
+        agent.clear_history(Some(store_new));
+
+        assert!(
+            !active_old_path.exists(),
+            "clear_history 应先释放旧 self.worktrees 并清理其已触碰句柄"
+        );
+        assert!(
+            !old_dead_wt.exists(),
+            "clear_history 应调用 reclaim_orphans_under_root 回收历史会话死 PID 孤儿 worktree"
+        );
+        assert!(
+            !old_sess_dir.exists(),
+            "历史孤儿回收后空会话目录应被一并删除"
+        );
+        assert!(
+            !new_sess_wt_dir.exists(),
+            "新 session_id 目录原本不存在时不应被多余创建"
+        );
 
         let _ = fs::remove_dir_all(agent.subagents_dir());
         fs::remove_dir_all(base).unwrap();
