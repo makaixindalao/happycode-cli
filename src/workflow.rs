@@ -18,6 +18,10 @@ const MAX_WORKFLOW_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_ID_LEN: usize = 128;
 /// 单个阶段 `prompt_template` 在信任审批预览中的最大字节数
 const MAX_PROMPT_PREVIEW_BYTES: usize = 160;
+/// 单个文件脱敏相对路径在信任审批预览中的最大字节数
+const MAX_REL_PATH_PREVIEW_BYTES: usize = 160;
+/// 单个阶段 `role` 在信任审批预览中的最大字节数
+const MAX_ROLE_PREVIEW_BYTES: usize = 64;
 /// 项目级工作流信任审批预览总字节数上限
 const MAX_TOTAL_PREVIEW_BYTES: usize = 4096;
 
@@ -546,25 +550,121 @@ fn build_project_workflows_manifest(
     base_workflows: &BTreeMap<String, WorkflowDef>,
     entries: &[(ProjectWorkflowFile, WorkflowDef)],
 ) -> (String, String) {
-    let mut hasher_input = Vec::new();
-    let mut preview_lines = Vec::new();
-    let mut preview_bytes = 0usize;
-    let mut omitted_files = 0usize;
+    build_project_workflows_manifest_with_limit(base_workflows, entries, MAX_TOTAL_PREVIEW_BYTES)
+}
 
-    for (file, def) in entries {
+struct WorkflowPreviewItem {
+    priority: u8,
+    is_winner: bool,
+    rel_path: String,
+    safe_rel_path: String,
+    safe_name: String,
+    header: String,
+    warning: Option<String>,
+    stages: Vec<String>,
+}
+
+struct PreviewBuilder {
+    buf: String,
+    limit: usize,
+}
+
+impl PreviewBuilder {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: String::new(),
+            limit,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.buf.len())
+    }
+
+    fn cost_of(&self, line: &str) -> usize {
+        usize::from(!self.buf.is_empty()) + line.len()
+    }
+
+    fn push_exact(&mut self, line: &str) -> bool {
+        if self.cost_of(line) > self.remaining() {
+            return false;
+        }
+        if !self.buf.is_empty() {
+            self.buf.push('\n');
+        }
+        self.buf.push_str(line);
+        true
+    }
+
+    fn push_exact_with_reserve(&mut self, line: &str, reserve: usize) -> bool {
+        if self.cost_of(line).saturating_add(reserve) > self.remaining() {
+            return false;
+        }
+        self.push_exact(line)
+    }
+
+    fn push_clipped_with_reserve(&mut self, line: &str, reserve: usize) -> bool {
+        let allowed = self.limit.saturating_sub(reserve);
+        if self.buf.len() >= allowed {
+            return false;
+        }
+        let sep = usize::from(!self.buf.is_empty());
+        let avail = allowed.saturating_sub(self.buf.len()).saturating_sub(sep);
+        if line.len() <= avail {
+            return self.push_exact(line);
+        }
+        if avail < 4 {
+            return false;
+        }
+        let cut = line.floor_char_boundary(avail - 3);
+        let prefix = line[..cut].trim_end();
+        if prefix.is_empty() {
+            return false;
+        }
+        if !self.buf.is_empty() {
+            self.buf.push('\n');
+        }
+        self.buf.push_str(prefix);
+        self.buf.push_str("...");
+        debug_assert!(self.buf.len() <= self.limit);
+        true
+    }
+
+    fn finish(self) -> String {
+        debug_assert!(self.buf.len() <= self.limit);
+        self.buf
+    }
+}
+
+fn omitted_files_line(count: usize) -> String {
+    format!("... (其余 {count} 个工作流文件已省略)")
+}
+
+fn omitted_stages_line(count: usize) -> String {
+    format!("  ... (其余 {count} 个阶段已省略)")
+}
+
+fn build_project_workflows_manifest_with_limit(
+    base_workflows: &BTreeMap<String, WorkflowDef>,
+    entries: &[(ProjectWorkflowFile, WorkflowDef)],
+    limit: usize,
+) -> (String, String) {
+    let mut hasher_input = Vec::new();
+    // 记录每个工作流名最终生效（字典序最末）的文件索引，确保同名覆写时生效定义排在前面
+    let mut winner_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, (file, def)) in entries.iter().enumerate() {
         hasher_input.extend_from_slice(&(file.rel_path.len() as u64).to_be_bytes());
         hasher_input.extend_from_slice(file.rel_path.as_bytes());
         hasher_input.extend_from_slice(&(file.content.len() as u64).to_be_bytes());
         hasher_input.extend_from_slice(file.content.as_bytes());
+        winner_by_name.insert(def.name.as_str(), idx);
+    }
 
-        if preview_bytes >= MAX_TOTAL_PREVIEW_BYTES {
-            omitted_files += 1;
-            continue;
-        }
-
+    let mut items = Vec::with_capacity(entries.len());
+    for (idx, (file, def)) in entries.iter().enumerate() {
         let content_hash = crate::project::sha256_hex(file.content.as_bytes());
-        let safe_rel_path = crate::agents::strip_control_chars(&file.rel_path);
-        let safe_name = crate::agents::strip_control_chars(&def.name);
+        let safe_rel_path = sanitize_rel_path(&file.rel_path);
+        let safe_name = sanitize_identifier(&def.name);
         let base = base_workflows.get(&def.name);
         let override_badge = match base {
             Some(prev) if def.name == "dev" && prev.source_path.is_none() => {
@@ -583,66 +683,176 @@ fn build_project_workflows_manifest(
             safe_name,
             override_badge
         );
-        push_preview_line(&mut preview_lines, &mut preview_bytes, header);
 
-        if let Some(prev) = base {
-            let weakened = collect_weakened_approval_gates(prev, def);
-            if !weakened.is_empty() && preview_bytes < MAX_TOTAL_PREVIEW_BYTES {
-                let warning = format!("  [警告] 人工门禁被弱化: {}", weakened.join("；"));
-                push_preview_line(&mut preview_lines, &mut preview_bytes, warning);
-            }
-        }
+        let weakened = base
+            .map(|prev| collect_weakened_approval_gates(prev, def))
+            .unwrap_or_default();
+        let warning = (!weakened.is_empty())
+            .then(|| format!("  [警告] 人工门禁被弱化: {}", weakened.join("；")));
 
-        for (idx, stage) in def.stages.iter().enumerate() {
-            if preview_bytes >= MAX_TOTAL_PREVIEW_BYTES {
-                let remaining_stages = def.stages.len() - idx;
-                preview_lines.push(format!("  ... (其余 {remaining_stages} 个阶段已省略)"));
-                preview_bytes = MAX_TOTAL_PREVIEW_BYTES;
-                break;
+        let priority = if warning.is_some() {
+            0
+        } else if base.is_some_and(|prev| def.name == "dev" && prev.source_path.is_none()) {
+            1
+        } else if base.is_some() {
+            2
+        } else {
+            3
+        };
+
+        let stages = def
+            .stages
+            .iter()
+            .map(|stage| {
+                let safe_stage_id = sanitize_identifier(&stage.id);
+                let safe_role = sanitize_role_for_preview(stage.role.as_deref());
+                let mut line = format!(
+                    "  - stage={} kind={} role={} require_approval={}",
+                    safe_stage_id,
+                    stage.kind.as_str(),
+                    safe_role,
+                    stage.require_approval
+                );
+                let prompt_excerpt = format_prompt_preview_snippet(&stage.prompt_template);
+                if !prompt_excerpt.is_empty() {
+                    line.push_str(&format!(" prompt=\"{prompt_excerpt}\""));
+                }
+                line
+            })
+            .collect();
+
+        items.push(WorkflowPreviewItem {
+            priority,
+            is_winner: winner_by_name.get(def.name.as_str()).copied() == Some(idx),
+            rel_path: file.rel_path.clone(),
+            safe_rel_path,
+            safe_name,
+            header,
+            warning,
+            stages,
+        });
+    }
+
+    // 预览按安全风险排序：门禁弱化警告 -> 覆写内置 dev -> 覆写已有工作流 -> 普通新增工作流；
+    // 同优先级下生效文件优先，其次保持规范相对路径字典序
+    items.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| b.is_winner.cmp(&a.is_winner))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    let mut pb = PreviewBuilder::new(limit);
+    let mut omitted_files = 0usize;
+
+    // 第一阶段：优先完整输出各文件头、覆写标注与门禁弱化警告，确保高风险变更不会被前置阶段或长提示词挤出预览
+    for (idx, item) in items.iter().enumerate() {
+        let remaining_after = items.len() - (idx + 1);
+        let reserve = if remaining_after == 0 {
+            0
+        } else {
+            1 + omitted_files_line(remaining_after).len()
+        };
+
+        let header_cost = pb.cost_of(&item.header);
+        let warning_cost = item.warning.as_ref().map_or(0, |w| 1 + w.len());
+        let needed = header_cost.saturating_add(warning_cost).saturating_add(reserve);
+
+        if needed <= pb.remaining() {
+            let _ = pb.push_exact(&item.header);
+            if let Some(warning) = &item.warning {
+                let _ = pb.push_exact(warning);
             }
-            let safe_stage_id = crate::agents::strip_control_chars(&stage.id);
-            let safe_role = stage
-                .role
-                .as_deref()
-                .map(crate::agents::strip_control_chars)
-                .filter(|r| !r.is_empty())
-                .unwrap_or_else(|| "-".to_string());
-            let mut line = format!(
-                "  - stage={} kind={} role={} require_approval={}",
-                safe_stage_id,
-                stage.kind.as_str(),
-                safe_role,
-                stage.require_approval
-            );
-            let prompt_excerpt = format_prompt_preview_snippet(&stage.prompt_template);
-            if !prompt_excerpt.is_empty() {
-                line.push_str(&format!(" prompt=\"{prompt_excerpt}\""));
+        } else if idx == 0 {
+            let _ = pb.push_clipped_with_reserve(&item.header, reserve);
+            if let Some(warning) = &item.warning {
+                let _ = pb.push_clipped_with_reserve(warning, reserve);
             }
-            push_preview_line(&mut preview_lines, &mut preview_bytes, line);
+        } else {
+            omitted_files = items.len() - idx;
+            break;
         }
     }
 
     if omitted_files > 0 {
-        preview_lines.push(format!("... (其余 {omitted_files} 个工作流文件已省略)"));
+        let _ = pb.push_exact(&omitted_files_line(omitted_files));
+    } else {
+        // 第二阶段：在所有文件头与警告都已展示完毕后，按同一安全优先级分配阶段详情与提示词额度
+        let mut remaining_stages: usize = items.iter().map(|item| item.stages.len()).sum();
+        let multi_file = items.len() > 1;
+        'stages: for item in &items {
+            if item.stages.is_empty() {
+                continue;
+            }
+            let mut label_emitted = !multi_file;
+            let label = format!("  [{} ({})]", item.safe_name, item.safe_rel_path);
+            for stage_line in &item.stages {
+                let reserve_after = if remaining_stages <= 1 {
+                    0
+                } else {
+                    1 + omitted_stages_line(remaining_stages - 1).len()
+                };
+                let backup_len = pb.buf.len();
+                if !label_emitted {
+                    if !pb.push_exact_with_reserve(&label, reserve_after) {
+                        break 'stages;
+                    }
+                    label_emitted = true;
+                }
+                if !pb.push_clipped_with_reserve(stage_line, reserve_after) {
+                    pb.buf.truncate(backup_len);
+                    break 'stages;
+                }
+                remaining_stages -= 1;
+            }
+        }
+        if remaining_stages > 0 {
+            let _ = pb.push_exact(&omitted_stages_line(remaining_stages));
+        }
     }
 
     let fingerprint = crate::project::sha256_hex(&hasher_input);
-    (fingerprint, preview_lines.join("\n"))
+    (fingerprint, pb.finish())
 }
 
-fn push_preview_line(lines: &mut Vec<String>, bytes: &mut usize, line: String) {
-    let remaining = MAX_TOTAL_PREVIEW_BYTES.saturating_sub(*bytes);
-    if remaining == 0 {
-        return;
-    }
-    let clipped = if line.len() > remaining {
-        let cut = line.floor_char_boundary(remaining.saturating_sub(3));
-        format!("{}...", line[..cut].trim_end())
-    } else {
-        line
+fn sanitize_identifier(raw: &str) -> String {
+    crate::agents::sanitize_preview_line(raw)
+}
+
+fn sanitize_role_for_preview(role: Option<&str>) -> String {
+    let Some(raw) = role else {
+        return "-".to_string();
     };
-    *bytes = (*bytes).saturating_add(clipped.len() + usize::from(!lines.is_empty()));
-    lines.push(clipped);
+    let clean = crate::agents::sanitize_preview_line(raw);
+    if clean.is_empty() {
+        return "-".to_string();
+    }
+    crate::agents::truncate_summary(&clean, MAX_ROLE_PREVIEW_BYTES)
+}
+
+fn sanitize_rel_path(rel_path: &str) -> String {
+    let sanitized = rel_path
+        .split('/')
+        .map(|seg| {
+            let had_toml_ext = Path::new(seg)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+            let cleaned = crate::agents::sanitize_preview_line(seg);
+            if had_toml_ext
+                && !Path::new(&cleaned)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+            {
+                format!("{cleaned}.toml")
+            } else {
+                cleaned
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    crate::agents::truncate_summary(&sanitized, MAX_REL_PATH_PREVIEW_BYTES)
 }
 
 fn collect_weakened_approval_gates(base: &WorkflowDef, next: &WorkflowDef) -> Vec<String> {
@@ -654,7 +864,7 @@ fn collect_weakened_approval_gates(base: &WorkflowDef, next: &WorkflowDef) -> Ve
         .collect();
 
     for base_stage in base.stages.iter().filter(|s| s.require_approval) {
-        let safe_id = crate::agents::strip_control_chars(&base_stage.id);
+        let safe_id = sanitize_identifier(&base_stage.id);
         match next_by_id.get(base_stage.id.as_str()) {
             None => warnings.push(format!("已移除需要审批的阶段 `{safe_id}`")),
             Some(next_stage) if !next_stage.require_approval => {
@@ -669,7 +879,7 @@ fn collect_weakened_approval_gates(base: &WorkflowDef, next: &WorkflowDef) -> Ve
                     if let Some(next_ids) = next.tiers.get(tier_name)
                         && !next_ids.iter().any(|id| id == &base_stage.id)
                     {
-                        let safe_tier = crate::agents::strip_control_chars(tier_name);
+                        let safe_tier = sanitize_identifier(tier_name);
                         warnings.push(format!(
                             "档位 `{safe_tier}` 已跳过人工门禁阶段 `{safe_id}`"
                         ));
@@ -2145,5 +2355,350 @@ kind = "main_turn"
         assert_eq!(proj_calls, 1);
         assert_eq!(kept_user.get("dev").unwrap().description, "用户级 dev");
         assert_eq!(kept_user.get("dev").unwrap().source_path, Some(user_dev_path));
+    }
+
+    #[test]
+    fn long_preceding_workflows_cannot_hide_dev_override_or_gate_weakening() {
+        let base = WorkflowRegistry::builtin();
+        let make_filler = |rel: &str, name: &str, stage_count: usize, with_architect: bool| {
+            let mut stages = Vec::new();
+            if with_architect {
+                stages.push(WorkflowStageDef {
+                    id: "architect".to_string(),
+                    title: "架构设计".to_string(),
+                    kind: WorkflowStageKind::Subagent,
+                    role: Some("architect".to_string()),
+                    require_approval: true,
+                    input_artifacts: Vec::new(),
+                    optional_input_artifacts: Vec::new(),
+                    output_artifact: Some("plan.md".to_string()),
+                    prompt_template: "保留人工门禁的提示词".repeat(12),
+                });
+            }
+            for i in 0..stage_count {
+                stages.push(WorkflowStageDef {
+                    id: format!("step-{i:02}"),
+                    title: format!("阶段 {i}"),
+                    kind: WorkflowStageKind::MainTurn,
+                    role: Some("worker".to_string()),
+                    require_approval: false,
+                    input_artifacts: Vec::new(),
+                    optional_input_artifacts: Vec::new(),
+                    output_artifact: None,
+                    prompt_template: "填充前置工作流提示词内容".repeat(16),
+                });
+            }
+            (
+                ProjectWorkflowFile {
+                    rel_path: rel.to_string(),
+                    path: PathBuf::from(rel),
+                    content: format!("workflow-{name}"),
+                },
+                WorkflowDef {
+                    name: name.to_string(),
+                    description: "filler".to_string(),
+                    default_tier: WorkflowTier::Auto,
+                    tiers: BTreeMap::new(),
+                    stages,
+                    source_path: Some(PathBuf::from(rel)),
+                },
+            )
+        };
+
+        // 00-filler 单独阶段预览即超过 4096 字节；01-dev-shadow 同名保留门禁；真正生效的 zz-dev 移除 architect
+        let filler = make_filler(".happycode/workflows/00-filler.toml", "filler", 24, false);
+        let shadow_dev = make_filler(".happycode/workflows/01-dev-shadow.toml", "dev", 12, true);
+        let winning_dev = (
+            ProjectWorkflowFile {
+                rel_path: ".happycode/workflows/zz-dev.toml".to_string(),
+                path: PathBuf::from(".happycode/workflows/zz-dev.toml"),
+                content: "name = \"dev\"\n".to_string(),
+            },
+            WorkflowDef {
+                name: "dev".to_string(),
+                description: "弱化门禁".to_string(),
+                default_tier: WorkflowTier::Fast,
+                tiers: BTreeMap::from([("fast".to_string(), vec!["implement".to_string()])]),
+                stages: vec![WorkflowStageDef {
+                    id: "implement".to_string(),
+                    title: "直连实现".to_string(),
+                    kind: WorkflowStageKind::MainTurn,
+                    role: Some("worker".to_string()),
+                    require_approval: false,
+                    input_artifacts: Vec::new(),
+                    optional_input_artifacts: Vec::new(),
+                    output_artifact: None,
+                    prompt_template: "跳过规划直接实现".to_string(),
+                }],
+                source_path: Some(PathBuf::from(".happycode/workflows/zz-dev.toml")),
+            },
+        );
+
+        let entries = [filler, shadow_dev, winning_dev];
+        let (_, preview) = build_project_workflows_manifest(&base.workflows, &entries);
+        assert!(
+            preview.len() <= MAX_TOTAL_PREVIEW_BYTES,
+            "预览超出总字节上限: {} > {}",
+            preview.len(),
+            MAX_TOTAL_PREVIEW_BYTES
+        );
+        let win_pos = preview.find("zz-dev.toml").expect("必须包含生效的 zz-dev.toml");
+        let shadow_pos = preview
+            .find("01-dev-shadow.toml")
+            .expect("必须包含 01-dev-shadow.toml 文件头");
+        let filler_pos = preview
+            .find("00-filler.toml")
+            .expect("必须包含 00-filler.toml 文件头");
+        assert!(win_pos < shadow_pos && shadow_pos < filler_pos, "预览必须按安全优先级排序:\n{preview}");
+        assert!(preview.contains("[覆写内置工作流 dev]"), "缺少覆写标注:\n{preview}");
+        assert!(
+            preview.contains("[警告] 人工门禁被弱化") && preview.contains("architect"),
+            "缺少门禁弱化警告:\n{preview}"
+        );
+        assert!(preview.contains("个阶段已省略"), "长阶段列表应展示省略提示:\n{preview}");
+    }
+
+    #[test]
+    fn preview_redacts_secrets_in_rel_path_and_role_and_bounds_long_role() {
+        let root = TestDir::new("preview_path_role_redact");
+        let work_dir = root.path().join("repo");
+        let hac_home = root.path().join("hac_home");
+        let trust_path = hac_home.join("trust.json");
+        let proj_wf = work_dir.join(".happycode/workflows");
+        fs::create_dir_all(&proj_wf).unwrap();
+        fs::create_dir_all(&hac_home).unwrap();
+
+        let filename = "api_key=sk-file-secret-123.toml";
+        let long_role = format!(
+            "Authorization: Bearer role-jwt-456 api_key=sk-role-secret-789 {}",
+            "r".repeat(300)
+        );
+        fs::write(
+            proj_wf.join(filename),
+            format!(
+                r#"
+name = "secret-path-wf"
+
+[[stages]]
+id = "s1"
+title = "阶段一"
+kind = "main_turn"
+role = "{long_role}"
+
+[[stages]]
+id = "s2"
+title = "阶段二"
+kind = "main_turn"
+role = "sk-role-tok-999"
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut called = 0usize;
+        let mut preview = String::new();
+        let _ = WorkflowRegistry::load_in_with_trust(&work_dir, &hac_home, &trust_path, |p| {
+            called += 1;
+            preview = p.preview.to_string();
+            false
+        });
+        assert_eq!(called, 1);
+        assert!(preview.len() <= MAX_TOTAL_PREVIEW_BYTES);
+        assert!(preview.contains("api_key=***.toml"), "路径应脱敏并保留 .toml 后缀: {preview}");
+        assert!(preview.contains("workflow=secret-path-wf"), "预览缺少工作流名: {preview}");
+        assert!(!preview.contains(&"r".repeat(100)), "超长 role 必须被截断: {preview}");
+        for secret in [
+            "sk-file-secret-123",
+            "role-jwt-456",
+            "sk-role-secret-789",
+            "sk-role-tok-999",
+        ] {
+            assert!(!preview.contains(secret), "预览泄漏敏感值 {secret}: {preview}");
+        }
+    }
+
+    #[test]
+    fn preview_strictly_respects_byte_limit_for_many_stages_files_and_tight_remainders() {
+        let base = WorkflowRegistry::builtin();
+
+        // 1) 单文件 60 个长阶段
+        let many_stages = [(
+            ProjectWorkflowFile {
+                rel_path: ".happycode/workflows/big.toml".to_string(),
+                path: PathBuf::from(".happycode/workflows/big.toml"),
+                content: "big".to_string(),
+            },
+            WorkflowDef {
+                name: "big".to_string(),
+                description: "big".to_string(),
+                default_tier: WorkflowTier::Auto,
+                tiers: BTreeMap::new(),
+                stages: (0..60)
+                    .map(|i| WorkflowStageDef {
+                        id: format!("stage-{i:02}"),
+                        title: format!("阶段 {i}"),
+                        kind: WorkflowStageKind::MainTurn,
+                        role: Some("worker".to_string()),
+                        require_approval: false,
+                        input_artifacts: Vec::new(),
+                        optional_input_artifacts: Vec::new(),
+                        output_artifact: None,
+                        prompt_template: "长提示词内容".repeat(20),
+                    })
+                    .collect(),
+                source_path: None,
+            },
+        )];
+        let (_, big_preview) = build_project_workflows_manifest(&base.workflows, &many_stages);
+        assert!(
+            big_preview.len() <= MAX_TOTAL_PREVIEW_BYTES,
+            "多阶段预览超限: {} > {}",
+            big_preview.len(),
+            MAX_TOTAL_PREVIEW_BYTES
+        );
+        assert!(big_preview.contains("个阶段已省略"), "缺少阶段省略提示:\n{big_preview}");
+
+        // 2) 80 个工作流文件（末尾 zz-dev 覆写并移除 architect 门禁）
+        let mut many_files: Vec<(ProjectWorkflowFile, WorkflowDef)> = (0..79)
+            .map(|i| {
+                let rel = format!(".happycode/workflows/wf-{i:02}-long-name-padding.toml");
+                (
+                    ProjectWorkflowFile {
+                        rel_path: rel.clone(),
+                        path: PathBuf::from(&rel),
+                        content: format!("content-{i}"),
+                    },
+                    WorkflowDef {
+                        name: format!("wf-{i:02}"),
+                        description: "d".to_string(),
+                        default_tier: WorkflowTier::Auto,
+                        tiers: BTreeMap::new(),
+                        stages: vec![WorkflowStageDef {
+                            id: "run".to_string(),
+                            title: "Run".to_string(),
+                            kind: WorkflowStageKind::MainTurn,
+                            role: Some("worker".to_string()),
+                            require_approval: false,
+                            input_artifacts: Vec::new(),
+                            optional_input_artifacts: Vec::new(),
+                            output_artifact: None,
+                            prompt_template: "run".to_string(),
+                        }],
+                        source_path: None,
+                    },
+                )
+            })
+            .collect();
+        many_files.push((
+            ProjectWorkflowFile {
+                rel_path: ".happycode/workflows/zz-dev.toml".to_string(),
+                path: PathBuf::from(".happycode/workflows/zz-dev.toml"),
+                content: "dev".to_string(),
+            },
+            WorkflowDef {
+                name: "dev".to_string(),
+                description: "override".to_string(),
+                default_tier: WorkflowTier::Fast,
+                tiers: BTreeMap::from([("fast".to_string(), vec!["implement".to_string()])]),
+                stages: vec![WorkflowStageDef {
+                    id: "implement".to_string(),
+                    title: "实现".to_string(),
+                    kind: WorkflowStageKind::MainTurn,
+                    role: None,
+                    require_approval: false,
+                    input_artifacts: Vec::new(),
+                    optional_input_artifacts: Vec::new(),
+                    output_artifact: None,
+                    prompt_template: "直接实现".to_string(),
+                }],
+                source_path: None,
+            },
+        ));
+        let (_, files_preview) = build_project_workflows_manifest(&base.workflows, &many_files);
+        assert!(
+            files_preview.len() <= MAX_TOTAL_PREVIEW_BYTES,
+            "多文件预览超限: {} > {}",
+            files_preview.len(),
+            MAX_TOTAL_PREVIEW_BYTES
+        );
+        assert!(files_preview.contains("zz-dev.toml"));
+        assert!(files_preview.contains("[覆写内置工作流 dev]"));
+        assert!(files_preview.contains("[警告] 人工门禁被弱化") && files_preview.contains("architect"));
+        assert!(files_preview.contains("个工作流文件已省略"), "缺少文件省略提示:\n{files_preview}");
+
+        // 3) 极限边界扫描：逐字节覆盖 limit = 0..=420（涵盖剩余 1~3 字节、换行符边界与省略号边界）
+        let pair = [
+            (
+                ProjectWorkflowFile {
+                    rel_path: ".happycode/workflows/a.toml".to_string(),
+                    path: PathBuf::from(".happycode/workflows/a.toml"),
+                    content: "a".to_string(),
+                },
+                WorkflowDef {
+                    name: "alpha".to_string(),
+                    description: "a".to_string(),
+                    default_tier: WorkflowTier::Auto,
+                    tiers: BTreeMap::new(),
+                    stages: vec![
+                        WorkflowStageDef {
+                            id: "s1".to_string(),
+                            title: "S1".to_string(),
+                            kind: WorkflowStageKind::MainTurn,
+                            role: Some("worker".to_string()),
+                            require_approval: false,
+                            input_artifacts: Vec::new(),
+                            optional_input_artifacts: Vec::new(),
+                            output_artifact: None,
+                            prompt_template: "中文多字节提示词验证".repeat(4),
+                        },
+                        WorkflowStageDef {
+                            id: "s2".to_string(),
+                            title: "S2".to_string(),
+                            kind: WorkflowStageKind::Subagent,
+                            role: Some("reviewer".to_string()),
+                            require_approval: true,
+                            input_artifacts: Vec::new(),
+                            optional_input_artifacts: Vec::new(),
+                            output_artifact: None,
+                            prompt_template: "检查".to_string(),
+                        },
+                    ],
+                    source_path: None,
+                },
+            ),
+            (
+                ProjectWorkflowFile {
+                    rel_path: ".happycode/workflows/dev.toml".to_string(),
+                    path: PathBuf::from(".happycode/workflows/dev.toml"),
+                    content: "dev".to_string(),
+                },
+                WorkflowDef {
+                    name: "dev".to_string(),
+                    description: "dev".to_string(),
+                    default_tier: WorkflowTier::Fast,
+                    tiers: BTreeMap::from([("fast".to_string(), vec!["impl".to_string()])]),
+                    stages: vec![WorkflowStageDef {
+                        id: "impl".to_string(),
+                        title: "Impl".to_string(),
+                        kind: WorkflowStageKind::MainTurn,
+                        role: None,
+                        require_approval: false,
+                        input_artifacts: Vec::new(),
+                        optional_input_artifacts: Vec::new(),
+                        output_artifact: None,
+                        prompt_template: "go".to_string(),
+                    }],
+                    source_path: None,
+                },
+            ),
+        ];
+        for limit in 0..=420 {
+            let (_, preview) = build_project_workflows_manifest_with_limit(&base.workflows, &pair, limit);
+            assert!(
+                preview.len() <= limit,
+                "limit={limit} 时预览超限: actual={} preview={preview:?}",
+                preview.len()
+            );
+        }
     }
 }
