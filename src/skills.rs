@@ -270,7 +270,7 @@ impl SkillRegistry {
         }
 
         let raw = if let Some(repo_root) = root.project_repo_root.as_deref() {
-            match project::read_shared_file(&skill_file, repo_root) {
+            match project::read_shared_file(repo_root, &skill_file) {
                 Ok(content) => content,
                 Err(err) => {
                     self.notices.push(format!(
@@ -459,8 +459,8 @@ impl SkillRegistry {
         let (raw, file_truncated) = if let Some(repo_root) = self.project_roots.get(&meta.name) {
             // 再次经过 project 共享文件校验并严格限制读取上限为 32 KiB，防 TOCTOU 与超限读取
             project::read_shared_file_prefix(
-                &meta.path,
                 repo_root,
+                &meta.path,
                 MAX_SKILL_BODY_BYTES as u64,
             )
             .with_context(|| format!("加载项目技能 `{}` 被安全策略拒绝", meta.name))?
