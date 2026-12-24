@@ -61,8 +61,12 @@ pub struct WorkflowStageDef {
     pub role: Option<String>,
     #[serde(default)]
     pub require_approval: bool,
+    /// 当前阶段必需的输入产物（必须由所在档位的前序阶段产出）
     #[serde(default)]
     pub input_artifacts: Vec<String>,
+    /// 当前阶段可选的输入产物（所在档位前序阶段有产出时传入，否则忽略）
+    #[serde(default)]
+    pub optional_input_artifacts: Vec<String>,
     #[serde(default)]
     pub output_artifact: Option<String>,
     #[serde(default)]
@@ -122,10 +126,19 @@ impl WorkflowDef {
             for artifact in &stage.input_artifacts {
                 validate_artifact_name(artifact)?;
             }
+            for artifact in &stage.optional_input_artifacts {
+                validate_artifact_name(artifact)?;
+            }
             if let Some(output) = &stage.output_artifact {
                 validate_artifact_name(output)?;
             }
         }
+
+        let stage_by_id: BTreeMap<&str, &WorkflowStageDef> = self
+            .stages
+            .iter()
+            .map(|stage| (stage.id.as_str(), stage))
+            .collect();
 
         for (tier_name, stage_list) in &self.tiers {
             if !is_valid_id(tier_name, true) {
@@ -138,14 +151,46 @@ impl WorkflowDef {
                     tier_name
                 );
             }
+            let mut produced: BTreeSet<&str> = BTreeSet::new();
             for stage_id in stage_list {
-                if !stage_ids.contains(stage_id.as_str()) {
+                let Some(stage) = stage_by_id.get(stage_id.as_str()) else {
                     bail!(
                         "工作流 `{}` 的 tier `{}` 引用了未定义的 stage `{}`",
                         self.name,
                         tier_name,
                         stage_id
                     );
+                };
+                for artifact in &stage.input_artifacts {
+                    if !produced.contains(artifact.as_str()) {
+                        bail!(
+                            "工作流 `{}` 的 tier `{}` 中 stage `{}` 依赖未由前序阶段产出的产物 `{artifact}`",
+                            self.name,
+                            tier_name,
+                            stage.id
+                        );
+                    }
+                }
+                if let Some(output) = &stage.output_artifact {
+                    produced.insert(output.as_str());
+                }
+            }
+        }
+
+        if self.tiers.is_empty() {
+            let mut produced: BTreeSet<&str> = BTreeSet::new();
+            for stage in &self.stages {
+                for artifact in &stage.input_artifacts {
+                    if !produced.contains(artifact.as_str()) {
+                        bail!(
+                            "工作流 `{}` 的 stage `{}` 依赖未由前序阶段产出的产物 `{artifact}`",
+                            self.name,
+                            stage.id
+                        );
+                    }
+                }
+                if let Some(output) = &stage.output_artifact {
+                    produced.insert(output.as_str());
                 }
             }
         }
@@ -348,6 +393,7 @@ fn builtin_dev_workflow() -> WorkflowDef {
                 role: Some("research".to_string()),
                 require_approval: false,
                 input_artifacts: Vec::new(),
+                optional_input_artifacts: Vec::new(),
                 output_artifact: Some("research.md".to_string()),
                 prompt_template: "围绕任务进行只读调研，定位相关模块、现有契约与测试入口，输出结构化发现。任务：{{task}}".to_string(),
             },
@@ -357,7 +403,8 @@ fn builtin_dev_workflow() -> WorkflowDef {
                 kind: WorkflowStageKind::Subagent,
                 role: Some("architect".to_string()),
                 require_approval: true,
-                input_artifacts: vec!["research.md".to_string()],
+                input_artifacts: Vec::new(),
+                optional_input_artifacts: vec!["research.md".to_string()],
                 output_artifact: Some("plan.md".to_string()),
                 prompt_template: "基于任务与调研产物输出最小范围架构设计、接口契约、可执行单元 DAG 与验收标准。任务：{{task}}".to_string(),
             },
@@ -367,7 +414,8 @@ fn builtin_dev_workflow() -> WorkflowDef {
                 kind: WorkflowStageKind::MainTurn,
                 role: Some("worker".to_string()),
                 require_approval: false,
-                input_artifacts: vec!["plan.md".to_string()],
+                input_artifacts: Vec::new(),
+                optional_input_artifacts: vec!["plan.md".to_string()],
                 output_artifact: Some("implementation.md".to_string()),
                 prompt_template: "按最小改动原则完成任务实现并执行相关验证，记录修改文件与验证结果。任务：{{task}}".to_string(),
             },
@@ -378,6 +426,7 @@ fn builtin_dev_workflow() -> WorkflowDef {
                 role: Some("worker".to_string()),
                 require_approval: false,
                 input_artifacts: vec!["plan.md".to_string()],
+                optional_input_artifacts: Vec::new(),
                 output_artifact: Some("wave_report.md".to_string()),
                 prompt_template: "按已批准的 DAG 波次并行派发独立单元实现并汇总改动与验证结果。任务：{{task}}".to_string(),
             },
@@ -387,8 +436,8 @@ fn builtin_dev_workflow() -> WorkflowDef {
                 kind: WorkflowStageKind::Subagent,
                 role: Some("reviewer".to_string()),
                 require_approval: false,
-                input_artifacts: vec![
-                    "plan.md".to_string(),
+                input_artifacts: vec!["plan.md".to_string()],
+                optional_input_artifacts: vec![
                     "implementation.md".to_string(),
                     "wave_report.md".to_string(),
                 ],
@@ -542,25 +591,50 @@ impl WorkflowRunState {
         }
     }
 
-    /// 重置所有失败单元（及关联失败阶段）为 `Pending` 以支持重试续跑，返回重置的失败单元数量
+    /// 重置所有失败单元（级联重置依赖它们的 `Skipped` 下游 DAG 单元及关联失败阶段）为 `Pending` 以支持重试续跑，返回重置的单元数量
     pub fn reset_failed_units(&mut self) -> usize {
         let now = now_unix_secs();
         let mut reset_units = 0usize;
         let mut any_stage_reset = false;
 
         for stage in &mut self.stages {
-            let mut stage_had_reset = false;
+            let mut reset_ids: BTreeSet<String> = BTreeSet::new();
             for unit in &mut stage.units {
                 if unit.status == UnitStatus::Failed {
                     unit.status = UnitStatus::Pending;
                     unit.error = None;
                     unit.summary = None;
                     unit.updated_at_secs = now;
+                    reset_ids.insert(unit.unit_id.clone());
                     reset_units += 1;
-                    stage_had_reset = true;
                 }
             }
-            if stage_had_reset || stage.status == UnitStatus::Failed {
+
+            // 不动点传播：上游被重置时，依赖它的 Skipped 下游单元必须一并恢复 Pending
+            if !reset_ids.is_empty() {
+                loop {
+                    let mut propagated = false;
+                    for unit in &mut stage.units {
+                        if unit.status == UnitStatus::Skipped
+                            && unit.depends_on.iter().any(|dep| reset_ids.contains(dep))
+                        {
+                            unit.status = UnitStatus::Pending;
+                            unit.error = None;
+                            unit.summary = None;
+                            unit.updated_at_secs = now;
+                            if reset_ids.insert(unit.unit_id.clone()) {
+                                reset_units += 1;
+                                propagated = true;
+                            }
+                        }
+                    }
+                    if !propagated {
+                        break;
+                    }
+                }
+            }
+
+            if !reset_ids.is_empty() || stage.status == UnitStatus::Failed {
                 stage.status = UnitStatus::Pending;
                 stage.error = None;
                 stage.updated_at_secs = now;
@@ -625,13 +699,21 @@ impl WorkflowStore {
         Ok(state_path)
     }
 
-    /// 按 `run_id` 加载断点状态
+    /// 按 `run_id` 加载断点状态，并校验文件内 `state.run_id` 与请求标识一致
     pub fn load(&self, run_id: &str) -> Result<WorkflowRunState> {
         let state_path = self.state_path(run_id)?;
         let raw = fs::read_to_string(&state_path)
             .with_context(|| format!("读取工作流状态失败: {}", state_path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("解析工作流状态失败: {}", state_path.display()))
+        let state: WorkflowRunState = serde_json::from_str(&raw)
+            .with_context(|| format!("解析工作流状态失败: {}", state_path.display()))?;
+        if state.run_id != run_id {
+            bail!(
+                "工作流状态 run_id 不匹配: 请求 `{run_id}`，文件内记录 `{}` ({})",
+                state.run_id,
+                state_path.display()
+            );
+        }
+        Ok(state)
     }
 
     /// 列出历史运行记录（按 `updated_at_secs` 倒序，其次 `run_id` 倒序）
@@ -885,6 +967,25 @@ mod tests {
             .map(|s| s.id.as_str())
             .collect();
         assert_eq!(auto_ids, standard);
+
+        // 逐档检查所有必需 input_artifacts 均由本档前序阶段产出
+        for tier in [WorkflowTier::Fast, WorkflowTier::Standard, WorkflowTier::Parallel] {
+            let mut produced = BTreeSet::new();
+            for stage in dev.stages_for_tier(tier).unwrap() {
+                for req in &stage.input_artifacts {
+                    assert!(
+                        produced.contains(req.as_str()),
+                        "tier {} stage {} 缺少必需前序产物 {}",
+                        tier.as_str(),
+                        stage.id,
+                        req
+                    );
+                }
+                if let Some(out) = &stage.output_artifact {
+                    produced.insert(out.as_str());
+                }
+            }
+        }
     }
 
     #[test]
@@ -968,6 +1069,20 @@ output_artifact = "../escape.md"
 "#,
         )
         .unwrap();
+        fs::write(
+            proj_wf.join("missing_input.toml"),
+            r#"
+[tiers]
+fast = ["build"]
+
+[[stages]]
+id = "build"
+title = "构建"
+kind = "main_turn"
+input_artifacts = ["plan.md"]
+"#,
+        )
+        .unwrap();
 
         let reg = WorkflowRegistry::load_in(&work_dir, &hac_home);
         let dev = reg.get("dev").unwrap();
@@ -982,6 +1097,7 @@ output_artifact = "../escape.md"
 
         assert!(reg.get("broken_tier").is_none());
         assert!(reg.get("bad_artifact").is_none());
+        assert!(reg.get("missing_input").is_none());
     }
 
     #[cfg(unix)]
@@ -1119,5 +1235,111 @@ output_artifact = "../escape.md"
         // 重新从磁盘加载确认已落盘
         let persisted = store.load("run-001").unwrap();
         assert_eq!(persisted, reloaded);
+    }
+
+    #[test]
+    fn load_and_retry_reject_mismatched_run_id() {
+        let root = TestDir::new("mismatch_run_id");
+        let store = WorkflowStore::new(root.path().join("sess_workflows"));
+
+        let mut run_b = WorkflowRunState::new(
+            "run-B",
+            "dev",
+            WorkflowTier::Fast,
+            "原始记录",
+            vec![StageRunState {
+                stage_id: "implement".to_string(),
+                title: "实现".to_string(),
+                kind: WorkflowStageKind::MainTurn,
+                status: UnitStatus::Failed,
+                approved: true,
+                output_artifact: None,
+                units: Vec::new(),
+                error: Some("失败原因".to_string()),
+                updated_at_secs: 50,
+            }],
+        );
+        run_b.status = UnitStatus::Failed;
+        let run_b_path = store.save(&run_b).unwrap();
+        let original_b = fs::read_to_string(&run_b_path).unwrap();
+
+        // 模拟把 run-B 的状态文件复制到了 run-A 目录下
+        let run_a_path = store.state_path("run-A").unwrap();
+        fs::create_dir_all(run_a_path.parent().unwrap()).unwrap();
+        fs::write(&run_a_path, &original_b).unwrap();
+
+        assert!(store.load("run-A").is_err());
+        assert!(store.reset_failed_units("run-A").is_err());
+
+        // run-B 记录必须完全未被修改
+        assert_eq!(fs::read_to_string(&run_b_path).unwrap(), original_b);
+        assert_eq!(store.load("run-B").unwrap().status, UnitStatus::Failed);
+    }
+
+    #[test]
+    fn reset_failed_units_cascades_to_transitive_skipped_dependents() {
+        let unit = |id: &str, status: UnitStatus, deps: &[&str], attempt: u32| UnitRunState {
+            unit_id: id.to_string(),
+            title: id.to_string(),
+            role: Some("worker".to_string()),
+            depends_on: deps.iter().map(|s| (*s).to_string()).collect(),
+            owned_paths: Vec::new(),
+            status,
+            attempt,
+            trace_path: None,
+            summary: Some("摘要".to_string()),
+            error: Some("错误".to_string()),
+            modified_files: Vec::new(),
+            updated_at_secs: 1,
+        };
+
+        let mut state = WorkflowRunState::new(
+            "run-dag",
+            "dev",
+            WorkflowTier::Parallel,
+            "多波次 DAG 重试",
+            vec![StageRunState {
+                stage_id: "implement_wave".to_string(),
+                title: "并行波次".to_string(),
+                kind: WorkflowStageKind::DagWave,
+                status: UnitStatus::Failed,
+                approved: true,
+                output_artifact: Some("wave_report.md".to_string()),
+                // 故意将传递依赖 u4 放在 u3 之前以验证不动点传播
+                units: vec![
+                    unit("u4", UnitStatus::Skipped, &["u3"], 0),
+                    unit("u1", UnitStatus::Completed, &[], 1),
+                    unit("u2", UnitStatus::Failed, &["u1"], 2),
+                    unit("u3", UnitStatus::Skipped, &["u2"], 0),
+                    unit("u5", UnitStatus::Skipped, &["u1"], 0),
+                ],
+                error: Some("u2 失败".to_string()),
+                updated_at_secs: 1,
+            }],
+        );
+        state.status = UnitStatus::Failed;
+
+        let reset_count = state.reset_failed_units();
+        assert_eq!(reset_count, 3);
+        assert_eq!(state.status, UnitStatus::Pending);
+        assert_eq!(state.stages[0].status, UnitStatus::Pending);
+
+        let by_id: BTreeMap<&str, &UnitRunState> = state.stages[0]
+            .units
+            .iter()
+            .map(|u| (u.unit_id.as_str(), u))
+            .collect();
+        assert_eq!(by_id["u1"].status, UnitStatus::Completed);
+        assert_eq!(by_id["u2"].status, UnitStatus::Pending);
+        assert_eq!(by_id["u2"].attempt, 2);
+        assert!(by_id["u2"].error.is_none());
+        assert!(by_id["u2"].summary.is_none());
+        assert_eq!(by_id["u3"].status, UnitStatus::Pending);
+        assert!(by_id["u3"].error.is_none());
+        assert!(by_id["u3"].summary.is_none());
+        assert_eq!(by_id["u4"].status, UnitStatus::Pending);
+        assert!(by_id["u4"].error.is_none());
+        assert!(by_id["u4"].summary.is_none());
+        assert_eq!(by_id["u5"].status, UnitStatus::Skipped);
     }
 }

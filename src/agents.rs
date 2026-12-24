@@ -14,6 +14,8 @@ const MAX_ROLE_FILE_BYTES: u64 = 1024 * 1024;
 const DEFAULT_ROLE_MAX_STEPS: usize = 20;
 /// 角色名最大长度
 const MAX_ROLE_NAME_LEN: usize = 64;
+/// 角色摘要单行最大字节数（UTF-8 字符边界安全截断，防止将长提示词倾倒进 System Prompt）
+const MAX_SUMMARY_DESC_BYTES: usize = 96;
 
 /// 子代理隔离级别
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -104,12 +106,12 @@ impl AgentRoleRegistry {
         self.roles.values().collect()
     }
 
-    /// 生成极简角色索引（仅角色名与一句话用途，不倾倒 system_prompt 正文）
+    /// 生成极简角色索引（仅角色名与一句话用途，按字节上限安全截断且不倾倒 system_prompt 正文）
     pub fn summary_for_prompt(&self) -> String {
         self.roles
             .values()
             .map(|role| {
-                let one_line_desc = normalize_one_line(&role.description);
+                let one_line_desc = truncate_summary(&role.description, MAX_SUMMARY_DESC_BYTES);
                 format!("- {}: {}", role.name, one_line_desc)
             })
             .collect::<Vec<_>>()
@@ -276,7 +278,7 @@ struct RoleFrontmatter {
     name: Option<String>,
     description: Option<String>,
     model: Option<Option<String>>,
-    tools: Option<Vec<String>>,
+    tools: Option<Option<Vec<String>>>,
     max_steps: Option<usize>,
     isolation: Option<AgentIsolation>,
     read_only: Option<bool>,
@@ -322,7 +324,7 @@ fn parse_role_markdown(
     let description = fm
         .description
         .filter(|s| !s.trim().is_empty())
-        .map(|s| normalize_one_line(&s))
+        .map(|s| truncate_summary(&s, MAX_SUMMARY_DESC_BYTES))
         .or_else(|| base.map(|b| b.description.clone()))
         .or_else(|| extract_body_summary(&system_prompt))
         .unwrap_or_else(|| format!("自定义角色 {name}"));
@@ -333,7 +335,7 @@ fn parse_role_markdown(
     };
 
     let allowed_tools = match fm.tools {
-        Some(list) => Some(list),
+        Some(list) => list,
         None => base.and_then(|b| b.allowed_tools.clone()),
     };
 
@@ -415,12 +417,14 @@ fn parse_frontmatter(yaml: &str) -> Result<RoleFrontmatter> {
     let mut i = 0;
 
     while i < lines.len() {
-        let trimmed = lines[i].trim();
+        let raw_line = lines[i];
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             i += 1;
             continue;
         }
 
+        let key_indent = leading_spaces(raw_line);
         let Some((raw_key, raw_rest)) = trimmed.split_once(':') else {
             bail!("YAML frontmatter 行格式无效: {trimmed}");
         };
@@ -435,8 +439,15 @@ fn parse_frontmatter(yaml: &str) -> Result<RoleFrontmatter> {
                 }
             }
             "description" => {
-                let parsed = parse_yaml_scalar(value)?;
-                fm.description = Some(parsed);
+                if let Some((style, chomp)) = parse_block_scalar_header(value)? {
+                    let (parsed, consumed) =
+                        parse_yaml_block_scalar(style, chomp, key_indent, &lines[i + 1..])?;
+                    fm.description = Some(parsed);
+                    i += consumed;
+                } else {
+                    let parsed = parse_yaml_scalar(value)?;
+                    fm.description = Some(parsed);
+                }
             }
             "model" => {
                 fm.model = Some(parse_optional_scalar(value)?);
@@ -472,6 +483,11 @@ fn parse_frontmatter(yaml: &str) -> Result<RoleFrontmatter> {
                 fm.read_only = Some(parsed);
             }
             other => {
+                if parse_block_scalar_header(value)?.is_some() {
+                    let (_, consumed) =
+                        parse_yaml_block_scalar('>', '-', key_indent, &lines[i + 1..])?;
+                    i += consumed;
+                }
                 tracing::warn!("忽略未知角色 frontmatter 字段: {other}");
             }
         }
@@ -481,9 +497,112 @@ fn parse_frontmatter(yaml: &str) -> Result<RoleFrontmatter> {
     Ok(fm)
 }
 
-fn parse_yaml_tools(inline: &str, following: &[&str]) -> Result<(Vec<String>, usize)> {
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
+}
+
+fn parse_block_scalar_header(value: &str) -> Result<Option<(char, char)>> {
+    let mut chars = value.chars();
+    let Some(style @ ('|' | '>')) = chars.next() else {
+        return Ok(None);
+    };
+    let rest: String = chars.collect();
+    let chomp = match rest.as_str() {
+        "" => ' ',
+        "-" => '-',
+        "+" => '+',
+        _ => bail!("不支持的 YAML 块标量指示符: {value}"),
+    };
+    Ok(Some((style, chomp)))
+}
+
+fn parse_yaml_block_scalar(
+    style: char,
+    chomp: char,
+    key_indent: usize,
+    following: &[&str],
+) -> Result<(String, usize)> {
+    let mut block_indent: Option<usize> = None;
+    let mut raw_lines: Vec<String> = Vec::new();
+    let mut consumed = 0usize;
+
+    for line in following {
+        if line.trim().is_empty() {
+            raw_lines.push(String::new());
+            consumed += 1;
+            continue;
+        }
+        let indent = leading_spaces(line);
+        let target_indent = match block_indent {
+            Some(ind) => ind,
+            None => {
+                if indent <= key_indent {
+                    // 后续非空行缩进未大于键缩进，视为空块标量且不消费该行
+                    break;
+                }
+                block_indent = Some(indent);
+                indent
+            }
+        };
+        if indent < target_indent {
+            break;
+        }
+        raw_lines.push(line[target_indent..].to_string());
+        consumed += 1;
+    }
+
+    // 去除块结尾可能不属于块正文的连续空行（与 chomp 规则协同）
+    let mut trailing_blanks = 0usize;
+    while raw_lines.last().is_some_and(String::is_empty) {
+        raw_lines.pop();
+        trailing_blanks += 1;
+    }
+
+    let mut out = if style == '|' {
+        raw_lines.join("\n")
+    } else {
+        let mut folded = String::new();
+        for (idx, line) in raw_lines.iter().enumerate() {
+            if line.is_empty() {
+                folded.push('\n');
+                continue;
+            }
+            let is_indented = line.starts_with(' ') || line.starts_with('\t');
+            if idx > 0 {
+                let prev = &raw_lines[idx - 1];
+                let prev_indented = prev.starts_with(' ') || prev.starts_with('\t');
+                if prev.is_empty() || is_indented || prev_indented {
+                    if !prev.is_empty() {
+                        folded.push('\n');
+                    }
+                } else {
+                    folded.push(' ');
+                }
+            }
+            folded.push_str(line);
+        }
+        folded
+    };
+
+    if !raw_lines.is_empty() {
+        match chomp {
+            '-' => {}
+            '+' => {
+                for _ in 0..=trailing_blanks {
+                    out.push('\n');
+                }
+            }
+            _ => out.push('\n'),
+        }
+    }
+
+    Ok((out, consumed))
+}
+
+fn parse_yaml_tools(inline: &str, following: &[&str]) -> Result<(Option<Vec<String>>, usize)> {
     if inline.is_empty() {
         let mut items = Vec::new();
+        let mut saw_item = false;
         let mut consumed = 0;
         for line in following {
             let trimmed = line.trim();
@@ -496,12 +615,21 @@ fn parse_yaml_tools(inline: &str, following: &[&str]) -> Result<(Vec<String>, us
                 if !item.is_empty() {
                     items.push(item);
                 }
+                saw_item = true;
                 consumed += 1;
             } else {
                 break;
             }
         }
-        return Ok((items, consumed));
+        return if saw_item {
+            Ok((Some(items), consumed))
+        } else {
+            Ok((None, consumed))
+        };
+    }
+
+    if is_yaml_null(inline) {
+        return Ok((None, 0));
     }
 
     if let Some(inner) = inline.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
@@ -516,7 +644,7 @@ fn parse_yaml_tools(inline: &str, following: &[&str]) -> Result<(Vec<String>, us
                 items.push(item);
             }
         }
-        return Ok((items, 0));
+        return Ok((Some(items), 0));
     }
 
     if inline.starts_with('[') {
@@ -531,7 +659,7 @@ fn parse_yaml_tools(inline: &str, following: &[&str]) -> Result<(Vec<String>, us
             items.push(item);
         }
     }
-    Ok((items, 0))
+    Ok((Some(items), 0))
 }
 
 fn split_yaml_inline_list(input: &str) -> Result<Vec<String>> {
@@ -601,9 +729,16 @@ fn strip_inline_comment(input: &str) -> &str {
     input
 }
 
+fn is_yaml_null(raw: &str) -> bool {
+    matches!(
+        raw.trim(),
+        "~" | "null" | "NULL" | "Null" | "none" | "NONE" | "None"
+    )
+}
+
 fn parse_optional_scalar(raw: &str) -> Result<Option<String>> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || matches!(trimmed, "~" | "null" | "NULL" | "Null" | "none" | "NONE") {
+    if trimmed.is_empty() || is_yaml_null(trimmed) {
         return Ok(None);
     }
     let val = parse_yaml_scalar(trimmed)?;
@@ -652,11 +787,25 @@ fn parse_yaml_scalar(raw: &str) -> Result<String> {
 }
 
 fn extract_body_summary(body: &str) -> Option<String> {
-    body.lines()
-        .map(str::trim)
-        .map(|l| l.trim_start_matches('#').trim())
-        .find(|l| !l.is_empty())
-        .map(normalize_one_line)
+    let first_non_empty = body.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let heading = first_non_empty
+        .strip_prefix('#')?
+        .trim_start_matches('#')
+        .trim();
+    if heading.is_empty() {
+        return None;
+    }
+    Some(truncate_summary(heading, MAX_SUMMARY_DESC_BYTES))
+}
+
+fn truncate_summary(text: &str, max_bytes: usize) -> String {
+    let normalized = normalize_one_line(text);
+    if normalized.len() <= max_bytes {
+        return normalized;
+    }
+    let budget = max_bytes.saturating_sub(3);
+    let cut = normalized.floor_char_boundary(budget);
+    format!("{}...", normalized[..cut].trim_end())
 }
 
 fn normalize_one_line(text: &str) -> String {
@@ -871,5 +1020,115 @@ mod tests {
         let reg2 = AgentRoleRegistry::load_in(&work_dir, &hac_home);
         assert!(reg2.get("evil").is_none());
         assert_eq!(reg2.list().len(), 4);
+    }
+
+    #[test]
+    fn summary_bounds_long_descriptions_and_hides_plain_body() {
+        let root = TestDir::new("summary_bounds");
+        let work_dir = root.path().join("project");
+        let hac_home = root.path().join("hac_home");
+        let proj_agents = work_dir.join(".happycode/agents");
+        fs::create_dir_all(&proj_agents).unwrap();
+        fs::create_dir_all(&hac_home).unwrap();
+
+        let single_paragraph_prompt =
+            "这是一段没有 frontmatter 也没有标题的单段系统提示词，包含内部规则细节与长约束，绝不能被完整倾倒进角色摘要索引之中。";
+        fs::write(proj_agents.join("plain.md"), single_paragraph_prompt).unwrap();
+
+        let long_desc = "超长描述".repeat(20);
+        fs::write(
+            proj_agents.join("verbose.md"),
+            format!("---\ndescription: \"{long_desc}\"\n---\n正文内容。\n"),
+        )
+        .unwrap();
+
+        let reg = AgentRoleRegistry::load_in(&work_dir, &hac_home);
+        let plain = reg.get("plain").unwrap();
+        assert_eq!(plain.description, "自定义角色 plain");
+        assert_eq!(plain.system_prompt, single_paragraph_prompt);
+
+        let verbose = reg.get("verbose").unwrap();
+        assert!(verbose.description.len() <= MAX_SUMMARY_DESC_BYTES);
+        assert!(verbose.description.ends_with("..."));
+
+        let summary = reg.summary_for_prompt();
+        assert!(summary.contains("- plain: 自定义角色 plain"));
+        assert!(!summary.contains("内部规则细节"));
+        assert!(summary.contains(&format!("- verbose: {}", verbose.description)));
+    }
+
+    #[test]
+    fn frontmatter_supports_block_scalars_and_tools_clear_override() {
+        let root = TestDir::new("block_and_tools");
+        let work_dir = root.path().join("project");
+        let hac_home = root.path().join("hac_home");
+        let user_agents = hac_home.join("agents");
+        let proj_agents = work_dir.join(".happycode/agents");
+        fs::create_dir_all(&user_agents).unwrap();
+        fs::create_dir_all(&proj_agents).unwrap();
+
+        // 用户级为自定义角色设置工具白名单，供项目级测试清空覆写
+        for name in ["clear-null", "clear-tilde", "clear-none", "clear-empty"] {
+            fs::write(
+                user_agents.join(format!("{name}.md")),
+                "---\ntools: [read_file, grep]\n---\n基础提示词。\n",
+            )
+            .unwrap();
+        }
+
+        // 折叠块标量 >- 与后续字段共存
+        fs::write(
+            proj_agents.join("folded.md"),
+            "---\ndescription: >-\n  第一行描述\n  第二行续接\nmodel: fast\nmax_steps: 12\n---\n折叠角色正文。\n",
+        )
+        .unwrap();
+
+        // 字面量块标量 | 与后续字段共存
+        fs::write(
+            proj_agents.join("literal.md"),
+            "---\ndescription: |\n  第一行\n  第二行\n\n  第三行\nisolation: read-only\ntools: []\n---\n字面量角色正文。\n",
+        )
+        .unwrap();
+
+        fs::write(
+            proj_agents.join("clear-null.md"),
+            "---\ntools: null\nmax_steps: 9\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_agents.join("clear-tilde.md"),
+            "---\ntools: ~\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_agents.join("clear-none.md"),
+            "---\ntools: none\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_agents.join("clear-empty.md"),
+            "---\ntools:\nmax_steps: 7\n---\n",
+        )
+        .unwrap();
+
+        let reg = AgentRoleRegistry::load_in(&work_dir, &hac_home);
+
+        let folded = reg.get("folded").unwrap();
+        assert_eq!(folded.description, "第一行描述 第二行续接");
+        assert_eq!(folded.model.as_deref(), Some("fast"));
+        assert_eq!(folded.max_steps, 12);
+
+        let literal = reg.get("literal").unwrap();
+        assert_eq!(literal.description, "第一行 第二行 第三行");
+        assert_eq!(literal.isolation, AgentIsolation::ReadOnly);
+        assert!(literal.read_only);
+        assert_eq!(literal.allowed_tools, Some(Vec::new()));
+
+        for name in ["clear-null", "clear-tilde", "clear-none", "clear-empty"] {
+            let role = reg.get(name).unwrap();
+            assert_eq!(role.allowed_tools, None, "{name} 应清空继承的工具白名单");
+        }
+        assert_eq!(reg.get("clear-null").unwrap().max_steps, 9);
+        assert_eq!(reg.get("clear-empty").unwrap().max_steps, 7);
     }
 }
