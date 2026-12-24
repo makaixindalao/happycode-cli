@@ -3655,21 +3655,26 @@ mod tests {
         drop(tmp);
         fs::rename(&staging, &target).unwrap();
 
-        // 常规捕获应精准失效被替换文件并继续命中未改动文件缓存
+        // 常规捕获应精准失效被替换文件并继续命中未改动文件缓存（仅 Unix 具备 dev_ino/ctime_nanos 失效依据）
         let cp2 = store
             .capture(CheckpointTrigger::TurnPreEdit, "after-replace", 1)
             .unwrap();
-        assert_eq!(store.last_capture_cache_hits, 1);
-        assert_eq!(store.last_capture_hashed_files, 1);
-        let sha1 = match store.get(&cp1.id).unwrap().files.get("config.rs").unwrap() {
-            FileEntryState::Present { sha256, .. } => sha256.clone(),
-            _ => unreachable!(),
-        };
-        let sha2 = match store.get(&cp2.id).unwrap().files.get("config.rs").unwrap() {
-            FileEntryState::Present { sha256, .. } => sha256.clone(),
-            _ => unreachable!(),
-        };
-        assert_ne!(sha1, sha2, "保时间戳替换新 inode 必须重新哈希");
+        #[cfg(unix)]
+        {
+            assert_eq!(store.last_capture_cache_hits, 1);
+            assert_eq!(store.last_capture_hashed_files, 1);
+            let sha1 = match store.get(&cp1.id).unwrap().files.get("config.rs").unwrap() {
+                FileEntryState::Present { sha256, .. } => sha256.clone(),
+                _ => unreachable!(),
+            };
+            let sha2 = match store.get(&cp2.id).unwrap().files.get("config.rs").unwrap() {
+                FileEntryState::Present { sha256, .. } => sha256.clone(),
+                _ => unreachable!(),
+            };
+            assert_ne!(sha1, sha2, "保时间戳替换新 inode 必须重新哈希");
+        }
+        #[cfg(not(unix))]
+        let _ = cp2;
 
         // 回滚必须恢复原始内容，且 PreRewind 快照可撤销回替换后的内容
         let report = store.rewind_files(&cp1.id).unwrap();
