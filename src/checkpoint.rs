@@ -383,6 +383,8 @@ pub struct CheckpointStore {
     after_pre_rewind_hook: Option<PostPreRewindHook>,
     #[cfg(test)]
     before_restore_hook: Option<BeforeRestoreHook>,
+    #[cfg(test)]
+    before_atomic_commit_hook: Option<BeforeRestoreHook>,
 }
 
 impl CheckpointStore {
@@ -436,6 +438,8 @@ impl CheckpointStore {
             after_pre_rewind_hook: None,
             #[cfg(test)]
             before_restore_hook: None,
+            #[cfg(test)]
+            before_atomic_commit_hook: None,
         })
     }
 
@@ -492,6 +496,14 @@ impl CheckpointStore {
         hook: impl FnMut(&Path, &str) + Send + 'static,
     ) {
         self.before_restore_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_atomic_commit_hook(
+        &mut self,
+        hook: impl FnMut(&Path, &str) + Send + 'static,
+    ) {
+        self.before_atomic_commit_hook = Some(Box::new(hook));
     }
 
     /// 将受管工作区文件精确回滚至目标快照，并在执行前自动创建 `PreRewind` 安全快照
@@ -614,7 +626,6 @@ impl CheckpointStore {
                 } => {
                     verify_file_matches_version(abs_path, expected_current)
                         .with_context(|| format!("回滚覆盖前检测到外部变更，已中止: {rel_key}"))?;
-                    *mutated = true;
                     let blob = self.blob_path(sha256);
                     atomic_replace_from_blob(
                         &blob,
@@ -623,6 +634,10 @@ impl CheckpointStore {
                         *len,
                         *executable,
                         Some(expected_current),
+                        #[cfg(test)]
+                        self.before_atomic_commit_hook
+                            .as_mut()
+                            .map(|h| (h, self.work_dir.as_path(), rel_key.as_str())),
                     )
                     .with_context(|| format!("恢复快照文件失败: {rel_key}"))?;
                 }
@@ -639,12 +654,12 @@ impl CheckpointStore {
                                 .with_context(|| format!("检查待恢复路径失败: {rel_key}"));
                         }
                     }
-                    *mutated = true;
                     let blob = self.blob_path(sha256);
                     atomic_create_from_blob(&blob, abs_path, sha256, *len, *executable)
                         .with_context(|| format!("恢复已删除快照文件失败: {rel_key}"))?;
                 }
             }
+            *mutated = true;
             self.stat_cache.remove(abs_path);
             restored_files.push(rel_key.clone());
         }
@@ -1907,6 +1922,7 @@ fn atomic_replace_from_blob(
     expected_len: u64,
     executable: bool,
     expected_current: Option<&FileVersion>,
+    #[cfg(test)] mut before_commit: Option<(&mut BeforeRestoreHook, &Path, &str)>,
 ) -> Result<()> {
     let parent = target_path.parent().context("恢复目标文件缺少父目录")?;
     fs::create_dir_all(parent)
@@ -1921,6 +1937,11 @@ fn atomic_replace_from_blob(
         target_mode,
         executable,
     )?;
+
+    #[cfg(test)]
+    if let Some((hook, work_dir, rel_key)) = before_commit.as_mut() {
+        hook(work_dir, rel_key);
+    }
 
     if let Some(expected) = expected_current
         && let Err(err) = verify_file_matches_version(target_path, expected)
