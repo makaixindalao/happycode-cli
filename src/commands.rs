@@ -74,7 +74,7 @@ pub enum Command {
     Memory,
     Mcp,
     Compact(String),
-    /// 修改运行时设置；`None` 表示查看
+    /// 修改运行时设置；`None` 表示打开设置面板
     Config(Option<ConfigSetting>),
     Commands,
     Sessions,
@@ -124,7 +124,8 @@ impl Command {
             "workflow" => Self::Workflow(owned),
             "fork" => Self::Fork(owned),
             "rewind" => Self::Rewind(owned),
-            "config" if args.is_empty() => Self::Config(None),
+            // 只写了设置项没写取值时，同样打开设置面板
+            "config" if matches!(args, "" | "send" | "recall") => Self::Config(None),
             "config" => {
                 let setting = args
                     .split_once(char::is_whitespace)
@@ -483,6 +484,9 @@ mod tests {
             assert!(Command::parse(wrong).is_err(), "{wrong}");
         }
         assert_eq!(command("/memory"), Some(Command::Memory));
+        for panel in ["/config", "/config ", "/config send", "/config recall"] {
+            assert_eq!(command(panel), Some(Command::Config(None)), "{panel}");
+        }
         assert_eq!(
             command("/config recall auto"),
             Some(Command::Config(Some(ConfigSetting::Recall(

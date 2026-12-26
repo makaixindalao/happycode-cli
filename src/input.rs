@@ -1910,11 +1910,46 @@ pub fn select_interactive(
     }
 }
 
+/// 设置面板的一行：一个设置项和它的全部取值
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingRow {
+    pub label: &'static str,
+    /// 每个取值的名称与说明
+    pub options: Vec<(&'static str, &'static str)>,
+    /// 当前取值在 `options` 中的位置
+    pub selected: usize,
+}
+
+/// 设置面板：`↑↓` 选设置项，`←→` / 空格 / 回车切换取值，`Esc` / `q` / `Ctrl+C` 关闭。
+/// 每次切换立即以（设置项, 取值）的位置调用 `on_change`，它返回的提醒显示在面板里
+pub fn edit_settings(
+    title: &str,
+    settings: Vec<SettingRow>,
+    use_color: bool,
+    on_change: impl FnMut(usize, usize) -> Option<String>,
+) -> io::Result<()> {
+    if settings.is_empty() || !supports_interactive_selector() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        edit_settings_unix(title, settings, use_color, on_change)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (title, use_color, on_change);
+        Ok(())
+    }
+}
+
 #[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectorKey {
     Up,
     Down,
+    /// 切到上一个 / 下一个取值，只在设置面板中有效
+    Prev,
+    Next,
     Confirm,
     Cancel,
     Other,
@@ -1939,8 +1974,77 @@ fn apply_selector_key(key: SelectorKey, selected: usize, count: usize) -> Select
         SelectorKey::Down => SelectorAction::Move((selected + 1) % count),
         SelectorKey::Confirm => SelectorAction::Confirm(selected),
         SelectorKey::Cancel => SelectorAction::Cancel,
-        SelectorKey::Other => SelectorAction::Ignore,
+        SelectorKey::Prev | SelectorKey::Next | SelectorKey::Other => SelectorAction::Ignore,
     }
+}
+
+#[cfg(any(unix, test))]
+impl SettingRow {
+    /// 切到下一个或上一个取值，首尾相接
+    fn switch(&mut self, forward: bool) {
+        let count = self.options.len();
+        if count > 0 {
+            let step = if forward { 1 } else { count - 1 };
+            self.selected = (self.selected + step) % count;
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+fn render_settings(
+    title: &str,
+    settings: &[SettingRow],
+    focus: usize,
+    warning: Option<&str>,
+    cols: usize,
+    use_color: bool,
+) -> Vec<String> {
+    let max_cols = cols.saturating_sub(1);
+    // 选中标记、间距与尖括号共占 8 列，其余分给名称和取值
+    let text_cols = max_cols.saturating_sub(8);
+    let label_cols = settings
+        .iter()
+        .map(|setting| setting.label.width())
+        .max()
+        .unwrap_or(0)
+        .min(text_cols / 2);
+    let value_cols = text_cols - label_cols;
+
+    let mut out = Vec::with_capacity(settings.len() + 3);
+    out.push(format!("  {}", paint(use_color, STRONG, &fit(title, max_cols.saturating_sub(2)))));
+    for (at, setting) in settings.iter().enumerate() {
+        let focused = at == focus;
+        let label = pad(&fit(setting.label, label_cols), label_cols);
+        // 尖括号按最长的取值固定位置，切换时只有里面的文字变化
+        let width = setting
+            .options
+            .iter()
+            .map(|(name, _)| name.width())
+            .max()
+            .unwrap_or(0)
+            .min(value_cols);
+        let name = setting.options.get(setting.selected).map_or("", |(name, _)| *name);
+        let name = fit(name, width);
+        let left = " ".repeat(width.saturating_sub(name.width()) / 2);
+        let value = pad(&format!("{left}{name}"), width);
+        out.push(if focused {
+            paint(use_color, ACCENT_STRONG, &format!("❯ {label}  < {value} >"))
+        } else {
+            format!("  {label}  < {value} >")
+        });
+    }
+
+    let summary = settings
+        .get(focus)
+        .and_then(|setting| setting.options.get(setting.selected))
+        .map_or("", |(_, summary)| *summary);
+    out.push(match warning {
+        Some(text) => paint(use_color, WARNING, &fit(&format!("  ! {text}"), max_cols)),
+        None => fit(&format!("  {summary}"), max_cols),
+    });
+    let hint = "  ↑↓ 选择 · ←→/空格/回车 切换 · Esc 关闭";
+    out.push(paint(use_color, MUTED, &fit(hint, max_cols)));
+    out
 }
 
 #[cfg(any(unix, test))]
@@ -2088,6 +2192,38 @@ fn select_interactive_unix(
 }
 
 #[cfg(unix)]
+fn edit_settings_unix(
+    title: &str,
+    mut settings: Vec<SettingRow>,
+    use_color: bool,
+    mut on_change: impl FnMut(usize, usize) -> Option<String>,
+) -> io::Result<()> {
+    let mut guard = SelectorGuard::enter()?;
+    let mut focus = 0usize;
+    let mut warning: Option<String> = None;
+    let mut pending = Vec::new();
+    loop {
+        let (cols, _) = crate::screen::terminal_size().unwrap_or((80, 24));
+        guard.draw(&render_settings(title, &settings, focus, warning.as_deref(), cols, use_color));
+        let forward = match read_selector_key(&mut pending)? {
+            SelectorKey::Next | SelectorKey::Confirm => true,
+            SelectorKey::Prev => false,
+            key => match apply_selector_key(key, focus, settings.len()) {
+                SelectorAction::Move(next) => {
+                    focus = next;
+                    warning = None;
+                    continue;
+                }
+                SelectorAction::Cancel => return Ok(()),
+                SelectorAction::Confirm(_) | SelectorAction::Ignore => continue,
+            },
+        };
+        settings[focus].switch(forward);
+        warning = on_change(focus, settings[focus].selected);
+    }
+}
+
+#[cfg(unix)]
 fn read_selector_key(pending: &mut Vec<u8>) -> io::Result<SelectorKey> {
     if pending.is_empty() && !read_stdin_chunk(pending, None)? {
         return Ok(SelectorKey::Cancel);
@@ -2100,6 +2236,8 @@ fn read_selector_key(pending: &mut Vec<u8>) -> io::Result<SelectorKey> {
             b'\r' | b'\n' => SelectorKey::Confirm,
             b'j' | b'J' | 0x0e => SelectorKey::Down,
             b'k' | b'K' | 0x10 => SelectorKey::Up,
+            b'h' | b'H' => SelectorKey::Prev,
+            b'l' | b'L' | b' ' => SelectorKey::Next,
             _ => SelectorKey::Other,
         });
     }
@@ -2122,6 +2260,8 @@ fn read_selector_key(pending: &mut Vec<u8>) -> io::Result<SelectorKey> {
             return Ok(match kind {
                 b'A' => SelectorKey::Up,
                 b'B' => SelectorKey::Down,
+                b'C' => SelectorKey::Next,
+                b'D' => SelectorKey::Prev,
                 _ => SelectorKey::Other,
             });
         }
@@ -3060,5 +3200,71 @@ mod tests {
         if !supports_interactive_selector() {
             assert_eq!(select_interactive("选择会话", &items, false).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn settings_panel_switches_values_in_place() {
+        let mut settings = vec![
+            SettingRow {
+                label: "运行时输入",
+                options: vec![("立刻发出", "马上看到"), ("排队", "稍后处理")],
+                selected: 0,
+            },
+            SettingRow {
+                label: "记忆召回",
+                options: vec![("自动", "语义筛选"), ("本地", "只按词匹配"), ("关闭", "不注入")],
+                selected: 2,
+            },
+        ];
+        let render = |settings: &[SettingRow], focus, cols| {
+            render_settings("设置", settings, focus, None, cols, false)
+        };
+        assert_eq!(
+            render(&settings, 0, 80),
+            [
+                "  设置",
+                "❯ 运行时输入  < 立刻发出 >",
+                "  记忆召回    < 关闭 >",
+                "  马上看到",
+                "  ↑↓ 选择 · ←→/空格/回车 切换 · Esc 关闭",
+            ]
+        );
+
+        // 只改选中的那一项，首尾相接
+        settings[1].switch(true);
+        assert_eq!((settings[0].selected, settings[1].selected), (0, 0));
+        settings[1].switch(false);
+        assert_eq!(settings[1].selected, 2);
+        settings[0].switch(false);
+        assert_eq!(settings[0].selected, 1);
+        // 尖括号不动，只换里面的文字
+        assert_eq!(render(&settings, 0, 80)[1], "❯ 运行时输入  <   排队   >");
+        assert_eq!(render(&settings, 0, 80)[3], "  稍后处理");
+        let warned = render_settings("设置", &settings, 0, Some("仅本次有效"), 80, false);
+        assert_eq!(warned[3], "  ! 仅本次有效");
+
+        // 任何宽度都不折行
+        for cols in 10..80 {
+            for row in render(&settings, 1, cols) {
+                assert!(row.width() < cols, "{cols}: {row}");
+            }
+        }
+
+        // 普通选择器不响应左右键
+        for key in [SelectorKey::Prev, SelectorKey::Next] {
+            assert_eq!(apply_selector_key(key, 1, 3), SelectorAction::Ignore);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selector_reads_switch_keys() {
+        let mut pending = b"\x1b[C\x1b[D\x1bOC lh\r".to_vec();
+        let mut keys = Vec::new();
+        while !pending.is_empty() {
+            keys.push(read_selector_key(&mut pending).unwrap());
+        }
+        use SelectorKey::{Confirm, Next, Prev};
+        assert_eq!(keys, [Next, Prev, Next, Next, Next, Prev, Confirm]);
     }
 }

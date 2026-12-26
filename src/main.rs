@@ -65,7 +65,10 @@ use crate::headless::{
 };
 use crate::hooks::HookRunner;
 use crate::inbox::{Inbox, SendMode};
-use crate::input::{FileIndex, InputBox, MenuItem, select_interactive, supports_interactive_selector};
+use crate::input::{
+    FileIndex, InputBox, MenuItem, SettingRow, edit_settings, select_interactive,
+    supports_interactive_selector,
+};
 use crate::llm::{LlmClient, ModelLimits, OpenAiClient, is_cancelled_error};
 use crate::mcp::McpManager;
 use crate::memory::{MemoryRecallMode, MemorySourceKind, MemoryStore};
@@ -412,7 +415,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             draft = Draft::returned(next);
         }
         let effort_options = effort_items(&models.known_efforts(), models.effort());
-        input_box.set_menu(menu_items(&commands, send_mode, recall_mode, &effort_options));
+        input_box.set_menu(menu_items(&commands, &effort_options));
 
         let mut status = StatusInfo {
             model: models.active().model.clone(),
@@ -742,52 +745,64 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         }
                     }
                 }
-                Command::Config(Some(ConfigSetting::Send(mode))) => {
-                    send_mode = mode;
-                    let label = send_mode.label();
-                    match config.save_send_mode(send_mode) {
+                Command::Config(Some(change)) => {
+                    let (what, saved) = apply_setting(
+                        change,
+                        &mut send_mode,
+                        &mut recall_mode,
+                        &mut agent,
+                        &mut config,
+                    );
+                    match saved {
                         Ok(path) => notice(
                             Notice::Done,
-                            &format!("运行时发送方式已设为{label}，已保存到 {}", shorten_home(&path)),
+                            &format!("{what}，已保存到 {}", shorten_home(&path)),
                         ),
-                        Err(err) => notice(
-                            Notice::Warn,
-                            &format!("运行时发送方式已设为{label}，仅本次有效：{err:#}"),
-                        ),
+                        Err(err) => notice(Notice::Warn, &format!("{what}，仅本次有效：{err:#}")),
                     }
                 }
-                Command::Config(Some(ConfigSetting::Recall(mode))) => {
-                    recall_mode = mode;
-                    agent.set_memory_recall_mode(recall_mode);
-                    let label = recall_mode.label();
-                    match config.save_memory_recall(recall_mode) {
-                        Ok(path) => notice(
-                            Notice::Done,
-                            &format!("记忆召回方式已设为{label}，已保存到 {}", shorten_home(&path)),
-                        ),
-                        Err(err) => notice(
-                            Notice::Warn,
-                            &format!("记忆召回方式已设为{label}，仅本次有效：{err:#}"),
-                        ),
+                Command::Config(None) if is_tty && input_box.can_show_menu() => {
+                    let before = (send_mode, recall_mode);
+                    let rows = setting_rows(send_mode, recall_mode);
+                    // 每项最近一次切换的结果，面板关闭后留在对话里
+                    let mut results: [Option<(Notice, String)>; 2] = [None, None];
+                    let closed = edit_settings("设置", rows, use_color, |row, option| {
+                        let change = setting_at(row, option)?;
+                        let (what, saved) = apply_setting(
+                            change,
+                            &mut send_mode,
+                            &mut recall_mode,
+                            &mut agent,
+                            &mut config,
+                        );
+                        let warning = saved.err().map(|err| format!("仅本次有效：{err:#}"));
+                        results[row] = Some(match &warning {
+                            Some(warning) => (Notice::Warn, format!("{what}，{warning}")),
+                            None => (Notice::Done, what),
+                        });
+                        warning
+                    });
+                    let changed = [before.0 != send_mode, before.1 != recall_mode];
+                    for ((kind, text), changed) in
+                        results.into_iter().zip(changed).filter_map(|(r, c)| Some((r?, c)))
+                    {
+                        // 切了一圈又回到原值的不必提
+                        if changed {
+                            notice(kind, &text);
+                        }
                     }
-                }
-                Command::Config(None) if draft.is_empty() && input_box.can_show_menu() => {
-                    // 直接打开选项菜单
-                    draft = Draft::from("/config ".to_string());
+                    if let Err(err) = closed {
+                        notice(Notice::Fail, &format!("设置面板异常：{err:#}"));
+                    }
                 }
                 Command::Config(None) => {
-                    ui::print_section(use_color, "运行时发送方式");
+                    ui::print_section(use_color, "设置");
                     let rows: Vec<_> = send_mode_items(send_mode)
                         .into_iter()
+                        .chain(recall_mode_items(recall_mode))
                         .map(|item| (item.command, item.summary))
                         .collect();
                     ui::print_rows(use_color, screen.cols(), &rows);
-                    ui::print_section(use_color, "跨会话记忆自动召回");
-                    let recall_rows: Vec<_> = recall_mode_items(recall_mode)
-                        .into_iter()
-                        .map(|item| (item.command, item.summary))
-                        .collect();
-                    ui::print_rows(use_color, screen.cols(), &recall_rows);
                     println!();
                 }
                 Command::Help => {
@@ -1606,6 +1621,57 @@ fn send_mode_items(current: SendMode) -> Vec<MenuItem> {
         .collect()
 }
 
+/// 设置面板的各行，顺序与 `setting_at` 一致
+fn setting_rows(send_mode: SendMode, recall_mode: MemoryRecallMode) -> Vec<SettingRow> {
+    vec![
+        SettingRow {
+            label: "运行时输入",
+            options: SendMode::ALL.map(|mode| (mode.label(), mode.summary())).to_vec(),
+            selected: SendMode::ALL.iter().position(|mode| *mode == send_mode).unwrap_or(0),
+        },
+        SettingRow {
+            label: "记忆召回",
+            options: MemoryRecallMode::ALL.map(|mode| (mode.label(), mode.summary())).to_vec(),
+            selected: MemoryRecallMode::ALL
+                .iter()
+                .position(|mode| *mode == recall_mode)
+                .unwrap_or(0),
+        },
+    ]
+}
+
+/// 设置面板第 `row` 行的第 `option` 个取值
+fn setting_at(row: usize, option: usize) -> Option<ConfigSetting> {
+    match row {
+        0 => SendMode::ALL.get(option).copied().map(ConfigSetting::Send),
+        1 => MemoryRecallMode::ALL.get(option).copied().map(ConfigSetting::Recall),
+        _ => None,
+    }
+}
+
+/// 让一项设置立即生效并写回配置文件，返回改动说明与写入结果；写不进去时本次仍然有效
+fn apply_setting(
+    change: ConfigSetting,
+    send_mode: &mut SendMode,
+    recall_mode: &mut MemoryRecallMode,
+    agent: &mut Agent<OpenAiClient>,
+    config: &mut Config,
+) -> (String, Result<PathBuf>) {
+    match change {
+        ConfigSetting::Send(mode) => {
+            *send_mode = mode;
+            let what = format!("运行时发送方式已设为{}", mode.label());
+            (what, config.save_send_mode(mode))
+        }
+        ConfigSetting::Recall(mode) => {
+            *recall_mode = mode;
+            agent.set_memory_recall_mode(mode);
+            let what = format!("记忆召回方式已设为{}", mode.label());
+            (what, config.save_memory_recall(mode))
+        }
+    }
+}
+
 fn format_memory_welcome(store: &MemoryStore) -> String {
     let base = shorten_home(store.primary_dir());
     let mut compat_kinds: Vec<&str> = Vec::new();
@@ -1647,7 +1713,7 @@ fn print_memory_overview(agent: &Agent<OpenAiClient>, use_color: bool, cols: usi
     ui::print_section(use_color, "项目记忆概览（按需动态召回，不预注入 System Prompt）");
     let mut meta_rows = vec![
         ("主目录".to_string(), format!("{}（可读写）", shorten_home(store.primary_dir()))),
-        ("召回策略".to_string(), format!("{recall_desc} · 用 /config recall 切换")),
+        ("召回策略".to_string(), format!("{recall_desc} · 用 /config 切换")),
     ];
     for loc in store.compat_locations() {
         let kind_label = match loc.kind {
@@ -1727,13 +1793,8 @@ fn recall_mode_items(current: MemoryRecallMode) -> Vec<MenuItem> {
 }
 
 /// `/` 菜单的候选：内置命令在前，自定义命令在后（与内置同名的不会被执行，故不列出），
-/// 最后是 `/effort` 与 `/config` 的选项
-fn menu_items(
-    commands: &CommandRegistry,
-    send_mode: SendMode,
-    recall_mode: MemoryRecallMode,
-    effort_options: &[MenuItem],
-) -> Vec<MenuItem> {
+/// 最后是 `/effort` 的选项；`/config` 有自己的设置面板，不在这里逐条列出
+fn menu_items(commands: &CommandRegistry, effort_options: &[MenuItem]) -> Vec<MenuItem> {
     let custom = commands
         .list()
         .into_iter()
@@ -1749,8 +1810,6 @@ fn menu_items(
             current: false,
         })
         .chain(effort_options.iter().cloned())
-        .chain(send_mode_items(send_mode))
-        .chain(recall_mode_items(recall_mode))
         .collect()
 }
 
@@ -3665,6 +3724,18 @@ mod tests {
         store
             .append(&[crate::session::SessionEntry::Message { message, ts: 0 }])
             .unwrap();
+    }
+
+    #[test]
+    fn settings_panel_rows_match_the_settings_they_change() {
+        for send in SendMode::ALL {
+            for recall in MemoryRecallMode::ALL {
+                let rows = setting_rows(send, recall);
+                assert_eq!(setting_at(0, rows[0].selected), Some(ConfigSetting::Send(send)));
+                assert_eq!(setting_at(1, rows[1].selected), Some(ConfigSetting::Recall(recall)));
+                assert_eq!(setting_at(rows.len(), 0), None);
+            }
+        }
     }
 
     #[test]
