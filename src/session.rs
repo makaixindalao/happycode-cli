@@ -120,6 +120,8 @@ pub struct SessionStore {
     damaged_lines: usize,
     /// 已落盘的结构变更版本（`Compaction` + `Rewind` 条数），由独占持锁的写入端直接维护
     structural_version: u64,
+    /// 会话创建时间戳（UTC Unix 秒），跨天恢复时用于保持 System Prompt 日期前缀稳定
+    created_at_secs: u64,
 }
 
 impl SessionStore {
@@ -135,11 +137,12 @@ impl SessionStore {
             .with_context(|| format!("创建会话目录失败: {}", base_dir.display()))?;
 
         let file_path = base_dir.join(format!("{session_id}.jsonl"));
+        let created_at_secs = now_unix_secs();
         let meta = SessionMeta {
             session_id: session_id.clone(),
             work_dir: work_dir.to_string_lossy().into_owned(),
             model: model.to_string(),
-            created_at_secs: now_unix_secs(),
+            created_at_secs,
         };
 
         let file = OpenOptions::new()
@@ -157,6 +160,7 @@ impl SessionStore {
             disk_len: 0,
             damaged_lines: 0,
             structural_version: 0,
+            created_at_secs,
         };
         store.append(&[SessionEntry::Meta(meta)])?;
         Ok(store)
@@ -243,6 +247,7 @@ impl SessionStore {
             disk_len: raw.len() as u64,
             damaged_lines: log.damaged,
             structural_version,
+            created_at_secs: meta.created_at_secs,
         };
         if log.needs_newline {
             store.write(b"\n")?;
@@ -253,6 +258,11 @@ impl SessionStore {
     /// 打开时跳过的损坏行数
     pub fn damaged_lines(&self) -> usize {
         self.damaged_lines
+    }
+
+    /// 会话创建时间戳（UTC Unix 秒），供跨天恢复保持 System Prompt 稳定
+    pub fn created_at_secs(&self) -> u64 {
+        self.created_at_secs
     }
 
     /// 当前会话已落盘的结构变更版本（`Compaction` + `Rewind` 条数）。

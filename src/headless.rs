@@ -77,6 +77,12 @@ fn cache_hit_pct(usage: &SessionUsageStats) -> Option<u64> {
     usage.cache_hit_rate().map(|r| (r * 100.0).round() as u64)
 }
 
+fn cache_read_write_ratio(usage: &SessionUsageStats) -> Option<f64> {
+    usage
+        .cache_read_write_ratio()
+        .map(|r| (r * 100.0).round() / 100.0)
+}
+
 fn status_label(ok: bool, cancelled: bool) -> &'static str {
     if ok {
         "ok"
@@ -300,6 +306,7 @@ impl<W: Write> StreamJsonEmitter<W> {
                     "context_window": context_window,
                     "session_usage": &self.usage,
                     "cache_hit_pct": cache_hit_pct(&self.usage),
+                    "cache_read_write_ratio": cache_read_write_ratio(&self.usage),
                 }));
             }
             AgentEvent::AutoPruned { .. }
@@ -341,6 +348,7 @@ impl<W: Write> StreamJsonEmitter<W> {
             "duration_ms": self.started.elapsed().as_millis() as u64,
             "usage": usage,
             "cache_hit_pct": cache_hit_pct(usage),
+            "cache_read_write_ratio": cache_read_write_ratio(usage),
             "error": error.map(sanitize_machine_text),
         }));
     }
@@ -576,6 +584,7 @@ impl JsonAccumulator {
             "retries": self.retries,
             "usage": self.usage,
             "cache_hit_pct": cache_hit_pct(&self.usage),
+            "cache_read_write_ratio": cache_read_write_ratio(&self.usage),
             "error": self.error,
         })
     }
@@ -704,6 +713,7 @@ mod tests {
             completion_tokens: 40,
             total_tokens: 140,
             cached_tokens: 60,
+            cache_write_tokens: 40,
         };
         emitter.on_event(AgentEvent::TurnUsage {
             usage: &usage,
@@ -800,6 +810,7 @@ mod tests {
             completion_tokens: 50,
             total_tokens: 250,
             cached_tokens: 100,
+            cache_write_tokens: 100,
         });
         acc.finish(true, false, &stats, None);
 

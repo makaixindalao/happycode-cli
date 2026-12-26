@@ -11,6 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::composer::{Composer, Draft};
 use crate::inbox::Inbox;
+use crate::menu::{MENU_MAX_ROWS, SharedMenu};
 use crate::status::{StatusInfo, render_status, rule};
 use crate::style::{
     ACCENT, ACCENT_STRONG, MUTED, PROMPT, RESET, WARNING, fit, format_elapsed, paint, strip_control,
@@ -22,7 +23,8 @@ pub const TICK: Duration = Duration::from_millis(100);
 pub const KEY_POLL: Duration = Duration::from_millis(20);
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-/// 底栏自上而下：动作行、上边线、输入行、下边线、状态栏；另给正文留出最小可视空间
+/// 底栏自上而下：动作行、上边线、输入行、下边线、状态栏；`/` 命令菜单打开时夹在后两者之间。
+/// 另给正文留出最小可视空间
 const FOOTER_ROWS: usize = 5;
 /// 动作行上方最多显示几行待处理的消息
 const MAX_PENDING_ROWS: usize = 3;
@@ -45,6 +47,7 @@ const PASTE_OFF: &str = "\x1b[?2004l";
 pub struct Screen {
     inner: Arc<Mutex<Inner>>,
     inbox: Inbox,
+    menu: SharedMenu,
     use_color: bool,
 }
 
@@ -101,6 +104,7 @@ impl Screen {
         Self {
             inner: Arc::default(),
             inbox: Inbox::default(),
+            menu: SharedMenu::default(),
             use_color,
         }
     }
@@ -108,6 +112,11 @@ impl Screen {
     /// 底栏所展示的收件箱
     pub fn inbox(&self) -> Inbox {
         self.inbox.clone()
+    }
+
+    /// 底栏里的 `/` 命令菜单，与空闲时的输入框共用
+    pub fn menu(&self) -> SharedMenu {
+        self.menu.clone()
     }
 
     /// 显示底栏，直到返回的守卫结束；终端过小或输出不是终端时不显示。
@@ -128,7 +137,7 @@ impl Screen {
             stage_progress: None,
             transient_progress: None,
             retry_countdown: None,
-            composer: Composer::new(draft),
+            composer: Composer::new(draft, self.menu()),
             inbox: self.inbox(),
             started: Instant::now(),
             frame: 0,
@@ -276,7 +285,7 @@ impl Screen {
         };
 
         let waiting = format!("{} 等待确认", paint(use_color, WARNING, "!"));
-        frame.push_str(&live.draw(cursor, &waiting, prompt, strip_control(prompt).width(), use_color));
+        frame.push_str(&live.draw(cursor, &waiting, prompt, strip_control(prompt).width(), &[], use_color));
         if live.parked.is_none() {
             frame.push_str(prompt);
         }
@@ -445,7 +454,11 @@ impl Live {
         let (text, at) = self.composer.draft().view(room);
         let activity = self.activity_row(use_color);
         let input = format!("{prompt}{text}");
-        self.draw(cursor, &activity, &input, PROMPT.width() + at, use_color)
+        // 菜单只用超出最小高度的部分，保证正文始终可见
+        let (cols, rows) = self.size;
+        let menu_rows = rows.saturating_sub(MIN_ROWS).min(MENU_MAX_ROWS);
+        let menu = self.composer.menu_rows(menu_rows, cols, use_color);
+        self.draw(cursor, &activity, &input, PROMPT.width() + at, &menu, use_color)
     }
 
     fn activity_row(&self, use_color: bool) -> String {
@@ -514,6 +527,7 @@ impl Live {
         activity: &str,
         input: &str,
         input_col: usize,
+        menu: &[String],
         use_color: bool,
     ) -> String {
         let (cols, rows) = self.size;
@@ -525,7 +539,10 @@ impl Live {
             return String::new();
         }
 
-        let pending = self.pending_rows((rows - fixed - 1).min(MAX_PENDING_ROWS), use_color);
+        // 菜单与状态栏分属两组，空一行隔开
+        let menu_block = if menu.is_empty() { 0 } else { menu.len() + 1 };
+        let pending_room = rows.saturating_sub(fixed + menu_block + 1);
+        let pending = self.pending_rows(pending_room.min(MAX_PENDING_ROWS), use_color);
         let line = rule(cols, use_color);
         let status = render_status(&self.status, cols.saturating_sub(1), use_color);
         let mut above = vec![String::new(); gap];
@@ -537,7 +554,7 @@ impl Live {
             out.push_str(RESET);
         }
         // 先用 IND 在下方腾出空间（必要时滚屏，列号不变），再回到原处逐行绘制
-        let below = above.len() + 3;
+        let below = above.len() + 3 + menu_block;
         out.push_str(&"\x1bD".repeat(below));
         out.push_str(&format!("\x1b[{below}A"));
         for row in &above {
@@ -545,8 +562,16 @@ impl Live {
             let erase = if *row == line { "" } else { ERASE_LINE_END };
             out.push_str(&format!("\r\n{row}{erase}"));
         }
+        out.push_str(&format!("\r\n{input}{ERASE_LINE_END}\r\n{line}"));
+        for row in menu {
+            out.push_str(&format!("\r\n{row}{ERASE_LINE_END}"));
+        }
+        if !menu.is_empty() {
+            out.push_str(&format!("\r\n{ERASE_LINE_END}"));
+        }
         out.push_str(&format!(
-            "\r\n{input}{ERASE_LINE_END}\r\n{line}\r\n{status}{ERASE_BELOW}\r\x1b[2A{}",
+            "\r\n{status}{ERASE_BELOW}\r\x1b[{}A{}",
+            2 + menu_block,
             move_right(input_col)
         ));
         self.parked = Some(Parked {
@@ -817,6 +842,7 @@ impl QuietTty {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::menu_with;
     use crate::permission::AgentMode;
     use crate::status::sample_status;
 
@@ -883,7 +909,7 @@ mod tests {
     #[test]
     fn footer_parks_the_cursor_in_the_input_row_and_can_return() {
         let mut live = live((60, 24));
-        let at_line_start = live.draw(&Cursor::default(), "动作", "❯ 输入", 6, false);
+        let at_line_start = live.draw(&Cursor::default(), "动作", "❯ 输入", 6, &[], false);
         let ind = "\x1bD".repeat(FOOTER_ROWS);
         assert!(at_line_start.starts_with(&format!("{ind}\x1b[5A\r\n动作")));
         // 动作在上边线之上，输入行夹在两条边线之间
@@ -903,7 +929,7 @@ mod tests {
             sgr: "\x1b[2m".to_string(),
             ..Cursor::default()
         };
-        let footer = live.draw(&mid_line, "动作", "❯ ", 2, false);
+        let footer = live.draw(&mid_line, "动作", "❯ ", 2, &[], false);
         assert!(footer.starts_with(&format!("\x1b[0m{ind}\x1bD\x1b[6A\r\n\x1b[K\r\n动作")));
         let parked = live.parked.take().unwrap();
         assert_eq!(parked.return_to(&mid_line, 60), "\r\x1b[4A\x1b[3C\x1b[2m");
@@ -918,7 +944,7 @@ mod tests {
             live.pending_rows(3, false),
             ["  ↳ 顺便更新 README · 待送达", "  ↳ /compact · 排队中 · ↑ 撤回"]
         );
-        live.draw(&Cursor::default(), "动作", "❯ ", 2, false);
+        live.draw(&Cursor::default(), "动作", "❯ ", 2, &[], false);
         assert_eq!(live.parked.as_ref().unwrap().above.len(), 4);
 
         live.inbox.push("三".into(), None);
@@ -936,8 +962,39 @@ mod tests {
             assert!(live.pending_rows(3, false)[0].width() < cols, "{cols}");
         }
         let mut tiny = live((80, 5));
-        assert!(tiny.draw(&Cursor::default(), "", "", 0, false).is_empty());
+        assert!(tiny.draw(&Cursor::default(), "", "", 0, &[], false).is_empty());
         assert_eq!(tiny.parked, None);
+    }
+
+    #[test]
+    fn slash_menu_opens_below_the_input_and_always_fits() {
+        for rows in MIN_ROWS..30 {
+            for col in [0, 3] {
+                let mut live = live((60, rows));
+                live.composer = Composer::new(Draft::from("/".to_string()), SharedMenu::new(menu_with(0)));
+                for text in ["一", "二", "三", "四"] {
+                    live.inbox.push(text.into(), None);
+                }
+                let cursor = Cursor { col, ..Cursor::default() };
+                let out = live.draw_running(&cursor, false);
+                let shown: Vec<&str> = out.split("\r\n").skip(1).collect();
+                // 整个底栏加上正文末行不超过一屏，否则光标回不到正文末尾
+                assert!(shown.len() < rows, "{rows}: {}", shown.len());
+
+                let input = shown.iter().position(|row| row.starts_with("❯ /\x1b[K")).unwrap();
+                let below = shown.len() - 1 - input;
+                assert!(out.ends_with(&format!("\r\x1b[{below}A\x1b[3C")), "{rows}");
+                assert_eq!(live.parked.as_ref().unwrap().above.len(), input);
+
+                let menu_rows = (rows - MIN_ROWS).min(5);
+                let menu_block = if menu_rows == 0 { 0 } else { menu_rows + 1 };
+                assert_eq!(below, 2 + menu_block, "{rows}");
+                if menu_rows > 0 {
+                    assert!(shown[input + 2].starts_with("❯ /help"), "{rows}");
+                    assert_eq!(shown[shown.len() - 2], ERASE_LINE_END);
+                }
+            }
+        }
     }
 
     #[test]
@@ -970,7 +1027,7 @@ mod tests {
             let mut l = live((cols, 24));
             l.status.cache_hit_pct = Some(85);
             l.status.active_progress = Some("重试 2/5 (1.5s) · 子代理 3/4".into());
-            let out = l.draw(&Cursor::default(), "动作", "❯ ", 2, false);
+            let out = l.draw(&Cursor::default(), "动作", "❯ ", 2, &[], false);
             let rows: Vec<&str> = out.split("\r\n").skip(1).collect();
             let status_row = rows[4]
                 .split('\r')

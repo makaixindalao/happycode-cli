@@ -550,8 +550,24 @@ pub struct Usage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub total_tokens: u64,
+    /// 命中 Prompt Cache 的输入 token 数（缓存读）
     #[serde(default)]
     pub cached_tokens: u64,
+    /// 服务端显式上报的缓存写入 / 未命中输入 token 数（如 DeepSeek `prompt_cache_miss_tokens` 或 Anthropic `cache_creation_input_tokens`）
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+}
+
+impl Usage {
+    /// 本次请求未命中缓存的输入 token 数（缓存写 / 冷输入）：
+    /// 优先采用服务端显式上报值，未上报时退回 `prompt_tokens - cached_tokens`
+    pub fn effective_cache_write_tokens(&self) -> u64 {
+        if self.cache_write_tokens > 0 {
+            self.cache_write_tokens
+        } else {
+            self.prompt_tokens.saturating_sub(self.cached_tokens)
+        }
+    }
 }
 
 /// 会话级累计 Token 用量与 Prompt Cache 命中统计
@@ -562,6 +578,8 @@ pub struct SessionUsageStats {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 impl SessionUsageStats {
@@ -573,6 +591,9 @@ impl SessionUsageStats {
             .saturating_add(usage.completion_tokens);
         self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(usage.cached_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(usage.effective_cache_write_tokens());
     }
 
     pub fn cache_hit_rate(&self) -> Option<f64> {
@@ -580,6 +601,15 @@ impl SessionUsageStats {
             None
         } else {
             Some((self.cached_tokens as f64 / self.prompt_tokens as f64).clamp(0.0, 1.0))
+        }
+    }
+
+    /// 累计缓存读/写比（`cached_tokens / cache_write_tokens`）；无写入量时返回 `None`
+    pub fn cache_read_write_ratio(&self) -> Option<f64> {
+        if self.cache_write_tokens == 0 {
+            None
+        } else {
+            Some(self.cached_tokens as f64 / self.cache_write_tokens as f64)
         }
     }
 }
@@ -685,6 +715,20 @@ pub trait LlmClient {
     ) -> Result<ChatOutcome> {
         let _ = target;
         self.chat_once(session_id, messages, cancel).await
+    }
+
+    /// 复用当前对话热前缀与静态工具清单的一次性请求（用于上下文压缩摘要，吃满 KV Cache）。
+    /// 默认回退至 `chat_once(fallback_messages)`，兼容离线测试桩。
+    async fn chat_once_with_prefix(
+        &self,
+        session_id: &str,
+        prefix_messages: &[Message],
+        tools: &[ToolDefinition],
+        fallback_messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> Result<ChatOutcome> {
+        let _ = (prefix_messages, tools);
+        self.chat_once(session_id, fallback_messages, cancel).await
     }
 
     /// 运行时热切换底层模型、接口地址或 API Key（默认空实现，便于测试桩忽略）
@@ -801,6 +845,17 @@ fn derive_models_url(endpoint: &str) -> String {
     }
 }
 
+/// 仅对 OpenAI 官方域名携带 `prompt_cache_key` 提升路由粘性，避免严格第三方网关因未知字段报 400
+fn supports_prompt_cache_key(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    url.host_str().is_some_and(|host| {
+        host.strip_suffix("openai.com")
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+}
+
 fn slice_is_empty<T>(slice: &[T]) -> bool {
     slice.is_empty()
 }
@@ -824,9 +879,13 @@ struct ChatRequest<'a> {
     stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
 }
 
-/// 兼容 OpenAI / OpenCode Go (`prompt_tokens_details.cached_tokens`) 与 DeepSeek (`prompt_cache_hit_tokens`)
+/// 兼容 OpenAI / OpenCode Go (`prompt_tokens_details.cached_tokens`)、DeepSeek
+/// (`prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`) 与 Anthropic / OpenRouter
+/// (`cache_read_input_tokens` / `cache_creation_input_tokens`)
 #[derive(Debug, Deserialize)]
 struct RawUsage {
     #[serde(default)]
@@ -839,12 +898,22 @@ struct RawUsage {
     prompt_tokens_details: Option<RawPromptTokensDetails>,
     #[serde(default)]
     prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default)]
+    prompt_cache_miss_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawPromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_tokens: Option<u64>,
 }
 
 impl RawUsage {
@@ -854,6 +923,9 @@ impl RawUsage {
             || self.total_tokens.is_some()
             || self.prompt_tokens_details.is_some()
             || self.prompt_cache_hit_tokens.is_some()
+            || self.prompt_cache_miss_tokens.is_some()
+            || self.cache_read_input_tokens.is_some()
+            || self.cache_creation_input_tokens.is_some()
     }
 }
 
@@ -864,15 +936,23 @@ impl From<RawUsage> for Usage {
         let total_tokens = raw
             .total_tokens
             .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
-        let detail_cached = raw.prompt_tokens_details.and_then(|d| d.cached_tokens);
+        let details = raw.prompt_tokens_details.as_ref();
+        let detail_cached = details.and_then(|d| d.cached_tokens).unwrap_or(0);
         let cached_tokens = detail_cached
-            .unwrap_or(0)
-            .max(raw.prompt_cache_hit_tokens.unwrap_or(0));
+            .max(raw.prompt_cache_hit_tokens.unwrap_or(0))
+            .max(raw.cache_read_input_tokens.unwrap_or(0));
+        let detail_write = details
+            .and_then(|d| d.cache_write_tokens.or(d.cache_creation_tokens))
+            .unwrap_or(0);
+        let cache_write_tokens = detail_write
+            .max(raw.cache_creation_input_tokens.unwrap_or(0))
+            .max(raw.prompt_cache_miss_tokens.unwrap_or(0));
         Self {
             prompt_tokens,
             completion_tokens,
             total_tokens,
             cached_tokens,
+            cache_write_tokens,
         }
     }
 }
@@ -1178,6 +1258,7 @@ fn log_chat_outcome(
         completion_tokens = usage.map(|u| u.completion_tokens),
         total_tokens = usage.map(|u| u.total_tokens),
         cached_tokens = usage.map(|u| u.cached_tokens),
+        cache_write_tokens = usage.map(Usage::effective_cache_write_tokens),
         "LLM 请求完成"
     );
 }
@@ -1500,6 +1581,9 @@ impl OpenAiClient {
             "发起 LLM 流式请求"
         );
 
+        let prompt_cache_key = (!session_id.is_empty()
+            && supports_prompt_cache_key(&target.endpoint))
+        .then_some(session_id);
         let payload = ChatRequest {
             model: &target.model,
             messages,
@@ -1509,6 +1593,7 @@ impl OpenAiClient {
                 include_usage: true,
             },
             reasoning_effort: target.reasoning_effort.as_deref(),
+            prompt_cache_key,
         };
 
         let response = self
@@ -1784,6 +1869,72 @@ impl LlmClient for OpenAiClient {
         .await
     }
 
+    async fn chat_once_with_prefix(
+        &self,
+        session_id: &str,
+        prefix_messages: &[Message],
+        tools: &[ToolDefinition],
+        fallback_messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> Result<ChatOutcome> {
+        let current = self.active_target();
+        let mut ignore_retry = |_notice: RetryNotice<'_>| {};
+        let res = self
+            .run_with_retry(
+                "chat_once_prefix",
+                session_id,
+                &current,
+                cancel,
+                &mut ignore_retry,
+                async || {
+                    self.chat_stream_target_once(
+                        session_id,
+                        &current,
+                        prefix_messages,
+                        tools,
+                        cancel,
+                        &mut |_| {},
+                    )
+                    .await
+                },
+            )
+            .await;
+
+        match res {
+            Ok(outcome)
+                if outcome.message.tool_calls.is_none()
+                    && outcome.cut.is_none()
+                    && outcome
+                        .message
+                        .content
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()) =>
+            {
+                Ok(outcome)
+            }
+            Err(err) if is_cancelled_error(&err) || cancel.is_cancelled() => Err(err),
+            Ok(outcome) => {
+                tracing::warn!(
+                    session_id,
+                    model = %current.model,
+                    has_tool_calls = outcome.message.tool_calls.is_some(),
+                    cut = ?outcome.cut,
+                    "前缀复用摘要返回了工具调用、截断或空正文，回退至独立摘要请求"
+                );
+                self.chat_once(session_id, fallback_messages, cancel).await
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id,
+                    model = %current.model,
+                    error = %err,
+                    "前缀复用摘要请求失败，回退至独立摘要请求"
+                );
+                self.chat_once(session_id, fallback_messages, cancel).await
+            }
+        }
+    }
+
     fn switch_target(&self, target: LlmTarget) {
         let model = target.model.clone();
         let endpoint = target.endpoint.clone();
@@ -1934,6 +2085,7 @@ mod tests {
                 completion_tokens: 85,
                 total_tokens: 1285,
                 cached_tokens: 900,
+                cache_write_tokens: 0,
             })
         );
     }
@@ -1969,6 +2121,7 @@ mod tests {
                 completion_tokens: 64,
                 total_tokens: 2112,
                 cached_tokens: 1536,
+                cache_write_tokens: 512,
             })
         );
 
@@ -1989,13 +2142,14 @@ mod tests {
                 completion_tokens: 20,
                 total_tokens: 520,
                 cached_tokens: 384,
+                cache_write_tokens: 0,
             })
         );
     }
 
     #[test]
     fn chat_request_carries_reasoning_effort_only_when_configured() {
-        let payload = |reasoning_effort| {
+        let payload = |reasoning_effort, prompt_cache_key| {
             serde_json::to_value(ChatRequest {
                 model: "m1",
                 messages: &[],
@@ -2003,11 +2157,14 @@ mod tests {
                 stream: false,
                 stream_options: StreamOptions { include_usage: true },
                 reasoning_effort,
+                prompt_cache_key,
             })
             .unwrap()
         };
-        assert_eq!(payload(Some("high"))["reasoning_effort"], "high");
-        assert!(payload(None).get("reasoning_effort").is_none());
+        assert_eq!(payload(Some("high"), None)["reasoning_effort"], "high");
+        assert!(payload(None, None).get("reasoning_effort").is_none());
+        assert_eq!(payload(None, Some("sess-1"))["prompt_cache_key"], "sess-1");
+        assert!(payload(None, None).get("prompt_cache_key").is_none());
     }
 
     /// 启动只应答一次请求的本地 HTTP 服务，返回 base_url 与收到的请求头
@@ -3097,6 +3254,7 @@ mod tests {
             completion_tokens: 10,
             total_tokens: 10,
             cached_tokens: 0,
+            cache_write_tokens: 0,
         });
         assert_eq!(stats.requests, 1);
         assert_eq!(stats.cache_hit_rate(), None);
@@ -3106,12 +3264,14 @@ mod tests {
             completion_tokens: 200,
             total_tokens: 1200,
             cached_tokens: 600,
+            cache_write_tokens: 400,
         });
         stats.record(&Usage {
             prompt_tokens: 3000,
             completion_tokens: 400,
             total_tokens: 3400,
             cached_tokens: 2400,
+            cache_write_tokens: 0,
         });
         assert_eq!(
             stats,
@@ -3121,10 +3281,13 @@ mod tests {
                 completion_tokens: 610,
                 total_tokens: 4610,
                 cached_tokens: 3000,
+                cache_write_tokens: 1000,
             }
         );
         let rate = stats.cache_hit_rate().unwrap();
         assert!((rate - 0.75).abs() < 1e-9);
+        let rw_ratio = stats.cache_read_write_ratio().unwrap();
+        assert!((rw_ratio - 3.0).abs() < 1e-9);
 
         // 异常网关上报 cached > prompt 时钳制到 1.0
         let mut clamped = SessionUsageStats::default();
@@ -3133,8 +3296,10 @@ mod tests {
             completion_tokens: 10,
             total_tokens: 110,
             cached_tokens: 250,
+            cache_write_tokens: 0,
         });
         assert_eq!(clamped.cache_hit_rate(), Some(1.0));
+        assert_eq!(clamped.cache_read_write_ratio(), None);
     }
 
     fn json_chat_response(content: &str) -> MockHttpAction {
@@ -3314,5 +3479,132 @@ mod tests {
             .unwrap_err();
         assert!(is_context_length_exceeded(&err), "实际错误: {err:#}");
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parses_anthropic_cache_read_write_usage_and_prompt_cache_key_gating() {
+        let body = r#"{
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 5000,
+                "completion_tokens": 100,
+                "total_tokens": 5100,
+                "cache_read_input_tokens": 4200,
+                "cache_creation_input_tokens": 800
+            }
+        }"#;
+        let outcome = parse_chat_response(body).unwrap();
+        let usage = outcome.usage.unwrap();
+        assert_eq!(usage.cached_tokens, 4200);
+        assert_eq!(usage.cache_write_tokens, 800);
+        assert_eq!(usage.effective_cache_write_tokens(), 800);
+
+        let mut stats = SessionUsageStats::default();
+        stats.record(&usage);
+        assert!((stats.cache_hit_rate().unwrap() - 0.84).abs() < 1e-9);
+        assert!((stats.cache_read_write_ratio().unwrap() - 5.25).abs() < 1e-9);
+
+        // prompt_cache_key 仅对 OpenAI 官方域名生效，避免非 OpenAI 网关因未知字段报错
+        assert!(supports_prompt_cache_key("https://api.openai.com/v1/chat/completions"));
+        assert!(supports_prompt_cache_key("https://openai.com/v1/chat/completions"));
+        assert!(!supports_prompt_cache_key("https://api.deepseek.com/v1/chat/completions"));
+        assert!(!supports_prompt_cache_key("https://opencode.ai/inference/go/openai/v1/chat/completions"));
+        assert!(!supports_prompt_cache_key("https://evil-openai.com/v1/chat/completions"));
+    }
+
+    #[tokio::test]
+    async fn chat_once_with_prefix_reuses_hot_prefix_and_falls_back_on_tool_call_or_overflow() {
+        let cancel = CancellationToken::new();
+        let tools = vec![ToolDefinition::function(
+            "read_file",
+            "读取文件",
+            serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        )];
+        let prefix_msgs = vec![
+            Message::system("static system"),
+            Message::user("old question"),
+            Message::assistant("old answer"),
+            Message::user("summarize without tools"),
+        ];
+        let fallback_msgs = vec![
+            Message::system("fallback summary system"),
+            Message::user("serialized transcript"),
+        ];
+
+        // 1) 正常路径：携带热前缀、冻结工具清单与当前 reasoning_effort，仅 1 次请求完成
+        let (base_url, server) = serve_sequence(vec![json_chat_response("## 1. 目标\n已完成")]);
+        let client = OpenAiClient::new(LlmTarget {
+            endpoint: format!("{base_url}/chat/completions"),
+            api_key: "sk-test".into(),
+            model: "deepseek-chat".into(),
+            reasoning_effort: Some("high".into()),
+        })
+        .unwrap()
+        .with_retry_policy(fast_retry_policy(2));
+        let outcome = client
+            .chat_once_with_prefix("sess-prefix-ok", &prefix_msgs, &tools, &fallback_msgs, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("## 1. 目标\n已完成"));
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains("static system"));
+        assert!(reqs[0].contains("read_file"));
+        assert!(reqs[0].contains(r#""reasoning_effort":"high""#));
+
+        // 2) 若模型误返回 tool_calls，自动回退至独立无工具摘要请求
+        let tool_call_body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        let (base_url, server) = serve_sequence(vec![
+            MockHttpAction::Full {
+                status: "200 OK",
+                headers: vec![("Content-Type", "application/json")],
+                body: tool_call_body,
+            },
+            json_chat_response("## 1. 目标\n回退摘要"),
+        ]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(2));
+        let outcome = client
+            .chat_once_with_prefix("sess-prefix-tool-fb", &prefix_msgs, &tools, &fallback_msgs, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("## 1. 目标\n回退摘要"));
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].contains("static system"));
+        assert!(reqs[1].contains("fallback summary system"));
+        assert!(!reqs[1].contains("read_file"));
+
+        // 3) 若热前缀请求触发上下文超限，自动回退至独立压缩摘要请求
+        let (base_url, server) = serve_sequence(vec![
+            MockHttpAction::Full {
+                status: "400 Bad Request",
+                headers: vec![("Content-Type", "application/json")],
+                body: r#"{"error":{"code":"context_length_exceeded","message":"prompt too long"}}"#
+                    .to_string(),
+            },
+            json_chat_response("## 1. 目标\n超限回退摘要"),
+        ]);
+        let client = client_for(base_url).with_retry_policy(fast_retry_policy(2));
+        let outcome = client
+            .chat_once_with_prefix("sess-prefix-ctx-fb", &prefix_msgs, &tools, &fallback_msgs, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("## 1. 目标\n超限回退摘要"));
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].contains("serialized transcript"));
     }
 }

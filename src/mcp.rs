@@ -21,7 +21,8 @@ use crate::llm::ToolDefinition;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
-const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+/// 优雅关闭等待上限（留足余量应对 macOS 定时器合并与 Node/Python MCP 服务清理延迟，避免过早升级 SIGKILL）
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LIST_PAGES: usize = 32;
@@ -2488,6 +2489,7 @@ state_dir = sys.argv[1]
 pids_file = os.path.join(state_dir, "pids")
 events_file = os.path.join(state_dir, "events")
 exiting_file = os.path.join(state_dir, "exiting")
+release_file = os.path.join(state_dir, "release_exit")
 
 def log_event(text):
     with open(events_file, "a", encoding="utf-8") as f:
@@ -2497,7 +2499,9 @@ def finish():
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     with open(exiting_file, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
-    time.sleep(0.08)
+    deadline = time.monotonic() + 0.4
+    while not os.path.exists(release_file) and time.monotonic() < deadline:
+        time.sleep(0.005)
     log_event(f"exit:{os.getpid()}")
     os._exit(0)
 
@@ -2552,6 +2556,24 @@ finish()
         }
         let list_task =
             tokio::spawn(async move { mgr_call.list_tools("mock", &CancellationToken::new()).await });
+        // 让并发的 list_tools 充分运行到槽位锁竞争点，核验旧进程未退出前未拉起新进程
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mid_events: Vec<String> = fs::read_to_string(tmp.path().join("events"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            mid_events.len(),
+            1,
+            "旧进程仍在退出阶段，list_tools 必须被槽位锁阻塞而不得拉起新进程: {mid_events:?}"
+        );
+
+        // 放行旧进程完成退出，确保在 GRACEFUL_SHUTDOWN_TIMEOUT 内优雅退出并释放槽位锁
+        fs::write(tmp.path().join("release_exit"), "go").unwrap();
 
         assert_eq!(reap_task.await.unwrap(), 1);
         list_task.await.unwrap().unwrap();
@@ -2568,6 +2590,16 @@ finish()
             "旧进程退出前不应启动新进程: {events:?}"
         );
         assert!(events[2].starts_with("start:"), "事件顺序异常: {events:?}");
+        assert_eq!(
+            events[0].strip_prefix("start:"),
+            events[1].strip_prefix("exit:"),
+            "exit 事件应属于首个旧进程: {events:?}"
+        );
+        assert_ne!(
+            events[0].strip_prefix("start:"),
+            events[2].strip_prefix("start:"),
+            "重启后应拉起新进程: {events:?}"
+        );
 
         mgr.shutdown_all().await;
     }

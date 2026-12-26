@@ -1139,17 +1139,38 @@ impl StreamRenderer {
                 format_tokens(self.turn_usage.prompt_tokens),
                 format_tokens(self.turn_usage.completion_tokens)
             ));
-            if let Some(hit) = stats.cache_hit_rate() {
+            let cache_source = if self.turn_usage.prompt_tokens > 0 {
+                &self.turn_usage
+            } else {
+                stats
+            };
+            if let Some(hit) = cache_source.cache_hit_rate() {
                 let pct = (hit * 100.0).round() as u64;
-                if stats.cached_tokens > 0 {
-                    parts.push(format!(
-                        "缓存 {} ({pct}%)",
-                        format_tokens(stats.cached_tokens)
-                    ));
+                if cache_source.cached_tokens > 0 || cache_source.cache_write_tokens > 0 {
+                    let detail = match cache_source.cache_read_write_ratio() {
+                        Some(ratio) if cache_source.cached_tokens > 0 => format!(
+                            "读{}/写{} · {ratio:.1}x",
+                            format_tokens(cache_source.cached_tokens),
+                            format_tokens(cache_source.cache_write_tokens),
+                        ),
+                        _ => format!(
+                            "读{}/写{}",
+                            format_tokens(cache_source.cached_tokens),
+                            format_tokens(cache_source.cache_write_tokens),
+                        ),
+                    };
+                    parts.push(format!("缓存 {pct}% ({detail})"));
                 }
             }
             if stats.requests > self.turn_usage.requests {
-                parts.push(format!("累计 {}", format_tokens(stats.total_tokens)));
+                let session_suffix = stats
+                    .cache_hit_rate()
+                    .map(|r| format!(" · 会话缓存 {}%", (r * 100.0).round() as u64))
+                    .unwrap_or_default();
+                parts.push(format!(
+                    "累计 {}{session_suffix}",
+                    format_tokens(stats.total_tokens)
+                ));
             }
         }
         let summary = format!("  {}", paint(self.use_color, MUTED, &parts.join(" · ")));
@@ -1626,11 +1647,13 @@ mod tests {
                 completion_tokens: 20,
                 total_tokens: 120,
                 cached_tokens: 50,
+                cache_write_tokens: 50,
             },
             1000,
         );
         assert_eq!(renderer.turn_usage.requests, 1);
         assert_eq!(renderer.turn_usage.cache_hit_rate(), Some(0.5));
+        assert_eq!(renderer.turn_usage.cache_read_write_ratio(), Some(1.0));
         let _ = screen;
     }
 }

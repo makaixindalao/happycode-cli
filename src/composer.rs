@@ -4,13 +4,14 @@
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::inbox::Inbox;
+use crate::menu::{Menu, SharedMenu};
 
 /// 尚未发出的输入与光标位置（字节偏移，始终落在字符边界上）
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     text: String,
     at: usize,
-    /// 已经提交过、又放回来等待确认的内容：直接回车应当原样发出
+    /// 已经提交过、又放回来等待确认的内容：没有改动时直接回车应当原样发出
     resubmit: bool,
 }
 
@@ -84,6 +85,7 @@ impl Draft {
     fn insert(&mut self, ch: char) {
         self.text.insert(self.at, ch);
         self.at += ch.len_utf8();
+        self.resubmit = false;
     }
 
     /// 左侧相邻字符的起点；组合符号等零宽字符与其基字符视为一体
@@ -122,6 +124,7 @@ impl Draft {
     fn remove(&mut self, from: usize, to: usize) {
         self.text.replace_range(from..to, "");
         self.at = from;
+        self.resubmit &= from == to;
     }
 }
 
@@ -145,12 +148,14 @@ pub struct Composer {
     /// 尚未凑成完整按键的字节
     partial: Vec<u8>,
     pasting: bool,
+    menu: SharedMenu,
 }
 
 impl Composer {
-    pub fn new(draft: Draft) -> Self {
+    pub fn new(draft: Draft, menu: SharedMenu) -> Self {
         Self {
             draft,
+            menu,
             ..Self::default()
         }
     }
@@ -169,6 +174,40 @@ impl Composer {
         }
     }
 
+    /// 按屏幕能给出的行数刷新 `/` 命令菜单，返回要画的各行；没有打开时为空
+    pub fn menu_rows(&self, max_rows: usize, cols: usize, use_color: bool) -> Vec<String> {
+        let mut menu = self.menu.lock();
+        menu.max_rows = max_rows;
+        sync_menu(&mut menu, &self.draft);
+        menu.render(cols, use_color)
+    }
+
+    /// 菜单打开时，↑↓ 选择、Tab 补全、回车发出选中的命令；返回按键是否已由菜单处理
+    fn menu_key(&mut self, key: Key, submit: &mut impl FnMut(String)) -> bool {
+        if !matches!(key, Key::Up | Key::Down | Key::Tab | Key::Enter) {
+            return false;
+        }
+        let mut menu = self.menu.lock();
+        // 一次读到多个按键时，前面的按键可能刚改过草稿
+        sync_menu(&mut menu, &self.draft);
+        let Some(command) = menu.current(&self.draft.text).map(|item| item.command.clone()) else {
+            return false;
+        };
+        match key {
+            Key::Up | Key::Down => menu.step(key == Key::Down),
+            Key::Enter => {
+                drop(menu);
+                self.draft = Draft::default();
+                submit(command);
+            }
+            _ if self.draft.at == self.draft.text.len() => {
+                self.draft = Draft::from(format!("{command} "));
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// 处理一批按键；回车时把整行交给 `submit`，空行按 ↑ 时从收件箱撤回最近一条
     pub fn feed(&mut self, input: &[u8], inbox: &Inbox, submit: &mut impl FnMut(String)) {
         self.partial.extend_from_slice(input);
@@ -184,6 +223,9 @@ impl Composer {
                 }
                 continue;
             }
+            if self.menu_key(key, submit) {
+                continue;
+            }
             let draft = &mut self.draft;
             let (at, end) = (draft.at, draft.text.len());
             match key {
@@ -196,7 +238,7 @@ impl Composer {
                 }
                 Key::Up if draft.is_empty() => {
                     if let Some(text) = inbox.pop_back() {
-                        *draft = Draft::from(text);
+                        *draft = Draft::returned(text);
                     }
                 }
                 Key::Left => draft.at = draft.prev(),
@@ -211,7 +253,7 @@ impl Composer {
                 Key::KillToStart => draft.remove(0, at),
                 Key::KillToEnd => draft.remove(at, end),
                 Key::PasteStart => self.pasting = true,
-                Key::PasteEnd | Key::Up | Key::Other => {}
+                Key::PasteEnd | Key::Up | Key::Down | Key::Tab | Key::Other => {}
             }
         }
         self.partial.drain(..used);
@@ -225,12 +267,19 @@ impl Composer {
     }
 }
 
+fn sync_menu(menu: &mut Menu, draft: &Draft) {
+    menu.resubmit = draft.resubmit.then(|| draft.text.clone());
+    menu.update(&draft.text, false);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
     Char(char),
     Enter,
     Newline,
+    Tab,
     Up,
+    Down,
     Left,
     Right,
     WordLeft,
@@ -253,7 +302,7 @@ fn decode(bytes: &[u8]) -> Option<(Key, usize)> {
         0x1b => return decode_escape(bytes),
         b'\r' => Key::Enter,
         b'\n' => Key::Newline,
-        b'\t' => Key::Other,
+        b'\t' => Key::Tab,
         0x7f | 0x08 => Key::Backspace,
         0x01 => Key::Home,
         0x02 => Key::Left,
@@ -293,6 +342,7 @@ fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
             let modified = params.contains(&b';');
             let key = match (bytes[end], params) {
                 (b'A', _) => Key::Up,
+                (b'B', _) => Key::Down,
                 (b'C', _) if modified => Key::WordRight,
                 (b'D', _) if modified => Key::WordLeft,
                 (b'C', _) => Key::Right,
@@ -311,6 +361,7 @@ fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
         b'O' => {
             let key = match *bytes.get(2)? {
                 b'A' => Key::Up,
+                b'B' => Key::Down,
                 b'C' => Key::Right,
                 b'D' => Key::Left,
                 b'H' => Key::Home,
@@ -362,6 +413,7 @@ fn is_modified_enter_xterm(params: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::menu_with;
 
     fn typed(chunks: &[&[u8]]) -> (Draft, Vec<String>) {
         let mut composer = Composer::default();
@@ -472,5 +524,74 @@ mod tests {
         composer.feed(b"\r", &inbox, &mut |line| sent.push(line));
         assert_eq!(sent, ["first\nsecond"]);
         assert!(composer.draft().is_empty());
+    }
+
+    /// 菜单已按 `max_rows` 行画在屏幕上时的编辑器
+    fn with_menu(max_rows: usize) -> Composer {
+        Composer::new(Draft::default(), SharedMenu::new(menu_with(max_rows)))
+    }
+
+    fn feed(composer: &mut Composer, keys: &[u8]) -> Vec<String> {
+        let mut sent = Vec::new();
+        composer.feed(keys, &Inbox::default(), &mut |line| sent.push(line));
+        sent
+    }
+
+    #[test]
+    fn slash_menu_selects_completes_and_submits() {
+        let mut composer = with_menu(10);
+        assert!(feed(&mut composer, b"/").is_empty());
+        let rows = composer.menu_rows(10, 60, false);
+        assert_eq!(rows.len(), 5);
+        assert!(rows[0].starts_with("❯ /help"), "{rows:?}");
+
+        // ↑↓ 循环选择（两种方向键编码），草稿不变；回车发出选中的命令而不是键入的前缀
+        assert!(feed(&mut composer, b"\x1b[B\x1bOB\x1b[A").is_empty());
+        assert_eq!(composer.draft().split(), ("/", ""));
+        assert!(composer.menu_rows(10, 60, false)[1].starts_with("❯ /model"));
+        assert_eq!(feed(&mut composer, b"\r"), ["/model"]);
+        assert!(composer.draft().is_empty());
+        assert!(composer.menu_rows(10, 60, false).is_empty());
+
+        // 按键在一次读取里全部到达时结果相同
+        assert_eq!(feed(&mut composer, b"/c\x1b[B\r"), ["/clear"]);
+
+        // Tab 补全后可以继续写参数，此时菜单关闭，回车原样发出
+        assert_eq!(feed(&mut composer, b"/com\tabc\r"), ["/compact abc"]);
+        // 没有打开菜单时 Tab 与 ↓ 不改动草稿
+        assert_eq!(feed(&mut composer, b"hi\t\x1b[B\r"), ["hi"]);
+        // 不匹配任何命令的内容照常发出
+        assert_eq!(feed(&mut composer, b"/usr/bin\r"), ["/usr/bin"]);
+    }
+
+    #[test]
+    fn hidden_menu_never_rewrites_the_submitted_line() {
+        // 终端太矮、菜单画不出来时，回车只发出键入的内容
+        let mut composer = with_menu(0);
+        assert_eq!(feed(&mut composer, b"/c\r"), ["/c"]);
+
+        // 粘贴中的回车不会选中命令
+        let mut composer = with_menu(10);
+        assert!(feed(&mut composer, b"\x1b[200~/c\r\x1b[201~").is_empty());
+        assert_eq!(composer.draft().split(), ("/c\n", ""));
+    }
+
+    #[test]
+    fn recalled_message_is_resent_as_is_until_edited() {
+        let inbox = Inbox::default();
+        inbox.push("/c".into(), None);
+        let mut composer = with_menu(10);
+        let mut sent = Vec::new();
+        composer.feed(b"\x1b[A", &inbox, &mut |line| sent.push(line));
+        assert!(composer.menu_rows(10, 60, false).is_empty());
+        assert!(composer.draft().is_resubmit());
+        composer.feed(b"\x1b[D\x1b[C\r", &inbox, &mut |line| sent.push(line));
+        assert_eq!(sent, ["/c"]);
+
+        // 改动之后就是普通草稿，菜单照常弹出
+        inbox.push("/c".into(), None);
+        composer.feed(b"\x1b[Al", &inbox, &mut |line| sent.push(line));
+        assert!(!composer.draft().is_resubmit());
+        assert!(composer.menu_rows(10, 60, false)[0].starts_with("❯ /clear"));
     }
 }

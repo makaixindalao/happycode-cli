@@ -464,7 +464,12 @@ impl MemoryStore {
             }
         }
 
-        picked
+        // 按原始候选顺序稳定输出，避免因每轮问题词法得分变化打乱清单顺序而破坏前缀缓存
+        candidates
+            .iter()
+            .copied()
+            .filter(|entry| seen.contains(entry.id.as_str()))
+            .collect()
     }
 
     /// 纯本地高阈值相关性筛选（`local` 模式或 `auto` 超时/失败降级使用）
@@ -507,7 +512,8 @@ pub fn build_recall_selector_messages(
         ));
     }
 
-    let user = format!("用户本轮问题：\n{clipped_query}\n\n候选记忆清单：\n{listing}");
+    // 静态候选记忆清单前置、每轮变化的用户问题后置，最大化多轮召回的前缀缓存命中
+    let user = format!("候选记忆清单：\n{listing}\n\n用户本轮问题：\n{clipped_query}");
     vec![Message::system(system), Message::user(user)]
 }
 
@@ -1488,5 +1494,43 @@ mod tests {
         assert_eq!(parse_recall_selection("无", 5), Vec::<usize>::new());
         assert_eq!(parse_recall_selection("2, 4", 5), vec![1, 3]);
         assert_eq!(parse_recall_selection("[1]、[3]、[99]、[1]、[2]、[4]", 5), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn recall_selector_places_stable_listing_before_volatile_query() {
+        let entries = [
+            MemoryEntry {
+                id: "happycode:a.md".into(),
+                source: MemorySourceKind::HappyCode,
+                name: "a.md".into(),
+                mem_type: Some("project".into()),
+                description: "数据库迁移规范".into(),
+                path: PathBuf::from("/tmp/a.md"),
+                section_heading: None,
+                modified_secs: 100,
+            },
+            MemoryEntry {
+                id: "happycode:b.md".into(),
+                source: MemorySourceKind::HappyCode,
+                name: "b.md".into(),
+                mem_type: Some("feedback".into()),
+                description: "测试禁止 mock".into(),
+                path: PathBuf::from("/tmp/b.md"),
+                section_heading: None,
+                modified_secs: 90,
+            },
+        ];
+        let refs: Vec<&MemoryEntry> = entries.iter().collect();
+        let msgs1 = build_recall_selector_messages("如何迁移数据库？", &refs);
+        let msgs2 = build_recall_selector_messages("单元测试怎么写？", &refs);
+
+        assert_eq!(msgs1[0].content, msgs2[0].content);
+        let u1 = msgs1[1].content.as_deref().unwrap();
+        let u2 = msgs2[1].content.as_deref().unwrap();
+        let list_pos = u1.find("候选记忆清单：").unwrap();
+        let query_pos = u1.find("用户本轮问题：").unwrap();
+        assert!(list_pos < query_pos, "静态候选清单必须位于动态问题之前: {u1}");
+        // 两轮不同问题在“用户本轮问题：”之前的前缀完全逐字节一致
+        assert_eq!(&u1[..query_pos], &u2[..u2.find("用户本轮问题：").unwrap()]);
     }
 }

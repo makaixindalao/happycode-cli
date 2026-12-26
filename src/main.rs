@@ -16,6 +16,7 @@ mod llm;
 mod logging;
 mod mcp;
 mod memory;
+mod menu;
 mod models;
 mod orchestrator;
 mod permission;
@@ -53,6 +54,7 @@ use crate::agent::{Agent, AgentEvent, AgentOptions};
 use crate::agents::AgentRoleRegistry;
 use crate::checkpoint::{CheckpointStore, RewindScope};
 use crate::commands::{BUILTINS, Command, CommandRegistry, ConfigSetting, group_unsent};
+use crate::compact::CompactionOutcome;
 use crate::composer::Draft;
 use crate::config::{
     CliOverrides, Config, Connection, DEFAULT_EFFORT, Saved, TrustPrompt, default_home_dir,
@@ -66,12 +68,13 @@ use crate::headless::{
 use crate::hooks::HookRunner;
 use crate::inbox::{Inbox, SendMode};
 use crate::input::{
-    FileIndex, InputBox, MenuItem, SettingRow, edit_settings, select_interactive,
+    FileIndex, InputBox, SettingRow, edit_settings, select_interactive,
     supports_interactive_selector,
 };
 use crate::llm::{LlmClient, ModelLimits, OpenAiClient, is_cancelled_error};
 use crate::mcp::McpManager;
 use crate::memory::{MemoryRecallMode, MemorySourceKind, MemoryStore};
+use crate::menu::MenuItem;
 use crate::models::{EffortSource, EffortSupport, REASONING_EFFORTS};
 use crate::orchestrator::{WorkflowEvent, WorkflowOrchestrator};
 use crate::permission::{AgentMode, ApprovalDecision, PLAN_GLOB_PATTERN};
@@ -369,7 +372,8 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
     let mut agent = Agent::new(client, tools, options, Some(store), restored_messages);
     let mut send_mode = config.send_mode;
     let mut recall_mode = config.memory_recall;
-    let mut input_box = match InputBox::new(Vec::new(), agent.mode(), use_color) {
+    let menu = screen.menu();
+    let mut input_box = match InputBox::new(menu.clone(), agent.mode(), use_color) {
         Ok(b) => b,
         Err(err) => {
             drop(agent);
@@ -415,7 +419,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
             draft = Draft::returned(next);
         }
         let effort_options = effort_items(&models.known_efforts(), models.effort());
-        input_box.set_menu(menu_items(&commands, &effort_options));
+        menu.set_items(menu_items(&commands, &effort_options));
 
         let mut status = StatusInfo {
             model: models.active().model.clone(),
@@ -824,7 +828,7 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                         hold_unsent(None, &mut held, &inbox, &mut draft);
                     }
                     match res {
-                        Ok(Some(info)) => notice(
+                        Ok(CompactionOutcome::Compacted(info)) => notice(
                             Notice::Done,
                             &format!(
                                 "上下文已压缩 {} → {}：摘要 {} 条旧消息，保留 {} 条（涉及读取 {} / 修改 {} 个文件）",
@@ -836,7 +840,20 @@ async fn run(log_dir: Option<PathBuf>) -> Result<()> {
                                 info.modified_files.len(),
                             ),
                         ),
-                        Ok(None) => notice(Notice::Info, "对话还很短，没有可压缩的内容"),
+                        Ok(CompactionOutcome::NothingToCompact) => {
+                            notice(Notice::Info, "当前没有适合压缩的新对话内容")
+                        }
+                        Ok(CompactionOutcome::SkippedNoGain {
+                            before_tokens,
+                            after_tokens,
+                        }) => notice(
+                            Notice::Info,
+                            &format!(
+                                "压缩后未减小上下文（{} → {}），已保留原对话",
+                                format_tokens(before_tokens),
+                                format_tokens(after_tokens),
+                            ),
+                        ),
                         Err(err) if is_cancelled_error(&err) => {
                             notice(Notice::Warn, "已取消压缩，对话历史不变");
                         }
@@ -3619,7 +3636,7 @@ fn print_help(use_color: bool, cols: usize, commands: &CommandRegistry) {
             ("@path", "模糊补全工作区文件引用（遵守 .gitignore）"),
             ("!cmd / !+cmd", "本地直跑命令（!+cmd 直接将输出加入对话上下文）"),
             ("Alt+Enter / Ctrl+J", "多行换行（Ctrl+G 打开 $EDITOR 外部编辑器）"),
-            ("运行时输入", "回车立刻发出或排队，用 /config 切换；空行按 ↑ 撤回最近一条"),
+            ("运行时输入", "回车立刻发出或排队，用 /config 切换；空行按 ↑ 撤回最近一条；/ 菜单同样可用"),
             ("Ctrl+C", "运行时中断当前轮；输入时清空，连按两次退出"),
             ("Ctrl+D", "退出"),
         ]),
@@ -4750,7 +4767,7 @@ mod tests {
                 .collect();
             self.seen_user_messages.lock().unwrap().push(users);
             if let Some((inbox, line)) = &self.mid_turn_push {
-                let mut input_box = InputBox::new(Vec::new(), AgentMode::Build, false).unwrap();
+                let mut input_box = InputBox::new(Default::default(), AgentMode::Build, false).unwrap();
                 accept_line(
                     &mut input_box,
                     inbox,
@@ -4824,7 +4841,7 @@ mod tests {
                     .unwrap();
                 let wf_store = WorkflowStore::new(store.workflows_dir());
                 let inbox = Inbox::default();
-                let mut input_box = InputBox::new(Vec::new(), AgentMode::Build, false).unwrap();
+                let mut input_box = InputBox::new(Default::default(), AgentMode::Build, false).unwrap();
                 let commands = CommandRegistry::default();
                 // 预存一条 SendMode::Now 可直达消息 + 一条工作流期间以 SendMode::Queue 入队的跟进消息
                 inbox.push("预存立刻消息".to_string(), Some("预存立刻消息".to_string()));

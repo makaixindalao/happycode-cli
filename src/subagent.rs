@@ -287,24 +287,47 @@ pub fn resolve_default_subagent_role<'a>(
 }
 
 /// 构造 `spawn_subagent` 动态工具 Schema（按权限模式与角色注册表实时收敛枚举）
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn spawn_subagent_tool_definition(
     mode: AgentMode,
     permissions: &PermissionEngine,
     roles: &AgentRoleRegistry,
 ) -> Option<ToolDefinition> {
     let allowed_roles = collect_allowed_roles(mode, permissions, roles);
-    let default_role = default_allowed_role(&allowed_roles)?;
+    build_spawn_subagent_tool_definition(&allowed_roles, false)
+}
+
+/// 构造主会话期冻结的模式无关 `spawn_subagent` 工具 Schema（覆盖 Build/Plan 任一模式允许的角色，
+/// 避免切换模式时改动 `tools` 破坏前缀缓存；当前模式的实际角色限制仍由执行层硬拦截）。
+pub fn session_spawn_subagent_tool_definition(
+    permissions: &PermissionEngine,
+    roles: &AgentRoleRegistry,
+) -> Option<ToolDefinition> {
+    let allowed_roles = collect_session_allowed_roles(permissions, roles);
+    build_spawn_subagent_tool_definition(&allowed_roles, true)
+}
+
+fn build_spawn_subagent_tool_definition(
+    allowed_roles: &[&AgentRoleDef],
+    mode_invariant: bool,
+) -> Option<ToolDefinition> {
+    let default_role = default_allowed_role(allowed_roles)?;
     let role_names: Vec<&str> = allowed_roles.iter().map(|r| r.name.as_str()).collect();
     let role_summary = allowed_roles
         .iter()
         .map(|r| format!("\"{}\"（{}）", r.name, r.description))
         .collect::<Vec<_>>()
         .join("、");
+    let plan_note = if mode_invariant {
+        "Plan 规划模式下仅允许严格只读角色。"
+    } else {
+        ""
+    };
 
     Some(ToolDefinition::function(
         "spawn_subagent",
         format!(
-            "派发独立子代理执行子任务（独立上下文，完整过程落盘至轨迹文件，仅回传精炼摘要）。当前可用角色：{role_summary}。"
+            "派发独立子代理执行子任务（独立上下文，完整过程落盘至轨迹文件，仅回传精炼摘要）。当前可用角色：{role_summary}。{plan_note}"
         ),
         json!({
             "type": "object",
@@ -347,6 +370,7 @@ pub fn spawn_subagent_tool_definition(
 }
 
 /// 构造 `dispatch_tasks` DAG 批量波次并行调度工具 Schema
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn dispatch_tasks_tool_definition(
     mode: AgentMode,
     permissions: &PermissionEngine,
@@ -356,6 +380,28 @@ pub fn dispatch_tasks_tool_definition(
         return None;
     }
     let allowed_roles = collect_allowed_roles(mode, permissions, roles);
+    build_dispatch_tasks_tool_definition(&allowed_roles, false)
+}
+
+/// 构造主会话期冻结的模式无关 `dispatch_tasks` 工具 Schema（仅在 Build 与 Plan 均禁用时隐藏，
+/// 避免模式切换破坏前缀缓存；当前模式的实际权限仍由执行层硬拦截）。
+pub fn session_dispatch_tasks_tool_definition(
+    permissions: &PermissionEngine,
+    roles: &AgentRoleRegistry,
+) -> Option<ToolDefinition> {
+    if permissions.is_tool_totally_denied(AgentMode::Build, "dispatch_tasks")
+        && permissions.is_tool_totally_denied(AgentMode::Plan, "dispatch_tasks")
+    {
+        return None;
+    }
+    let allowed_roles = collect_session_allowed_roles(permissions, roles);
+    build_dispatch_tasks_tool_definition(&allowed_roles, true)
+}
+
+fn build_dispatch_tasks_tool_definition(
+    allowed_roles: &[&AgentRoleDef],
+    mode_invariant: bool,
+) -> Option<ToolDefinition> {
     if allowed_roles.is_empty() {
         return None;
     }
@@ -366,10 +412,17 @@ pub fn dispatch_tasks_tool_definition(
         .map(|r| format!("\"{}\"（{}）", r.name, r.description))
         .collect::<Vec<_>>()
         .join("、");
+    let plan_note = if mode_invariant {
+        "（仅在允许批量调度的模式下可用，Plan 模式默认禁用。）"
+    } else {
+        ""
+    };
 
     Some(ToolDefinition::function(
         "dispatch_tasks",
-        "按 DAG 依赖关系分波次并行调度多个子代理（同波次并发执行，Git 仓库自动使用独立 Worktree 并在合入前创建 Checkpoint，非 Git 或 owned-paths 模式校验路径不重叠并硬拦截越界写入）。",
+        format!(
+            "按 DAG 依赖关系分波次并行调度多个子代理（同波次并发执行，Git 仓库自动使用独立 Worktree 并在合入前创建 Checkpoint，非 Git 或 owned-paths 模式校验路径不重叠并硬拦截越界写入）。{plan_note}"
+        ),
         json!({
             "type": "object",
             "properties": {
@@ -2275,6 +2328,21 @@ fn collect_allowed_roles<'a>(
         .collect()
 }
 
+fn collect_session_allowed_roles<'a>(
+    permissions: &PermissionEngine,
+    roles: &'a AgentRoleRegistry,
+) -> Vec<&'a AgentRoleDef> {
+    roles
+        .list()
+        .into_iter()
+        .filter(|role| {
+            let strictly_ro = role.is_strictly_read_only();
+            permissions.can_use_subagent_role_def(AgentMode::Build, &role.name, strictly_ro)
+                || permissions.can_use_subagent_role_def(AgentMode::Plan, &role.name, strictly_ro)
+        })
+        .collect()
+}
+
 /// 派生子代理进程沙箱策略：保留用户显式 `SandboxMode::ReadOnly` 与主代理 `Plan` 只读约束；
 /// 仅当角色自身为只读时额外强制收紧为 `ReadOnly` 并禁用网络。
 fn build_subagent_sandbox_policy<C: LlmClient>(
@@ -2377,29 +2445,15 @@ fn build_subagent_system_prompt(
     project_guide: Option<&(PathBuf, String)>,
     skills_index: Option<&str>,
 ) -> String {
+    // 严格静态前置分层：角色规范 -> 回报规范 -> 技能索引 -> 项目规范 -> 任务专属尾段（work_dir / owned_paths），
+    // 确保同波次并行或跨波次同角色子代理共享最长前缀 KV 缓存（不受独立 worktree 临时路径破坏）。
     let mut prompt = format!(
-        "你是 hac 主代理委派的子代理（角色={}，工作目录={}，OS={}，只读={}）。\n{}",
+        "你是 hac 主代理委派的子代理（角色={}，OS={}，只读={}）。\n{}\n\n\
+         回报规范：结束时请仅输出精炼交接结果（优先返回 JSON 对象，字段：summary、modified_files、verification、risks），勿倾倒冗长过程日志。",
         role_def.name,
-        work_dir.display(),
         std::env::consts::OS,
         read_only,
         role_def.system_prompt
-    );
-
-    if enforce_owned_paths && !owned_paths.is_empty() {
-        let extra = if restrict_to_owned_safe_tools {
-            "（当前逻辑隔离模式已禁用 bash/bash_bg/bg_kill/mcp_call）"
-        } else {
-            ""
-        };
-        prompt.push_str(&format!(
-            "\n\n写入边界（owned_paths 硬隔离）：仅允许修改以下范围内的文件：[{}]{extra}。",
-            owned_paths.join(", ")
-        ));
-    }
-
-    prompt.push_str(
-        "\n\n回报规范：结束时请仅输出精炼交接结果（优先返回 JSON 对象，字段：summary、modified_files、verification、risks），勿倾倒冗长过程日志。",
     );
 
     if let Some(index) = skills_index {
@@ -2412,6 +2466,20 @@ fn build_subagent_system_prompt(
             "\n\n项目规范（来自 {}）：\n{}",
             guide_path.display(),
             guide_content
+        ));
+    }
+
+    prompt.push_str(&format!("\n\n当前工作目录：{}", work_dir.display()));
+
+    if enforce_owned_paths && !owned_paths.is_empty() {
+        let extra = if restrict_to_owned_safe_tools {
+            "（当前逻辑隔离模式已禁用 bash/bash_bg/bg_kill/mcp_call）"
+        } else {
+            ""
+        };
+        prompt.push_str(&format!(
+            "\n写入边界（owned_paths 硬隔离）：仅允许修改以下范围内的文件：[{}]{extra}。",
+            owned_paths.join(", ")
         ));
     }
 
@@ -3015,6 +3083,9 @@ fn accumulate_usage(total: &mut Usage, delta: &Usage) {
         .saturating_add(delta.completion_tokens);
     total.total_tokens = total.total_tokens.saturating_add(delta.total_tokens);
     total.cached_tokens = total.cached_tokens.saturating_add(delta.cached_tokens);
+    total.cache_write_tokens = total
+        .cache_write_tokens
+        .saturating_add(delta.effective_cache_write_tokens());
 }
 
 fn format_capped_list(label: &str, items: &[String], max_items: usize, max_bytes: usize) -> Option<String> {
@@ -3365,6 +3436,7 @@ mod tests {
                 completion_tokens: 5,
                 total_tokens: 15,
                 cached_tokens: 2,
+                cache_write_tokens: 8,
             }),
         }
     }
@@ -3391,6 +3463,7 @@ mod tests {
                 completion_tokens: 10,
                 total_tokens: 30,
                 cached_tokens: 5,
+                cache_write_tokens: 15,
             }),
         }
     }
@@ -5542,5 +5615,46 @@ for raw in sys.stdin:
                 .iter()
                 .any(|e| matches!(e, SubagentProgress::WaveMerged { wave: 1, clean: false, .. }))
         );
+    }
+
+    #[test]
+    fn subagent_system_prompt_shares_static_prefix_across_distinct_worktrees() {
+        let roles = AgentRoleRegistry::builtin();
+        let worker = roles.get("worker").unwrap();
+        let guide = (
+            PathBuf::from("/repo/AGENTS.md"),
+            "严格遵循 Rust 工程规范与错误处理边界。".repeat(20),
+        );
+        let skills_idx = "可用技能：\n- deploy: 部署检查清单";
+
+        let p1 = build_subagent_system_prompt(
+            Path::new("/tmp/worktrees/sess1/wt-unit-a"),
+            worker,
+            false,
+            &["src/a.rs".to_string()],
+            true,
+            false,
+            Some(&guide),
+            Some(skills_idx),
+        );
+        let p2 = build_subagent_system_prompt(
+            Path::new("/tmp/worktrees/sess1/wt-unit-b"),
+            worker,
+            false,
+            &["src/b.rs".to_string()],
+            true,
+            false,
+            Some(&guide),
+            Some(skills_idx),
+        );
+
+        let tail1 = p1.find("\n\n当前工作目录：").unwrap();
+        let tail2 = p2.find("\n\n当前工作目录：").unwrap();
+        assert_eq!(tail1, tail2);
+        assert_eq!(&p1[..tail1], &p2[..tail2]);
+        assert!(p1[..tail1].contains(skills_idx));
+        assert!(p1[..tail1].contains("严格遵循 Rust 工程规范"));
+        assert!(p1[tail1..].contains("wt-unit-a"));
+        assert!(p2[tail2..].contains("wt-unit-b"));
     }
 }

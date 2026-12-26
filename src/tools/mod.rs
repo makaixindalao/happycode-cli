@@ -277,6 +277,19 @@ impl ToolBox {
             .collect()
     }
 
+    /// 返回主会话期冻结的模式无关工具清单（保证 `Plan ↔ Build` 切换时 `tools` 字节级恒定，零前缀缓存破坏）。
+    /// 仅过滤在 Build 与 Plan 两种模式下均被彻底禁用的工具；当前模式的实际权限仍由执行层 `PermissionEngine` 严格裁决。
+    pub fn session_definitions(&self, permissions: &PermissionEngine) -> Vec<ToolDefinition> {
+        self.session_all_definitions()
+            .into_iter()
+            .filter(|def| {
+                let name = def.function.name.as_str();
+                !(permissions.is_tool_totally_denied(AgentMode::Build, name)
+                    && permissions.is_tool_totally_denied(AgentMode::Plan, name))
+            })
+            .collect()
+    }
+
     /// 返回严格只读的工具清单（供 `research` 子代理使用，绝不暴露写入或命令工具）
     #[cfg(test)]
     pub fn read_only_definitions(&self, mode: AgentMode, permissions: &PermissionEngine) -> Vec<ToolDefinition> {
@@ -516,6 +529,106 @@ impl ToolBox {
             ),
         ]);
 
+        defs
+    }
+
+    fn session_all_definitions(&self) -> Vec<ToolDefinition> {
+        let mut defs = self.read_only_tool_defs();
+        defs.extend([
+            ToolDefinition::function(
+                "write_file",
+                "在工作目录或项目记忆目录内新建/覆写文本文件（父目录不存在会自动创建）。修改已有文件局部代码优先用 edit_file；除非要求，不主动创建多余说明文档。Plan 规划模式下仅允许写入 `.happycode/plans/*.md` 与项目记忆 `.md`。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "相对工作目录的目标文件路径（Plan 模式下须匹配 \".happycode/plans/*.md\" 或记忆目录 `.md`），例如 \"src/utils.rs\""
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "要写入的完整文本内容"
+                        }
+                    },
+                    "required": ["path", "content"]
+                }),
+            ),
+            ToolDefinition::function(
+                "edit_file",
+                "精准修改已有文件（或项目记忆 `.md`）的局部内容：默认要求 old_string 在文件中唯一匹配后替换为 new_string；如需替换全部匹配可设置 replace_all=true。使用前请先用 read_file 核对准确代码和缩进。Plan 规划模式下仅允许编辑 `.happycode/plans/*.md` 与项目记忆 `.md`。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "相对工作目录的目标文件路径（Plan 模式下须匹配 \".happycode/plans/*.md\" 或记忆目录 `.md`）"
+                        },
+                        "old_string": {
+                            "type": "string",
+                            "description": "要被替换的原始文本片段（replace_all 为 false 时必须在文件中唯一出现）"
+                        },
+                        "new_string": {
+                            "type": "string",
+                            "description": "替换后的新文本片段"
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "是否替换文件中所有匹配的 old_string（默认 false，保持唯一匹配安全行为）"
+                        }
+                    },
+                    "required": ["path", "old_string", "new_string"]
+                }),
+            ),
+            ToolDefinition::function(
+                "bash",
+                "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。自带超时控制和头尾截断落盘。禁止使用交互式参数（如 git rebase -i / git add -i）；未经用户明确要求不执行 git commit 或 git push，严禁提交 .env 或密钥文件；不要用 bash 执行 cat/head/tail/sed 读文件，优先使用内置文件与搜索工具。Plan 规划模式下仅用于必要只读诊断命令并需审批。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "要执行的命令行字符串"
+                        },
+                        "timeout_secs": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 120,
+                            "description": "超时时间（秒），默认 30，最大 120"
+                        }
+                    },
+                    "required": ["command"]
+                }),
+            ),
+            ToolDefinition::function(
+                "bash_bg",
+                "在后台启动长时间运行的 Shell 命令（如 dev server、日志监听、耗时构建），立即返回任务 ID（如 bg_1）而不阻塞。配合 bg_status 查看状态与日志，用 bg_kill 停止（仅 Build 模式可用）。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "要在后台执行的命令行字符串"
+                        }
+                    },
+                    "required": ["command"]
+                }),
+            ),
+            ToolDefinition::function(
+                "bg_kill",
+                "立即终止指定的后台任务及其子进程树，并返回最后少量输出。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": "要终止的后台任务 ID（如 \"bg_1\"）"
+                        }
+                    },
+                    "required": ["task_id"]
+                }),
+            ),
+        ]);
         defs
     }
 
