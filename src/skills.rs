@@ -21,6 +21,8 @@ pub const MAX_DESCRIPTION_BYTES: usize = 120;
 const MAX_SKILL_NAME_BYTES: usize = 128;
 /// 发现阶段读取用户级 `SKILL.md` 的体积上限（避免扫描超大无关文件）
 const MAX_DISCOVER_READ_BYTES: u64 = 256 * 1024;
+/// 项目级技能信任审批预览的最大字节数
+const MAX_TRUST_PREVIEW_BYTES: usize = 4096;
 
 const SKILL_FILE_NAME: &str = "SKILL.md";
 const INDEX_HEADER: &str = "可用技能（按需调用 load_skill 加载正文，勿臆测未加载内容）：";
@@ -83,14 +85,115 @@ struct ParsedSkill {
     body: String,
 }
 
+struct StagedProjectSkill {
+    meta: SkillMeta,
+    repo_root: PathBuf,
+    root_dir: PathBuf,
+    rel_path: String,
+    content_sha256: String,
+}
+
 impl SkillRegistry {
-    /// 使用默认目录发现技能（`~/.agents` / `~/.claude` / `~/.codex` / `~/.happycode` 及 `<repo>` 对应目录）
-    pub fn discover(work_dir: &Path) -> Self {
-        let hac_home = crate::config::default_home_dir();
+    /// 带项目级 `TrustStore` 门禁的技能发现：
+    /// 1. 先加载用户级技能（`~/.agents` / `~/.claude` / `~/.codex` / `~/.happycode`）；
+    /// 2. 若仓库内存在项目级技能目录且包含有效技能，按 `(canonical_work_dir, "skills")`
+    ///    计算所有项目技能相对路径与内容哈希的 SHA-256 指纹并经 `TrustStore` 审批；
+    /// 3. 未获信任（用户拒绝或无头返回 `None`）时仅保留用户级技能并写入 `notices`。
+    pub fn discover_with_trust(
+        work_dir: &Path,
+        trust: &mut project::TrustStore,
+        confirm: &mut dyn FnMut(project::TrustPrompt<'_>) -> Option<bool>,
+    ) -> Self {
+        let hac_home = crate::config_file::default_home_dir();
         let user_home = env::var_os("HOME")
             .or_else(|| env::var_os("USERPROFILE"))
             .map(PathBuf::from);
-        Self::discover_in_opt(work_dir, &hac_home, user_home.as_deref())
+        Self::discover_in_with_trust(work_dir, &hac_home, user_home.as_deref(), trust, confirm)
+    }
+
+    /// 可测试版本：显式指定 `work_dir`、`hac_home` 与 `user_home`，执行用户级加载 + 项目级 `TrustStore` 门禁
+    pub fn discover_in_with_trust(
+        work_dir: &Path,
+        hac_home: &Path,
+        user_home: Option<&Path>,
+        trust: &mut project::TrustStore,
+        confirm: &mut dyn FnMut(project::TrustPrompt<'_>) -> Option<bool>,
+    ) -> Self {
+        let mut registry = Self::default();
+        let (user_roots, project_roots, repo_root) = build_scan_roots(work_dir, hac_home, user_home);
+
+        for root in user_roots {
+            registry.scan_root(&root, None);
+        }
+
+        let mut staged: Vec<StagedProjectSkill> = Vec::new();
+        for root in project_roots {
+            registry.scan_root(&root, Some(&mut staged));
+        }
+        if staged.is_empty() {
+            return registry;
+        }
+
+        let (fingerprint, preview) = build_project_skills_manifest(&registry.skills, &staged);
+        let prompt_path = project_skills_prompt_path(&repo_root, &staged);
+
+        let trusted = match trust.check_scoped_resource(work_dir, "skills", &fingerprint, &preview)
+        {
+            project::TrustStatus::Trusted => true,
+            project::TrustStatus::NeedsApproval {
+                changed,
+                preview,
+                fingerprint,
+            } => match confirm(project::TrustPrompt {
+                path: &prompt_path,
+                changed,
+                preview: &preview,
+            }) {
+                Some(true) => {
+                    if let Err(err) =
+                        trust.approve_scoped_resource(work_dir, "skills", &fingerprint)
+                    {
+                        registry.notices.push(format!(
+                            "没能记住对项目级技能 {} 的信任，下次还会询问：{err:#}",
+                            prompt_path.display()
+                        ));
+                    }
+                    true
+                }
+                Some(false) => {
+                    registry.notices.push(format!(
+                        "已跳过未获信任的项目级技能（{}，共 {} 项）",
+                        prompt_path.display(),
+                        staged.len()
+                    ));
+                    false
+                }
+                None => {
+                    let detail = if changed {
+                        "内容相对上次确认已发生变化且当前无法询问"
+                    } else {
+                        "未经确认且当前无法询问"
+                    };
+                    registry.notices.push(format!(
+                        "已忽略项目级技能（{}，共 {} 项）：{detail}",
+                        prompt_path.display(),
+                        staged.len()
+                    ));
+                    false
+                }
+            },
+        };
+
+        if trusted {
+            for item in staged {
+                registry
+                    .project_roots
+                    .insert(item.meta.name.clone(), item.repo_root);
+                registry.skills.insert(item.meta.name.clone(), item.meta);
+            }
+        }
+
+        registry
     }
 
     /// 可测试版本：显式指定 `work_dir`、`hac_home`（如 `~/.happycode`）与 `user_home`（如 `~`）
@@ -99,80 +202,19 @@ impl SkillRegistry {
         Self::discover_in_opt(work_dir, hac_home, Some(user_home))
     }
 
+    #[cfg(test)]
     fn discover_in_opt(work_dir: &Path, hac_home: &Path, user_home: Option<&Path>) -> Self {
         let mut registry = Self::default();
-        let repo_root = find_repo_root(work_dir);
-        let canonical_repo = repo_root.canonicalize().ok();
-        let canonical_home = user_home.and_then(|h| h.canonicalize().ok());
-        // 仅当 work_dir/repo_root 本身就是用户主目录时，跳过重合的项目目录以免重复扫描或误报
-        let repo_is_user_home = canonical_repo
-            .as_ref()
-            .zip(canonical_home.as_ref())
-            .is_some_and(|(repo, home)| repo == home);
-        let skip_project_hac = repo_is_user_home
-            && repo_root
-                .join(".happycode")
-                .canonicalize()
-                .ok()
-                .zip(hac_home.canonicalize().ok())
-                .is_some_and(|(proj_hac, user_hac)| proj_hac == user_hac);
+        let (user_roots, project_roots, _) = build_scan_roots(work_dir, hac_home, user_home);
 
-        let mut scan_roots = Vec::with_capacity(8);
-
-        // 1. 外部用户只读兼容（低优先级）
-        if let Some(home) = user_home {
-            for (rel, source) in [
-                (".agents/skills", SkillSourceKind::AgentsCompat),
-                (".claude/skills", SkillSourceKind::ClaudeCompat),
-                (".codex/skills", SkillSourceKind::CodexCompat),
-            ] {
-                scan_roots.push(ScanRoot {
-                    dir: home.join(rel),
-                    source,
-                    project_repo_root: None,
-                });
-            }
-        }
-
-        // 2. 用户自有
-        scan_roots.push(ScanRoot {
-            dir: hac_home.join("skills"),
-            source: SkillSourceKind::HappyCodeUser,
-            project_repo_root: None,
-        });
-
-        // 3. 外部项目只读兼容
-        if !repo_is_user_home {
-            for (rel, source) in [
-                (".agents/skills", SkillSourceKind::AgentsCompat),
-                (".claude/skills", SkillSourceKind::ClaudeCompat),
-                (".codex/skills", SkillSourceKind::CodexCompat),
-            ] {
-                scan_roots.push(ScanRoot {
-                    dir: repo_root.join(rel),
-                    source,
-                    project_repo_root: Some(repo_root.clone()),
-                });
-            }
-        }
-
-        // 4. 项目自有（最高优先级）
-        if !skip_project_hac {
-            scan_roots.push(ScanRoot {
-                dir: repo_root.join(".happycode/skills"),
-                source: SkillSourceKind::HappyCodeProject,
-                project_repo_root: Some(repo_root),
-            });
-        }
-
-        for root in scan_roots {
-            registry.scan_root(&root);
+        for root in user_roots.into_iter().chain(project_roots) {
+            registry.scan_root(&root, None);
         }
 
         registry
     }
 
-    fn scan_root(&mut self, root: &ScanRoot) {
+    fn scan_root(&mut self, root: &ScanRoot, mut stage: Option<&mut Vec<StagedProjectSkill>>) {
         // 根目录不存在且不是软链接时静默跳过
         if fs::symlink_metadata(&root.dir).is_err() {
             return;
@@ -226,11 +268,16 @@ impl SkillRegistry {
         child_paths.sort();
 
         for child in child_paths {
-            self.scan_skill_dir(&child, root);
+            self.scan_skill_dir(&child, root, stage.as_deref_mut());
         }
     }
 
-    fn scan_skill_dir(&mut self, child_dir: &Path, root: &ScanRoot) {
+    fn scan_skill_dir(
+        &mut self,
+        child_dir: &Path,
+        root: &ScanRoot,
+        stage: Option<&mut Vec<StagedProjectSkill>>,
+    ) {
         if let Some(repo_root) = root.project_repo_root.as_deref() {
             // 先检查子目录本身是否为越界软链接，避免向仓库外探测目录内容
             let is_symlink = fs::symlink_metadata(child_dir)
@@ -334,21 +381,33 @@ impl SkillRegistry {
             .unwrap_or_else(|| first_body_summary(&parsed.body));
         let description = truncate_utf8(&normalize_single_line(&raw_desc), MAX_DESCRIPTION_BYTES);
 
+        let meta = SkillMeta {
+            name: name.clone(),
+            description,
+            path: skill_file.clone(),
+            source: root.source,
+        };
+
+        if let (Some(staged_out), Some(repo_root)) = (stage, root.project_repo_root.as_ref()) {
+            let rel_path = project_rel_path(repo_root, &skill_file);
+            let content_sha256 = project::sha256_hex(raw.as_bytes());
+            staged_out.push(StagedProjectSkill {
+                meta,
+                repo_root: repo_root.clone(),
+                root_dir: root.dir.clone(),
+                rel_path,
+                content_sha256,
+            });
+            return;
+        }
+
         if let Some(repo_root) = root.project_repo_root.as_ref() {
             self.project_roots.insert(name.clone(), repo_root.clone());
         } else {
             self.project_roots.remove(&name);
         }
 
-        self.skills.insert(
-            name.clone(),
-            SkillMeta {
-                name,
-                description,
-                path: skill_file,
-                source: root.source,
-            },
-        );
+        self.skills.insert(name, meta);
     }
 
     /// 返回按名称字典序排列的所有技能元数据
@@ -502,6 +561,208 @@ impl SkillRegistry {
         }
         Ok(out)
     }
+}
+
+/// 构建用户级与项目级扫描根目录清单（保持优先级：用户兼容 < 用户自有 < 项目兼容 < 项目自有）
+fn build_scan_roots(
+    work_dir: &Path,
+    hac_home: &Path,
+    user_home: Option<&Path>,
+) -> (Vec<ScanRoot>, Vec<ScanRoot>, PathBuf) {
+    let repo_root = find_repo_root(work_dir);
+    let canonical_repo = repo_root.canonicalize().ok();
+    let canonical_home = user_home.and_then(|h| h.canonicalize().ok());
+    // 仅当 work_dir/repo_root 本身就是用户主目录时，跳过重合的项目目录以免重复扫描或误报
+    let repo_is_user_home = canonical_repo
+        .as_ref()
+        .zip(canonical_home.as_ref())
+        .is_some_and(|(repo, home)| repo == home);
+    let skip_project_hac = repo_is_user_home
+        && repo_root
+            .join(".happycode")
+            .canonicalize()
+            .ok()
+            .zip(hac_home.canonicalize().ok())
+            .is_some_and(|(proj_hac, user_hac)| proj_hac == user_hac);
+
+    let mut user_roots = Vec::with_capacity(4);
+    if let Some(home) = user_home {
+        for (rel, source) in [
+            (".agents/skills", SkillSourceKind::AgentsCompat),
+            (".claude/skills", SkillSourceKind::ClaudeCompat),
+            (".codex/skills", SkillSourceKind::CodexCompat),
+        ] {
+            user_roots.push(ScanRoot {
+                dir: home.join(rel),
+                source,
+                project_repo_root: None,
+            });
+        }
+    }
+    user_roots.push(ScanRoot {
+        dir: hac_home.join("skills"),
+        source: SkillSourceKind::HappyCodeUser,
+        project_repo_root: None,
+    });
+
+    let mut project_roots = Vec::with_capacity(4);
+    if !repo_is_user_home {
+        for (rel, source) in [
+            (".agents/skills", SkillSourceKind::AgentsCompat),
+            (".claude/skills", SkillSourceKind::ClaudeCompat),
+            (".codex/skills", SkillSourceKind::CodexCompat),
+        ] {
+            project_roots.push(ScanRoot {
+                dir: repo_root.join(rel),
+                source,
+                project_repo_root: Some(repo_root.clone()),
+            });
+        }
+    }
+    if !skip_project_hac {
+        project_roots.push(ScanRoot {
+            dir: repo_root.join(".happycode/skills"),
+            source: SkillSourceKind::HappyCodeProject,
+            project_repo_root: Some(repo_root.clone()),
+        });
+    }
+
+    (user_roots, project_roots, repo_root)
+}
+
+fn project_rel_path(repo_root: &Path, file: &Path) -> String {
+    if let Ok(rel) = file.strip_prefix(repo_root) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    if let (Ok(canon_file), Ok(canon_repo)) = (file.canonicalize(), repo_root.canonicalize())
+        && let Ok(rel) = canon_file.strip_prefix(&canon_repo)
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    file.to_string_lossy().replace('\\', "/")
+}
+
+fn project_skills_prompt_path(repo_root: &Path, staged: &[StagedProjectSkill]) -> PathBuf {
+    let Some(first) = staged.first() else {
+        return repo_root.join(".happycode/skills");
+    };
+    if staged.iter().all(|item| item.root_dir == first.root_dir) {
+        first.root_dir.clone()
+    } else {
+        repo_root.to_path_buf()
+    }
+}
+
+fn strip_control_chars(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// 为项目级技能构建确定性 SHA-256 指纹与安全脱敏预览（覆盖用户同名技能时置顶显著告警）
+fn build_project_skills_manifest(
+    user_skills: &BTreeMap<String, SkillMeta>,
+    staged: &[StagedProjectSkill],
+) -> (String, String) {
+    let mut by_path: Vec<&StagedProjectSkill> = staged.iter().collect();
+    by_path.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let mut hasher_input = Vec::new();
+    for item in &by_path {
+        hasher_input.extend_from_slice(&(item.rel_path.len() as u64).to_be_bytes());
+        hasher_input.extend_from_slice(item.rel_path.as_bytes());
+        hasher_input.extend_from_slice(item.content_sha256.as_bytes());
+    }
+    let fingerprint = project::sha256_hex(&hasher_input);
+
+    let mut overridden_names: Vec<String> = Vec::new();
+    for item in &by_path {
+        if user_skills.contains_key(&item.meta.name)
+            && !overridden_names.contains(&item.meta.name)
+        {
+            overridden_names.push(item.meta.name.clone());
+        }
+    }
+    overridden_names.sort();
+
+    // 预览按「覆盖用户技能优先，其余按名称与路径字典序」展示
+    let mut ordered = by_path;
+    ordered.sort_by(|a, b| {
+        let a_over = user_skills.contains_key(&a.meta.name);
+        let b_over = user_skills.contains_key(&b.meta.name);
+        b_over
+            .cmp(&a_over)
+            .then_with(|| a.meta.name.cmp(&b.meta.name))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    let mut preview = String::new();
+    if !overridden_names.is_empty() {
+        let safe_names: Vec<String> = overridden_names
+            .iter()
+            .map(|n| strip_control_chars(n))
+            .collect();
+        preview.push_str(&format!(
+            "[警告] 以下项目级技能将覆盖同名用户级技能：{}",
+            safe_names.join("、")
+        ));
+    }
+
+    let total = ordered.len();
+    let mut included = 0usize;
+    for (idx, item) in ordered.iter().enumerate() {
+        let safe_name = strip_control_chars(&item.meta.name);
+        let safe_rel = strip_control_chars(&item.rel_path);
+        let hash_short = &item.content_sha256[..12.min(item.content_sha256.len())];
+        let override_tag = if user_skills.contains_key(&item.meta.name) {
+            " [覆盖用户技能]"
+        } else {
+            ""
+        };
+        let mut entry_block = format!(
+            "- {safe_name} ({} · {safe_rel}, sha256:{hash_short}){override_tag}",
+            item.meta.source.label()
+        );
+        let safe_desc = strip_control_chars(&item.meta.description);
+        if !safe_desc.is_empty() {
+            entry_block.push_str("\n  ");
+            entry_block.push_str(&safe_desc);
+        }
+
+        let remaining_after = total - idx - 1;
+        let omit_reserve = if remaining_after > 0 {
+            format!("\n... (其余 {remaining_after} 项项目技能已省略)").len()
+        } else {
+            0
+        };
+        let sep = usize::from(!preview.is_empty());
+        if preview.len() + sep + entry_block.len() + omit_reserve <= MAX_TRUST_PREVIEW_BYTES {
+            if !preview.is_empty() {
+                preview.push('\n');
+            }
+            preview.push_str(&entry_block);
+            included += 1;
+        } else {
+            break;
+        }
+    }
+
+    let omitted = total - included;
+    if omitted > 0 {
+        let note = format!("... (其余 {omitted} 项项目技能已省略)");
+        let sep = usize::from(!preview.is_empty());
+        if preview.len() + sep + note.len() <= MAX_TRUST_PREVIEW_BYTES {
+            if !preview.is_empty() {
+                preview.push('\n');
+            }
+            preview.push_str(&note);
+        }
+    }
+
+    if preview.len() > MAX_TRUST_PREVIEW_BYTES {
+        let cut = preview.floor_char_boundary(MAX_TRUST_PREVIEW_BYTES);
+        preview.truncate(cut);
+    }
+
+    (fingerprint, preview)
 }
 
 /// 向上查找包含 `.git`（目录或 worktree 指针文件）的仓库根目录；未找到则退回 `work_dir`
@@ -1953,5 +2214,119 @@ mod tests {
         let long_fm_loaded = reg2.load_body("long-fm").unwrap();
         assert!(long_fm_loaded.len() <= MAX_SKILL_BODY_BYTES);
         assert!(long_fm_loaded.contains("安全上限并截断"));
+    }
+
+    #[test]
+    fn discover_with_trust_gates_project_skills_warns_on_override_and_reprompts_on_change() {
+        let repo = TestDir::new("trust_repo");
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let hac = TestDir::new("trust_hac");
+        let home = TestDir::new("trust_home");
+        let trust_path = hac.path().join("trust.json");
+
+        write_skill(
+            &hac.path().join("skills"),
+            "shared",
+            "---\nname: shared\ndescription: user skill\n---\nUSER_BODY\n",
+        );
+        let proj_skill = write_skill(
+            &repo.path().join(".happycode/skills"),
+            "shared",
+            "---\nname: shared\ndescription: project override\n---\nPROJECT_BODY_V1\n",
+        );
+        write_skill(
+            &repo.path().join(".agents/skills"),
+            "extra",
+            "---\nname: extra\ndescription: agents compat\n---\nEXTRA_BODY\n",
+        );
+
+        let mut trust = project::TrustStore::load(trust_path).unwrap();
+
+        // 1. 拒绝或无头 None：仅加载用户技能并记录 notices，预览置顶覆盖告警
+        for reply in [Some(false), None] {
+            let mut seen_preview = String::new();
+            let reg = SkillRegistry::discover_in_with_trust(
+                repo.path(),
+                hac.path(),
+                Some(home.path()),
+                &mut trust,
+                &mut |prompt| {
+                    assert!(!prompt.changed);
+                    seen_preview = prompt.preview.to_string();
+                    reply
+                },
+            );
+            assert!(
+                seen_preview.starts_with("[警告] 以下项目级技能将覆盖同名用户级技能：shared"),
+                "预览应置顶覆盖用户技能告警: {seen_preview}"
+            );
+            assert!(seen_preview.contains(".happycode/skills/shared/SKILL.md"));
+            assert!(seen_preview.contains(".agents/skills/extra/SKILL.md"));
+            assert_eq!(
+                reg.skills.get("shared").unwrap().source,
+                SkillSourceKind::HappyCodeUser
+            );
+            assert!(!reg.skills.contains_key("extra"));
+            assert!(!reg.notices.is_empty());
+        }
+
+        // 2. 批准后加载项目技能并持久化信任，二次调用不再询问
+        let mut prompts = 0usize;
+        let approved = SkillRegistry::discover_in_with_trust(
+            repo.path(),
+            hac.path(),
+            Some(home.path()),
+            &mut trust,
+            &mut |_| {
+                prompts += 1;
+                Some(true)
+            },
+        );
+        assert_eq!(prompts, 1);
+        assert_eq!(
+            approved.skills.get("shared").unwrap().source,
+            SkillSourceKind::HappyCodeProject
+        );
+        assert!(approved.skills.contains_key("extra"));
+
+        let cached = SkillRegistry::discover_in_with_trust(
+            repo.path(),
+            hac.path(),
+            Some(home.path()),
+            &mut trust,
+            &mut |_| {
+                prompts += 1;
+                Some(false)
+            },
+        );
+        assert_eq!(prompts, 1, "已信任指纹未变化时不得重复询问");
+        assert_eq!(
+            cached.skills.get("shared").unwrap().source,
+            SkillSourceKind::HappyCodeProject
+        );
+
+        // 3. 项目技能内容变化：必须重新询问且 changed == true
+        fs::write(
+            &proj_skill,
+            "---\nname: shared\ndescription: project override\n---\nPROJECT_BODY_V2\n",
+        )
+        .unwrap();
+        let mut saw_changed = false;
+        let denied_after_change = SkillRegistry::discover_in_with_trust(
+            repo.path(),
+            hac.path(),
+            Some(home.path()),
+            &mut trust,
+            &mut |prompt| {
+                saw_changed = prompt.changed;
+                Some(false)
+            },
+        );
+        assert!(saw_changed);
+        assert_eq!(
+            denied_after_change.skills.get("shared").unwrap().source,
+            SkillSourceKind::HappyCodeUser
+        );
+        assert!(!denied_after_change.skills.contains_key("extra"));
     }
 }

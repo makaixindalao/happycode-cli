@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config_file::{FileMcpConfig, FileMcpServerConfig};
-use crate::llm::ToolDefinition;
+use crate::protocol::ToolDefinition;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

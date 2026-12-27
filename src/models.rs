@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::llm::ModelLimits;
+use crate::protocol::ModelLimits;
 
 /// 已知的思考等级与说明，由低到高
 pub const REASONING_EFFORTS: [(&str, &str); 8] = [
@@ -123,16 +123,19 @@ impl ModelCatalog {
     }
 }
 
-/// 窗口大小不属于 OpenAI 标准字段，目前兼容两种写法：
+/// 窗口大小不属于 OpenAI 标准字段，目前兼容三种写法：
 /// - DeepSeek 官方：`context_window` / `max_output_tokens`
 /// - OpenCode Go：`limit.context` / `limit.output`
+/// - Anthropic `/v1/models`：`max_input_tokens` / `max_tokens`
 fn parse_limits(entry: &Value) -> Option<ModelLimits> {
     let positive = |value: &Value| value.as_u64().filter(|&n| n > 0);
     Some(ModelLimits {
         context_window: positive(&entry["context_window"])
-            .or_else(|| positive(&entry["limit"]["context"]))?,
+            .or_else(|| positive(&entry["limit"]["context"]))
+            .or_else(|| positive(&entry["max_input_tokens"]))?,
         max_output: positive(&entry["max_output_tokens"])
-            .or_else(|| positive(&entry["limit"]["output"])),
+            .or_else(|| positive(&entry["limit"]["output"]))
+            .or_else(|| positive(&entry["max_tokens"])),
     })
 }
 
@@ -291,6 +294,36 @@ mod tests {
 
         assert!(ModelCatalog::parse(r#"{"error":"nope"}"#).is_err());
         assert!(ModelCatalog::parse("<html></html>").is_err());
+    }
+
+    #[test]
+    fn parses_limits_from_anthropic_models_format() {
+        let catalog = ModelCatalog::parse(
+            r#"{"data":[
+            {"type":"model","id":"claude-sonnet-4-6","max_input_tokens":200000,"max_tokens":64000},
+            {"type":"model","id":"claude-input-only","max_input_tokens":100000},
+            {"type":"model","id":"claude-zero","max_input_tokens":0,"max_tokens":4096},
+            {"type":"model","id":"claude-legacy","display_name":"Legacy"}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.limits("claude-sonnet-4-6"),
+            Some(ModelLimits {
+                context_window: 200_000,
+                max_output: Some(64_000),
+            })
+        );
+        assert_eq!(
+            catalog.limits("claude-input-only"),
+            Some(ModelLimits {
+                context_window: 100_000,
+                max_output: None,
+            })
+        );
+        assert_eq!(catalog.limits("claude-zero"), None);
+        assert_eq!(catalog.limits("claude-legacy"), None);
+        assert!(catalog.contains("claude-legacy"));
     }
 
     #[test]

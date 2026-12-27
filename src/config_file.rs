@@ -3,13 +3,70 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::atomic_file;
 use crate::inbox::SendMode;
-use crate::memory::MemoryRecallMode;
 use crate::permission::{AgentMode, PermissionConfig};
+use crate::protocol::ApiProtocol;
+
+/// 默认用户级 hac 配置与状态根目录（`~/.happycode`），放于底层避免 `memory`/`session`/`config` 循环依赖
+pub fn default_home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join(".happycode")
+}
+
+/// 自动记忆召回策略（放于 `config_file` 作为值类型单一真值源，消除 `config_file <-> memory` 环）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryRecallMode {
+    /// 自动（默认）：优先用轻量 LLM 语义精选，失败或超时自动降级到本地高阈值匹配
+    #[default]
+    Auto,
+    /// 仅本地词法与字符匹配（零额外网络请求与费用）
+    Local,
+    /// 关闭自动召回（仍允许模型按需用 list_dir / read_file 主动查阅记忆目录）
+    Off,
+}
+
+impl MemoryRecallMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Local, Self::Off];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Local => "local",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动语义召回",
+            Self::Local => "仅本地匹配",
+            Self::Off => "关闭自动召回",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Auto => "每轮语义筛选相关记忆，失败时降级为本地匹配",
+            Self::Local => "仅按本地关键词/词元匹配召回，零额外请求",
+            Self::Off => "不自动注入，由模型按需查阅记忆目录",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| s.trim().eq_ignore_ascii_case(mode.as_str()))
+    }
+}
 
 /// hac 识别的顶层配置键（用于区分项目内 hac 配置与他工具的 `config.toml`）
 pub const KNOWN_KEYS: &[&str] = &[
@@ -17,6 +74,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "url",
     "api_key",
     "key",
+    "protocol",
     "model",
     "context_window",
     "reasoning_effort",
@@ -108,6 +166,8 @@ pub struct FileModelProfile {
     #[serde(default, alias = "key")]
     pub api_key: Option<String>,
     #[serde(default)]
+    pub protocol: Option<ApiProtocol>,
+    #[serde(default)]
     pub context_window: Option<u64>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
@@ -120,6 +180,8 @@ pub struct FileConfig {
     pub base_url: Option<String>,
     #[serde(default, alias = "key")]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<ApiProtocol>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -208,6 +270,46 @@ pub fn write_setting(path: &Path, path_in_file: &[&str], value: &str) -> Result<
     }
     match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
         // 沿用原值的前后空白与行尾注释
+        Some(current) => {
+            let decor = current.decor().clone();
+            *current = value.into();
+            *current.decor_mut() = decor;
+        }
+        None => {
+            table.insert(key, toml_edit::value(value));
+        }
+    }
+
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    atomic_file::replace(&target, doc.to_string().as_bytes())
+        .with_context(|| format!("写入配置文件失败：{}", target.display()))
+}
+
+/// 修改配置文件的一个布尔字段（若父表不存在则自动创建，如 `[sandbox]`），其余内容与注释保持不变。
+pub fn write_bool_setting(path: &Path, path_in_file: &[&str], value: bool) -> Result<()> {
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let exists = target.exists();
+    let mut doc = match exists {
+        true => read_document(&target)?,
+        false => toml_edit::DocumentMut::new(),
+    };
+    if !doc.is_empty() && !matches!(FileConfig::parse(&doc.to_string()), Ok(Some(_))) {
+        bail!("{} 已不是 hac 的配置", target.display());
+    }
+    let (key, tables) = path_in_file.split_last().context("缺少配置项名称")?;
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for name in tables {
+        if table.get(name).is_none() {
+            table.insert(name, toml_edit::Item::Table(toml_edit::Table::new()));
+        }
+        table = table
+            .get_mut(name)
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .with_context(|| format!("配置项 [{}] 不是合法表结构", tables.join(".")))?;
+    }
+    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
         Some(current) => {
             let decor = current.decor().clone();
             *current = value.into();

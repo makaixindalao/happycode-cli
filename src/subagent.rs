@@ -561,72 +561,44 @@ pub async fn run_subagent_dag<C: LlmClient>(
         let wave_num = wave_idx + 1;
 
         if cancel.is_cancelled() {
-            for &idx in wave_indices {
-                let report = record_unrun_report(
-                    &env.subagents_dir,
-                    &trace_ids[idx],
-                    &specs[idx],
-                    SubagentStatus::Cancelled,
-                    "任务因取消信号而未启动".to_string(),
-                    Vec::new(),
-                );
-                unit_status.insert(specs[idx].task_id.clone(), report.status);
-                reports.push(report);
-            }
+            record_unrun_wave(
+                &env.subagents_dir,
+                &specs,
+                &trace_ids,
+                wave_indices,
+                SubagentStatus::Cancelled,
+                "任务因取消信号而未启动",
+                false,
+                &mut unit_status,
+                &mut reports,
+            );
             continue;
         }
 
         if let Some(reason) = &paused_reason {
-            for &idx in wave_indices {
-                let msg = format!("已暂停：前置波次发生冲突，暂不执行后续波次（{reason}）");
-                let report = record_unrun_report(
-                    &env.subagents_dir,
-                    &trace_ids[idx],
-                    &specs[idx],
-                    SubagentStatus::Failed,
-                    msg.clone(),
-                    vec![msg],
-                );
-                unit_status.insert(specs[idx].task_id.clone(), report.status);
-                reports.push(report);
-            }
+            let msg = format!("已暂停：前置波次发生冲突，暂不执行后续波次（{reason}）");
+            record_unrun_wave(
+                &env.subagents_dir,
+                &specs,
+                &trace_ids,
+                wave_indices,
+                SubagentStatus::Failed,
+                &msg,
+                true,
+                &mut unit_status,
+                &mut reports,
+            );
             continue;
         }
 
-        let mut runnable_indices = Vec::new();
-        for &idx in wave_indices {
-            let spec = &specs[idx];
-            let failed_deps: Vec<String> = spec
-                .depends_on
-                .iter()
-                .filter(|dep| unit_status.get(dep.as_str()) != Some(&SubagentStatus::Completed))
-                .map(|dep| {
-                    let st = unit_status
-                        .get(dep.as_str())
-                        .map_or("missing", |s| s.as_str());
-                    format!("{dep}({st})")
-                })
-                .collect();
-            if !failed_deps.is_empty() {
-                let msg = format!(
-                    "已跳过：前置依赖未成功完成: {}",
-                    failed_deps.join(", ")
-                );
-                let report = record_unrun_report(
-                    &env.subagents_dir,
-                    &trace_ids[idx],
-                    spec,
-                    SubagentStatus::Failed,
-                    msg.clone(),
-                    vec![msg],
-                );
-                unit_status.insert(spec.task_id.clone(), report.status);
-                reports.push(report);
-                continue;
-            }
-            runnable_indices.push(idx);
-        }
-
+        let runnable_indices = partition_wave_runnable(
+            &env.subagents_dir,
+            &specs,
+            &trace_ids,
+            wave_indices,
+            &mut unit_status,
+            &mut reports,
+        );
         if runnable_indices.is_empty() {
             continue;
         }
@@ -653,195 +625,43 @@ pub async fn run_subagent_dag<C: LlmClient>(
             units: wave_unit_names,
         });
 
-        let has_shared_writable = planned
-            .iter()
-            .any(|u| matches!(u.track, IsolationTrack::OwnedPaths | IsolationTrack::Direct));
-        if has_shared_writable && let Some(cp_store) = &env.checkpoints {
-            let cp_result = {
-                let mut cp = cp_store.lock().await;
-                cp.capture(
-                    CheckpointTrigger::PreWaveMerge,
-                    format!("wave-{wave_num}-pre-write"),
-                    0,
-                )
-            };
-            match cp_result {
-                Ok(summary) => {
-                    tracing::info!(
-                        wave = wave_num,
-                        checkpoint_id = %summary.id,
-                        file_count = summary.file_count,
-                        "非 worktree 可写波次执行前自动快照完成"
-                    );
-                    checkpoint_ids.push(summary.id);
-                }
-                Err(err) => {
-                    let reason = format!(
-                        "第 {wave_num} 波次执行前创建 PreWaveMerge Checkpoint 失败，已阻断写入并暂停后续波次: {err:#}"
-                    );
-                    for unit in &planned {
-                        let spec = &specs[unit.spec_idx];
-                        let report = record_unrun_report(
-                            &env.subagents_dir,
-                            &trace_ids[unit.spec_idx],
-                            spec,
-                            SubagentStatus::Failed,
-                            reason.clone(),
-                            vec![reason.clone()],
-                        );
-                        unit_status.insert(spec.task_id.clone(), report.status);
-                        reports.push(report);
-                    }
-                    on_progress(SubagentProgress::WaveMerged {
-                        wave: wave_num,
-                        clean: false,
-                        summary: reason.clone(),
-                    });
-                    paused_reason = Some(reason);
-                    continue;
-                }
-            }
+        if let Some(reason) = capture_shared_write_checkpoint(
+            env,
+            wave_num,
+            &planned,
+            &specs,
+            &trace_ids,
+            &mut checkpoint_ids,
+            &mut unit_status,
+            &mut reports,
+            &mut on_progress,
+        )
+        .await
+        {
+            paused_reason = Some(reason);
+            continue;
         }
-
-        let has_read_only = planned.iter().any(|u| u.read_only);
-        let shared_ro_tools = if has_read_only {
-            let ro_policy = build_subagent_sandbox_policy(env, env.tools.root(), true);
-            Some(
-                env.tools
-                    .with_isolation(env.tools.root().to_path_buf(), ro_policy)
-                    .context("创建只读共享 ToolBox 失败")?,
-            )
-        } else {
-            None
-        };
-
-        let needs_worktree = planned.iter().any(|u| u.track == IsolationTrack::Worktree);
-        let mut wt_guard = if needs_worktree {
-            let wt_mgr = env
-                .worktrees
-                .as_ref()
-                .context("内部错误：规划为 Worktree 隔离但缺少 WorktreeManager")?;
-            let baseline = wt_mgr
-                .create_baseline_commit()
-                .with_context(|| format!("为第 {wave_num} 波次创建基线 commit 失败"))?;
-            Some(WaveWorktreeGuard {
-                manager: Arc::clone(wt_mgr),
-                baseline,
-                handles: Vec::new(),
-            })
-        } else {
-            None
-        };
 
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<SubagentProgress>();
         let wave_cancel = cancel.child_token();
-        let mut tasks = Vec::with_capacity(planned.len());
-        let mut wt_handles_by_spec: HashMap<usize, WorktreeHandle> = HashMap::new();
-
-        for unit in &planned {
-            let spec = specs[unit.spec_idx].clone();
-            let base_trace_id = trace_ids[unit.spec_idx].clone();
-
-            let (child_tools, child_hooks, child_mcp, worktree_root) = match unit.track {
-                IsolationTrack::ReadOnly => (
-                    shared_ro_tools
-                        .as_ref()
-                        .expect("已初始化共享只读 ToolBox")
-                        .clone(),
-                    Arc::clone(&env.hooks),
-                    Arc::clone(&env.mcp),
-                    None,
-                ),
-                IsolationTrack::Worktree => {
-                    let guard = wt_guard.as_mut().expect("已初始化 WaveWorktreeGuard");
-                    let wt_unit_id = &wt_ids[unit.spec_idx];
-                    let handle = guard
-                        .manager
-                        .create_worktree(wt_unit_id, &guard.baseline)
-                        .with_context(|| {
-                            format!("为任务 `{}` 创建隔离 worktree 失败", spec.task_id)
-                        })?;
-                    wt_handles_by_spec.insert(unit.spec_idx, handle.clone());
-                    guard.handles.push(handle.clone());
-                    let child_root = resolve_worktree_subdir(
-                        env.tools.root(),
-                        guard.manager.repo_root(),
-                        &handle.path,
-                    )
-                    .with_context(|| {
-                        format!("映射任务 `{}` 的 worktree 子目录失败", spec.task_id)
-                    })?;
-                    let write_policy = build_subagent_sandbox_policy(env, &child_root, false);
-                    let child_tools = env
-                        .tools
-                        .with_isolation(child_root.clone(), write_policy)
-                        .with_context(|| {
-                            format!("为任务 `{}` 创建 Worktree ToolBox 失败", spec.task_id)
-                        })?;
-                    let child_hooks = Arc::new(env.hooks.with_work_dir(&child_root));
-                    let child_mcp = Arc::new(env.mcp.with_work_dir(child_root.clone()));
-                    (child_tools, child_hooks, child_mcp, Some(child_root))
-                }
-                IsolationTrack::OwnedPaths | IsolationTrack::Direct => {
-                    let root = env.tools.root().to_path_buf();
-                    let write_policy = build_subagent_sandbox_policy(env, &root, false);
-                    let child_tools = env
-                        .tools
-                        .with_isolation(root, write_policy)
-                        .with_context(|| {
-                            format!("为任务 `{}` 创建隔离 ToolBox 失败", spec.task_id)
-                        })?;
-                    (child_tools, Arc::clone(&env.hooks), Arc::clone(&env.mcp), None)
-                }
-            };
-
-            let child_permissions = if unit.enforce_owned_paths {
-                env.permissions.with_owned_paths(spec.owned_paths.clone())
-            } else {
-                env.permissions.clone()
-            };
-
-            let is_worktree_isolated = worktree_root.is_some();
-            // 任何未做物理 worktree 隔离且启用了 owned_paths 的写手，均禁用无法静态证明写范围的命令/外部调用
-            let restrict_to_owned_safe_tools = !is_worktree_isolated && unit.enforce_owned_paths;
-            let ctx = UnitExecutionCtx {
-                id: unit.spec_idx + 1,
-                spec_idx: unit.spec_idx,
-                spec,
-                role_def: unit.role_def.clone(),
-                target: unit.target.clone(),
-                parent_mode: env.mode,
-                read_only: unit.read_only,
-                effective_isolation: unit.effective_isolation,
-                enforce_owned_paths: unit.enforce_owned_paths,
-                restrict_to_owned_safe_tools,
-                is_worktree_isolated,
-                worktree_root,
-                tools: child_tools,
-                permissions: child_permissions,
-                allowed_tools: env.allowed_tools.clone(),
-                subagents_dir: env.subagents_dir.clone(),
-                base_trace_id: base_trace_id.clone(),
-                child_session_id: format!("{}-sub-{base_trace_id}", env.session_id),
-                client: Arc::clone(&env.client),
-                project_guide: env.project_guide.clone(),
-                skills: Arc::clone(&env.skills),
-                mcp: child_mcp,
-                hooks: child_hooks,
-                cancel: wave_cancel.clone(),
-                progress_tx: progress_tx.clone(),
-            };
-            tasks.push(run_single_unit(ctx));
-        }
+        let (ctxs, mut wt_guard, wt_handles_by_spec) = prepare_wave_unit_contexts(
+            env,
+            wave_num,
+            &planned,
+            &specs,
+            &trace_ids,
+            &wt_ids,
+            &wave_cancel,
+            &progress_tx,
+        )?;
         drop(progress_tx);
 
+        let tasks = ctxs.into_iter().map(run_single_unit);
         let mut batch_fut = pin!(join_all(tasks));
         let mut wave_results = loop {
             tokio::select! {
                 biased;
-                Some(evt) = progress_rx.recv() => {
-                    on_progress(evt);
-                }
+                Some(evt) = progress_rx.recv() => on_progress(evt),
                 res = &mut batch_fut => break res,
             }
         };
@@ -864,214 +684,20 @@ pub async fn run_subagent_dag<C: LlmClient>(
                         .push("波次在合并前已取消，worktree 改动已丢弃且未合入主工作区".to_string());
                 }
             }
-            for (spec_idx, report, mut trace_opt) in wave_results {
-                finalize_wave_unit(spec_idx + 1, &report, trace_opt.as_mut(), &mut on_progress);
-                unit_status.insert(report.task_id.clone(), report.status);
-                reports.push(report);
-            }
-            continue;
-        }
-
-        // 若存在 worktree 单元：捕获已完成单元增量 -> 强制 PreWaveMerge Checkpoint -> merge_wave -> 清理 worktree
-        if let Some(guard) = wt_guard.take() {
-            let mut diffs: Vec<WorktreeDiff> = Vec::new();
-            let mut wt_unit_to_report_idx: HashMap<String, usize> = HashMap::new();
-
-            for (pos, (spec_idx, report, _trace)) in wave_results.iter_mut().enumerate() {
-                let Some(handle) = wt_handles_by_spec.get(spec_idx) else {
-                    continue;
-                };
-                if report.status != SubagentStatus::Completed {
-                    report
-                        .risks
-                        .push("任务未完成，其隔离 worktree 改动未合入主工作区".to_string());
-                    continue;
-                }
-                match guard.manager.capture_changes(handle) {
-                    Ok(diff) => {
-                        report.modified_files = diff.modified_files.clone();
-                        if !diff.empty {
-                            wt_unit_to_report_idx.insert(diff.unit_id.clone(), pos);
-                            diffs.push(diff);
-                        }
-                    }
-                    Err(err) => {
-                        let msg = format!("捕获 worktree 变更补丁失败，未合入主工作区: {err:#}");
-                        report.status = SubagentStatus::Failed;
-                        report.summary = format!("{}\n{msg}", report.summary);
-                        report.risks.push(msg);
-                    }
-                }
-            }
-
-            if !diffs.is_empty() {
-                let checkpoint_result = match &env.checkpoints {
-                    None => Err(anyhow::anyhow!(
-                        "未配置 CheckpointStore，无法在合入前创建 PreWaveMerge 保护快照"
-                    )),
-                    Some(cp_store) => {
-                        let mut cp = cp_store.lock().await;
-                        cp.capture(
-                            CheckpointTrigger::PreWaveMerge,
-                            format!("wave-{wave_num}-pre-merge"),
-                            0,
-                        )
-                    }
-                };
-
-                match checkpoint_result {
-                    Err(err) => {
-                        let reason = format!(
-                            "第 {wave_num} 波次合入前创建 PreWaveMerge Checkpoint 失败，已暂停合入以保护工作区: {err:#}"
-                        );
-                        for &pos in wt_unit_to_report_idx.values() {
-                            let (_, report, _) = &mut wave_results[pos];
-                            report.status = SubagentStatus::Failed;
-                            report.risks.push(reason.clone());
-                            report.summary = format!("{}\n{reason}", report.summary);
-                        }
-                        on_progress(SubagentProgress::WaveMerged {
-                            wave: wave_num,
-                            clean: false,
-                            summary: reason.clone(),
-                        });
-                        paused_reason = Some(reason);
-                    }
-                    Ok(summary) => {
-                        tracing::info!(
-                            wave = wave_num,
-                            checkpoint_id = %summary.id,
-                            file_count = summary.file_count,
-                            "波次合入前自动快照完成"
-                        );
-                        checkpoint_ids.push(summary.id);
-
-                        match allocate_unique_patch_dir(&env.subagents_dir, wave_num) {
-                            Err(err) => {
-                                let reason = format!(
-                                    "第 {wave_num} 波次创建补丁归档目录失败，已暂停合入以保护工作区: {err:#}"
-                                );
-                                for &pos in wt_unit_to_report_idx.values() {
-                                    let (_, report, _) = &mut wave_results[pos];
-                                    report.status = SubagentStatus::Failed;
-                                    report.risks.push(reason.clone());
-                                    report.summary = format!("{}\n{reason}", report.summary);
-                                }
-                                on_progress(SubagentProgress::WaveMerged {
-                                    wave: wave_num,
-                                    clean: false,
-                                    summary: reason.clone(),
-                                });
-                                paused_reason = Some(reason);
-                            }
-                            Ok(patch_archive_dir) => {
-                                match guard.manager.merge_wave(&diffs, &patch_archive_dir) {
-                                    Ok(outcome) => {
-                                        match &outcome {
-                                            MergeOutcome::Clean {
-                                                merged_units,
-                                                merged_files,
-                                            } => {
-                                                let _ = fs::remove_dir(&patch_archive_dir);
-                                                let summary = format!(
-                                                    "无冲突合入 {} 个单元（{} 个文件）",
-                                                    merged_units.len(),
-                                                    merged_files.len()
-                                                );
-                                                on_progress(SubagentProgress::WaveMerged {
-                                                    wave: wave_num,
-                                                    clean: true,
-                                                    summary,
-                                                });
-                                            }
-                                            MergeOutcome::Conflict {
-                                                merged_units,
-                                                conflicts,
-                                            } => {
-                                                let mut detail_parts =
-                                                    Vec::with_capacity(conflicts.len());
-                                                for conflict in conflicts {
-                                                    let files_desc = if conflict
-                                                        .conflicting_files
-                                                        .is_empty()
-                                                    {
-                                                        "(未指定文件)".to_string()
-                                                    } else {
-                                                        conflict.conflicting_files.join(", ")
-                                                    };
-                                                    let patch_desc = conflict
-                                                        .patch_path
-                                                        .as_ref()
-                                                        .map(|p| p.display().to_string())
-                                                        .unwrap_or_else(|| {
-                                                            "(补丁归档失败)".to_string()
-                                                        });
-                                                    let item_desc = format!(
-                                                        "{} 冲突文件=[{}] patch={}",
-                                                        conflict.unit_id, files_desc, patch_desc
-                                                    );
-                                                    detail_parts.push(item_desc.clone());
-                                                    if let Some(&pos) = wt_unit_to_report_idx
-                                                        .get(&conflict.unit_id)
-                                                    {
-                                                        let (_, report, _) =
-                                                            &mut wave_results[pos];
-                                                        report.status = SubagentStatus::Failed;
-                                                        let msg = format!(
-                                                            "波次合并冲突未合入：{}；冲突文件=[{}]；patch={patch_desc}",
-                                                            conflict.reason, files_desc
-                                                        );
-                                                        report.risks.push(msg.clone());
-                                                        report.summary = format!(
-                                                            "{}\n{msg}",
-                                                            report.summary
-                                                        );
-                                                    }
-                                                }
-                                                let summary = format!(
-                                                    "第 {wave_num} 波次合并冲突（已合入 {} 个，冲突 {} 个）：{}",
-                                                    merged_units.len(),
-                                                    conflicts.len(),
-                                                    detail_parts.join("；")
-                                                );
-                                                on_progress(SubagentProgress::WaveMerged {
-                                                    wave: wave_num,
-                                                    clean: false,
-                                                    summary: summary.clone(),
-                                                });
-                                                paused_reason = Some(summary);
-                                            }
-                                        }
-                                        merge_outcomes.push((wave_num, outcome));
-                                    }
-                                    Err(err) => {
-                                        let _ = fs::remove_dir(&patch_archive_dir);
-                                        let reason = format!(
-                                            "第 {wave_num} 波次执行 merge_wave 失败，已暂停后续波次: {err:#}"
-                                        );
-                                        for &pos in wt_unit_to_report_idx.values() {
-                                            let (_, report, _) = &mut wave_results[pos];
-                                            report.status = SubagentStatus::Failed;
-                                            report.risks.push(reason.clone());
-                                            report.summary =
-                                                format!("{}\n{reason}", report.summary);
-                                        }
-                                        on_progress(SubagentProgress::WaveMerged {
-                                            wave: wave_num,
-                                            clean: false,
-                                            summary: reason.clone(),
-                                        });
-                                        paused_reason = Some(reason);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 显式立即回收本波次全部临时 worktree，确保下一波次基线与最终目录均无残留
-            guard.cleanup();
+        } else if let Some(guard) = wt_guard.take()
+            && let Some(reason) = merge_worktree_wave(
+                env,
+                wave_num,
+                guard,
+                &wt_handles_by_spec,
+                &mut wave_results,
+                &mut checkpoint_ids,
+                &mut merge_outcomes,
+                &mut on_progress,
+            )
+            .await
+        {
+            paused_reason = Some(reason);
         }
 
         // 波次合入/取消裁决全部落定后，一次性写入权威 done 记录并发送 Done 事件
@@ -1088,6 +714,496 @@ pub async fn run_subagent_dag<C: LlmClient>(
         merge_outcomes,
         checkpoint_ids,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_unrun_wave(
+    subagents_dir: &Path,
+    specs: &[SubagentSpec],
+    trace_ids: &[String],
+    wave_indices: &[usize],
+    status: SubagentStatus,
+    msg: &str,
+    with_risk: bool,
+    unit_status: &mut HashMap<String, SubagentStatus>,
+    reports: &mut Vec<SubagentReport>,
+) {
+    let risks = if with_risk {
+        vec![msg.to_string()]
+    } else {
+        Vec::new()
+    };
+    for &idx in wave_indices {
+        let report = record_unrun_report(
+            subagents_dir,
+            &trace_ids[idx],
+            &specs[idx],
+            status,
+            msg.to_string(),
+            risks.clone(),
+        );
+        unit_status.insert(specs[idx].task_id.clone(), report.status);
+        reports.push(report);
+    }
+}
+
+fn partition_wave_runnable(
+    subagents_dir: &Path,
+    specs: &[SubagentSpec],
+    trace_ids: &[String],
+    wave_indices: &[usize],
+    unit_status: &mut HashMap<String, SubagentStatus>,
+    reports: &mut Vec<SubagentReport>,
+) -> Vec<usize> {
+    let mut runnable = Vec::new();
+    for &idx in wave_indices {
+        let spec = &specs[idx];
+        let failed_deps: Vec<String> = spec
+            .depends_on
+            .iter()
+            .filter(|dep| unit_status.get(dep.as_str()) != Some(&SubagentStatus::Completed))
+            .map(|dep| {
+                let st = unit_status
+                    .get(dep.as_str())
+                    .map_or("missing", |s| s.as_str());
+                format!("{dep}({st})")
+            })
+            .collect();
+        if !failed_deps.is_empty() {
+            let msg = format!("已跳过：前置依赖未成功完成: {}", failed_deps.join(", "));
+            let report = record_unrun_report(
+                subagents_dir,
+                &trace_ids[idx],
+                spec,
+                SubagentStatus::Failed,
+                msg.clone(),
+                vec![msg],
+            );
+            unit_status.insert(spec.task_id.clone(), report.status);
+            reports.push(report);
+            continue;
+        }
+        runnable.push(idx);
+    }
+    runnable
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn capture_shared_write_checkpoint<C: LlmClient>(
+    env: &SubagentEnv<C>,
+    wave_num: usize,
+    planned: &[PlannedUnit],
+    specs: &[SubagentSpec],
+    trace_ids: &[String],
+    checkpoint_ids: &mut Vec<String>,
+    unit_status: &mut HashMap<String, SubagentStatus>,
+    reports: &mut Vec<SubagentReport>,
+    on_progress: &mut (impl FnMut(SubagentProgress) + Send),
+) -> Option<String> {
+    let has_shared_writable = planned
+        .iter()
+        .any(|u| matches!(u.track, IsolationTrack::OwnedPaths | IsolationTrack::Direct));
+    if !has_shared_writable {
+        return None;
+    }
+    let cp_store = env.checkpoints.as_ref()?;
+    let cp_result = {
+        let mut cp = cp_store.lock().await;
+        cp.capture(
+            CheckpointTrigger::PreWaveMerge,
+            format!("wave-{wave_num}-pre-write"),
+            0,
+        )
+    };
+    match cp_result {
+        Ok(summary) => {
+            tracing::info!(
+                wave = wave_num,
+                checkpoint_id = %summary.id,
+                file_count = summary.file_count,
+                "非 worktree 可写波次执行前自动快照完成"
+            );
+            checkpoint_ids.push(summary.id);
+            None
+        }
+        Err(err) => {
+            let reason = format!(
+                "第 {wave_num} 波次执行前创建 PreWaveMerge Checkpoint 失败，已阻断写入并暂停后续波次: {err:#}"
+            );
+            for unit in planned {
+                let spec = &specs[unit.spec_idx];
+                let report = record_unrun_report(
+                    &env.subagents_dir,
+                    &trace_ids[unit.spec_idx],
+                    spec,
+                    SubagentStatus::Failed,
+                    reason.clone(),
+                    vec![reason.clone()],
+                );
+                unit_status.insert(spec.task_id.clone(), report.status);
+                reports.push(report);
+            }
+            on_progress(SubagentProgress::WaveMerged {
+                wave: wave_num,
+                clean: false,
+                summary: reason.clone(),
+            });
+            Some(reason)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prepare_wave_unit_contexts<C: LlmClient>(
+    env: &SubagentEnv<C>,
+    wave_num: usize,
+    planned: &[PlannedUnit],
+    specs: &[SubagentSpec],
+    trace_ids: &[String],
+    wt_ids: &[String],
+    wave_cancel: &CancellationToken,
+    progress_tx: &mpsc::UnboundedSender<SubagentProgress>,
+) -> Result<(
+    Vec<UnitExecutionCtx<C>>,
+    Option<WaveWorktreeGuard>,
+    HashMap<usize, WorktreeHandle>,
+)> {
+    let has_read_only = planned.iter().any(|u| u.read_only);
+    let shared_ro_tools = if has_read_only {
+        let ro_policy = build_subagent_sandbox_policy(env, env.tools.root(), true);
+        Some(
+            env.tools
+                .with_isolation(env.tools.root().to_path_buf(), ro_policy)
+                .context("创建只读共享 ToolBox 失败")?,
+        )
+    } else {
+        None
+    };
+
+    let needs_worktree = planned.iter().any(|u| u.track == IsolationTrack::Worktree);
+    let mut wt_guard = if needs_worktree {
+        let wt_mgr = env
+            .worktrees
+            .as_ref()
+            .context("内部错误：规划为 Worktree 隔离但缺少 WorktreeManager")?;
+        let baseline = wt_mgr
+            .create_baseline_commit()
+            .with_context(|| format!("为第 {wave_num} 波次创建基线 commit 失败"))?;
+        Some(WaveWorktreeGuard {
+            manager: Arc::clone(wt_mgr),
+            baseline,
+            handles: Vec::new(),
+        })
+    } else {
+        None
+    };
+
+    let mut ctxs = Vec::with_capacity(planned.len());
+    let mut wt_handles_by_spec: HashMap<usize, WorktreeHandle> = HashMap::new();
+
+    for unit in planned {
+        let spec = specs[unit.spec_idx].clone();
+        let base_trace_id = trace_ids[unit.spec_idx].clone();
+
+        let (child_tools, child_hooks, child_mcp, worktree_root) = match unit.track {
+            IsolationTrack::ReadOnly => (
+                shared_ro_tools
+                    .as_ref()
+                    .expect("已初始化共享只读 ToolBox")
+                    .clone(),
+                Arc::clone(&env.hooks),
+                Arc::clone(&env.mcp),
+                None,
+            ),
+            IsolationTrack::Worktree => {
+                let guard = wt_guard.as_mut().expect("已初始化 WaveWorktreeGuard");
+                let wt_unit_id = &wt_ids[unit.spec_idx];
+                let handle = guard
+                    .manager
+                    .create_worktree(wt_unit_id, &guard.baseline)
+                    .with_context(|| format!("为任务 `{}` 创建隔离 worktree 失败", spec.task_id))?;
+                wt_handles_by_spec.insert(unit.spec_idx, handle.clone());
+                guard.handles.push(handle.clone());
+                let child_root = resolve_worktree_subdir(
+                    env.tools.root(),
+                    guard.manager.repo_root(),
+                    &handle.path,
+                )
+                .with_context(|| format!("映射任务 `{}` 的 worktree 子目录失败", spec.task_id))?;
+                let write_policy = build_subagent_sandbox_policy(env, &child_root, false);
+                let child_tools = env
+                    .tools
+                    .with_isolation(child_root.clone(), write_policy)
+                    .with_context(|| format!("为任务 `{}` 创建 Worktree ToolBox 失败", spec.task_id))?;
+                let child_hooks = Arc::new(env.hooks.with_work_dir(&child_root));
+                let child_mcp = Arc::new(env.mcp.with_work_dir(child_root.clone()));
+                (child_tools, child_hooks, child_mcp, Some(child_root))
+            }
+            IsolationTrack::OwnedPaths | IsolationTrack::Direct => {
+                let root = env.tools.root().to_path_buf();
+                let write_policy = build_subagent_sandbox_policy(env, &root, false);
+                let child_tools = env
+                    .tools
+                    .with_isolation(root, write_policy)
+                    .with_context(|| format!("为任务 `{}` 创建隔离 ToolBox 失败", spec.task_id))?;
+                (child_tools, Arc::clone(&env.hooks), Arc::clone(&env.mcp), None)
+            }
+        };
+
+        let child_permissions = if unit.enforce_owned_paths {
+            env.permissions.with_owned_paths(spec.owned_paths.clone())
+        } else {
+            env.permissions.clone()
+        };
+
+        let is_worktree_isolated = worktree_root.is_some();
+        let restrict_to_owned_safe_tools = !is_worktree_isolated && unit.enforce_owned_paths;
+        ctxs.push(UnitExecutionCtx {
+            id: unit.spec_idx + 1,
+            spec_idx: unit.spec_idx,
+            spec,
+            role_def: unit.role_def.clone(),
+            target: unit.target.clone(),
+            parent_mode: env.mode,
+            read_only: unit.read_only,
+            effective_isolation: unit.effective_isolation,
+            enforce_owned_paths: unit.enforce_owned_paths,
+            restrict_to_owned_safe_tools,
+            is_worktree_isolated,
+            worktree_root,
+            tools: child_tools,
+            permissions: child_permissions,
+            allowed_tools: env.allowed_tools.clone(),
+            subagents_dir: env.subagents_dir.clone(),
+            base_trace_id: base_trace_id.clone(),
+            child_session_id: format!("{}-sub-{base_trace_id}", env.session_id),
+            client: Arc::clone(&env.client),
+            project_guide: env.project_guide.clone(),
+            skills: Arc::clone(&env.skills),
+            mcp: child_mcp,
+            hooks: child_hooks,
+            cancel: wave_cancel.clone(),
+            progress_tx: progress_tx.clone(),
+        });
+    }
+
+    Ok((ctxs, wt_guard, wt_handles_by_spec))
+}
+
+/// 捕获 worktree 单元改动、创建合入前保护快照、合入主工作区并立即清理临时 worktree
+#[allow(clippy::too_many_arguments)]
+async fn merge_worktree_wave<C: LlmClient>(
+    env: &SubagentEnv<C>,
+    wave_num: usize,
+    guard: WaveWorktreeGuard,
+    wt_handles_by_spec: &HashMap<usize, WorktreeHandle>,
+    wave_results: &mut [(usize, SubagentReport, Option<TraceWriter>)],
+    checkpoint_ids: &mut Vec<String>,
+    merge_outcomes: &mut Vec<(usize, MergeOutcome)>,
+    on_progress: &mut (impl FnMut(SubagentProgress) + Send),
+) -> Option<String> {
+    let mut diffs: Vec<WorktreeDiff> = Vec::new();
+    let mut wt_unit_to_report_idx: HashMap<String, usize> = HashMap::new();
+
+    for (pos, (spec_idx, report, _trace)) in wave_results.iter_mut().enumerate() {
+        let Some(handle) = wt_handles_by_spec.get(spec_idx) else {
+            continue;
+        };
+        if report.status != SubagentStatus::Completed {
+            report
+                .risks
+                .push("任务未完成，其隔离 worktree 改动未合入主工作区".to_string());
+            continue;
+        }
+        match guard.manager.capture_changes(handle) {
+            Ok(diff) => {
+                report.modified_files = diff.modified_files.clone();
+                if !diff.empty {
+                    wt_unit_to_report_idx.insert(diff.unit_id.clone(), pos);
+                    diffs.push(diff);
+                }
+            }
+            Err(err) => {
+                let msg = format!("捕获 worktree 变更补丁失败，未合入主工作区: {err:#}");
+                report.status = SubagentStatus::Failed;
+                report.summary = format!("{}\n{msg}", report.summary);
+                report.risks.push(msg);
+            }
+        }
+    }
+
+    let mut paused_reason = None;
+    if !diffs.is_empty() {
+        paused_reason = apply_worktree_wave_diffs(
+            env,
+            wave_num,
+            &guard,
+            &diffs,
+            &wt_unit_to_report_idx,
+            wave_results,
+            checkpoint_ids,
+            merge_outcomes,
+            on_progress,
+        )
+        .await;
+    }
+
+    // 显式立即回收本波次全部临时 worktree，确保下一波次基线与最终目录均无残留
+    guard.cleanup();
+    paused_reason
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_worktree_wave_diffs<C: LlmClient, F: FnMut(SubagentProgress) + Send>(
+    env: &SubagentEnv<C>,
+    wave_num: usize,
+    guard: &WaveWorktreeGuard,
+    diffs: &[WorktreeDiff],
+    wt_unit_to_report_idx: &HashMap<String, usize>,
+    wave_results: &mut [(usize, SubagentReport, Option<TraceWriter>)],
+    checkpoint_ids: &mut Vec<String>,
+    merge_outcomes: &mut Vec<(usize, MergeOutcome)>,
+    on_progress: &mut F,
+) -> Option<String> {
+    let fail_all = |reason: String,
+                    wave_results: &mut [(usize, SubagentReport, Option<TraceWriter>)],
+                    on_progress: &mut F| {
+        for &pos in wt_unit_to_report_idx.values() {
+            let (_, report, _) = &mut wave_results[pos];
+            report.status = SubagentStatus::Failed;
+            report.risks.push(reason.clone());
+            report.summary = format!("{}\n{reason}", report.summary);
+        }
+        on_progress(SubagentProgress::WaveMerged {
+            wave: wave_num,
+            clean: false,
+            summary: reason.clone(),
+        });
+        Some(reason)
+    };
+
+    let checkpoint_result = match &env.checkpoints {
+        None => Err(anyhow::anyhow!(
+            "未配置 CheckpointStore，无法在合入前创建 PreWaveMerge 保护快照"
+        )),
+        Some(cp_store) => {
+            let mut cp = cp_store.lock().await;
+            cp.capture(
+                CheckpointTrigger::PreWaveMerge,
+                format!("wave-{wave_num}-pre-merge"),
+                0,
+            )
+        }
+    };
+    let summary = match checkpoint_result {
+        Ok(s) => s,
+        Err(err) => {
+            return fail_all(
+                format!(
+                    "第 {wave_num} 波次合入前创建 PreWaveMerge Checkpoint 失败，已暂停合入以保护工作区: {err:#}"
+                ),
+                wave_results,
+                on_progress,
+            );
+        }
+    };
+    tracing::info!(
+        wave = wave_num,
+        checkpoint_id = %summary.id,
+        file_count = summary.file_count,
+        "波次合入前自动快照完成"
+    );
+    checkpoint_ids.push(summary.id);
+
+    let patch_archive_dir = match allocate_unique_patch_dir(&env.subagents_dir, wave_num) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return fail_all(
+                format!(
+                    "第 {wave_num} 波次创建补丁归档目录失败，已暂停合入以保护工作区: {err:#}"
+                ),
+                wave_results,
+                on_progress,
+            );
+        }
+    };
+
+    let outcome = match guard.manager.merge_wave(diffs, &patch_archive_dir) {
+        Ok(o) => o,
+        Err(err) => {
+            let _ = fs::remove_dir(&patch_archive_dir);
+            return fail_all(
+                format!("第 {wave_num} 波次执行 merge_wave 失败，已暂停后续波次: {err:#}"),
+                wave_results,
+                on_progress,
+            );
+        }
+    };
+
+    let paused = match &outcome {
+        MergeOutcome::Clean {
+            merged_units,
+            merged_files,
+        } => {
+            let _ = fs::remove_dir(&patch_archive_dir);
+            on_progress(SubagentProgress::WaveMerged {
+                wave: wave_num,
+                clean: true,
+                summary: format!(
+                    "无冲突合入 {} 个单元（{} 个文件）",
+                    merged_units.len(),
+                    merged_files.len()
+                ),
+            });
+            None
+        }
+        MergeOutcome::Conflict {
+            merged_units,
+            conflicts,
+        } => {
+            let mut detail_parts = Vec::with_capacity(conflicts.len());
+            for conflict in conflicts {
+                let files_desc = if conflict.conflicting_files.is_empty() {
+                    "(未指定文件)".to_string()
+                } else {
+                    conflict.conflicting_files.join(", ")
+                };
+                let patch_desc = conflict
+                    .patch_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(补丁归档失败)".to_string());
+                detail_parts.push(format!(
+                    "{} 冲突文件=[{}] patch={}",
+                    conflict.unit_id, files_desc, patch_desc
+                ));
+                if let Some(&pos) = wt_unit_to_report_idx.get(&conflict.unit_id) {
+                    let (_, report, _) = &mut wave_results[pos];
+                    report.status = SubagentStatus::Failed;
+                    let msg = format!(
+                        "波次合并冲突未合入：{}；冲突文件=[{}]；patch={patch_desc}",
+                        conflict.reason, files_desc
+                    );
+                    report.risks.push(msg.clone());
+                    report.summary = format!("{}\n{msg}", report.summary);
+                }
+            }
+            let summary = format!(
+                "第 {wave_num} 波次合并冲突（已合入 {} 个，冲突 {} 个）：{}",
+                merged_units.len(),
+                conflicts.len(),
+                detail_parts.join("；")
+            );
+            on_progress(SubagentProgress::WaveMerged {
+                wave: wave_num,
+                clean: false,
+                summary: summary.clone(),
+            });
+            Some(summary)
+        }
+    };
+    merge_outcomes.push((wave_num, outcome));
+    paused
 }
 
 fn finalize_wave_unit(
@@ -3390,6 +3506,7 @@ mod tests {
         let active_connection = Connection {
             base_url: "https://main.example/v1".to_string(),
             api_key: "main-key".to_string(),
+            protocol: crate::protocol::ApiProtocol::OpenAi,
         };
         let hooks_runner = HookRunner::new(&hooks, work_dir);
         SubagentEnv {
@@ -3407,8 +3524,6 @@ mod tests {
             skills: Arc::new(SkillRegistry::default()),
             mcp: Arc::new(McpManager::new(FileMcpConfig::default(), work_dir.to_path_buf())),
             hooks: Arc::new(hooks_runner),
-            // CheckpointStore 仅在 #[cfg(test)] 下含非 Send 的测试钩子字段，生产构建为 Send + Sync
-            #[allow(clippy::arc_with_non_send_sync)]
             checkpoints: Some(Arc::new(Mutex::new(checkpoints))),
             worktrees,
         }
@@ -3421,6 +3536,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: Some(vec![ToolCall {
                     id: id.to_string(),
                     kind: "function".to_string(),
@@ -3430,6 +3546,7 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             },
             usage: Some(Usage {
                 prompt_tokens: 10,
@@ -4292,6 +4409,7 @@ mod tests {
                         role: "assistant".to_string(),
                         content: None,
                         reasoning_content: None,
+                        thinking_blocks: Vec::new(),
                         tool_calls: Some(vec![
                             ToolCall {
                                 id: "c1".to_string(),
@@ -4313,6 +4431,7 @@ mod tests {
                             },
                         ]),
                         tool_call_id: None,
+                        images: Vec::new(),
                     },
                     usage: None,
                 })

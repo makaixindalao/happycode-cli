@@ -13,10 +13,35 @@ use super::output::{
     format_archive_notice, format_large_output_with_meta, spill_archive, truncate_head_tail,
 };
 use super::{MAX_OUTPUT_BYTES, ToolBox};
+use crate::config_file::SandboxMode;
+use crate::sandbox::SandboxStatus;
+
+/// 始终从子进程环境中剔除的 LLM API 密钥环境变量（防子命令或提示注入窃取主代理凭据）
+const STRIPPED_LLM_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENCODE_API_KEY",
+    "LLM_API_KEY",
+];
+
+/// 禁网沙箱下同步剔除的代理与宿主控制套接字环境变量
+const STRIPPED_NET_ENV_VARS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSH_AUTH_SOCK",
+    "DOCKER_HOST",
+];
 
 /// 命令执行超时与单流内存采集上限（2MB，同时保留头部与尾部滑动缓冲）
-const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
-const MAX_BASH_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_BASH_TIMEOUT_SECS: u64 = 60;
+const MAX_BASH_TIMEOUT_SECS: u64 = 600;
 const MAX_STREAM_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const STREAM_HEAD_PERCENT: usize = 35;
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -65,7 +90,26 @@ impl ToolBox {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        for var in STRIPPED_LLM_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        if self.sandbox_policy.mode != SandboxMode::Off && self.sandbox_policy.needs_unshare_net() {
+            for var in STRIPPED_NET_ENV_VARS {
+                cmd.env_remove(var);
+            }
+        }
+
         Ok(cmd)
+    }
+
+    /// 根据当前沙箱状态、模式与命令输出判定是否应附带独立 `[沙箱提示]`（不污染 `capture_notes`）。
+    pub(super) fn sandbox_hint(&self, stdout: &str, stderr: &str) -> Option<&'static str> {
+        if self.sandbox_policy.mode == SandboxMode::Off
+            || !matches!(self.sandbox.status(), SandboxStatus::Active { .. })
+        {
+            return None;
+        }
+        sandbox_hint_for_policy(self.sandbox_policy.mode, self.sandbox_policy.allow_network, stdout, stderr)
     }
 
     pub(super) async fn exec_bash(
@@ -220,77 +264,87 @@ impl ToolBox {
             Some(code) => format!("exit_code: {code}"),
             None => "exit_code: (被信号终止)".to_string(),
         };
+        let hint = (!status.success())
+            .then(|| self.sandbox_hint(&stdout.text, &stderr.text))
+            .flatten();
 
-        if !stdout_nonempty && !stderr_nonempty {
+        let mut rendered = if !stdout_nonempty && !stderr_nonempty {
             let empty_out = format!("{exit_desc}\n(无输出)");
-            return Ok(format_large_output_with_meta(
+            format_large_output_with_meta(
                 "bash",
                 &empty_out,
                 MAX_OUTPUT_BYTES,
                 self.outputs_dir.as_deref(),
                 capture_note.as_deref(),
-            ));
-        }
-
-        let mut combined = String::new();
-        combined.push_str(&exit_desc);
-        combined.push('\n');
-        if stdout_nonempty {
-            combined.push_str(&stdout.text);
-            if !stdout.text.ends_with('\n') {
-                combined.push('\n');
+            )
+        } else {
+            let mut combined = String::new();
+            combined.push_str(&exit_desc);
+            combined.push('\n');
+            if stdout_nonempty {
+                combined.push_str(&stdout.text);
+                if !stdout.text.ends_with('\n') {
+                    combined.push('\n');
+                }
             }
-        }
-        if stderr_nonempty {
-            combined.push_str("[stderr]\n");
-            combined.push_str(&stderr.text);
-            if !stderr.text.ends_with('\n') {
-                combined.push('\n');
+            if stderr_nonempty {
+                combined.push_str("[stderr]\n");
+                combined.push_str(&stderr.text);
+                if !stderr.text.ends_with('\n') {
+                    combined.push('\n');
+                }
             }
-        }
 
-        let combined_trimmed = combined.trim_end();
+            let combined_trimmed = combined.trim_end();
 
-        // 双流同时非空且合并后超出展示上限时，为两个流分别分配展示预算并各自保留头尾，
-        // 避免大 stderr 把 stdout 末尾的关键失败摘要挤出视野；合并文本仍统一落盘一份归档。
-        if stdout_nonempty && stderr_nonempty && combined_trimmed.len() > MAX_OUTPUT_BYTES {
-            let saved_path =
-                spill_archive("bash", combined_trimmed, self.outputs_dir.as_deref());
-            let stdout_body = stdout.text.trim_end();
-            let stderr_body = stderr.text.trim_end();
-            let content_budget = MAX_OUTPUT_BYTES.saturating_sub(exit_desc.len() + 32);
-            let half = content_budget / 2;
-            let (stdout_budget, stderr_budget) = if stdout_body.len() <= half {
-                (
-                    stdout_body.len(),
-                    content_budget.saturating_sub(stdout_body.len()),
-                )
-            } else if stderr_body.len() <= half {
-                (
-                    content_budget.saturating_sub(stderr_body.len()),
-                    stderr_body.len(),
+            // 双流同时非空且合并后超出展示上限时，为两个流分别分配展示预算并各自保留头尾，
+            // 避免大 stderr 把 stdout 末尾的关键失败摘要挤出视野；合并文本仍统一落盘一份归档。
+            if stdout_nonempty && stderr_nonempty && combined_trimmed.len() > MAX_OUTPUT_BYTES {
+                let saved_path =
+                    spill_archive("bash", combined_trimmed, self.outputs_dir.as_deref());
+                let stdout_body = stdout.text.trim_end();
+                let stderr_body = stderr.text.trim_end();
+                let content_budget = MAX_OUTPUT_BYTES.saturating_sub(exit_desc.len() + 32);
+                let half = content_budget / 2;
+                let (stdout_budget, stderr_budget) = if stdout_body.len() <= half {
+                    (
+                        stdout_body.len(),
+                        content_budget.saturating_sub(stdout_body.len()),
+                    )
+                } else if stderr_body.len() <= half {
+                    (
+                        content_budget.saturating_sub(stderr_body.len()),
+                        stderr_body.len(),
+                    )
+                } else {
+                    (half, content_budget.saturating_sub(half))
+                };
+
+                let stdout_view = truncate_head_tail(stdout_body, stdout_budget);
+                let stderr_view = truncate_head_tail(stderr_body, stderr_budget);
+                let archive_notice =
+                    format_archive_notice(saved_path.as_deref(), capture_note.as_deref());
+
+                format!(
+                    "{exit_desc}\n{stdout_view}\n[stderr]\n{stderr_view}\n... [{archive_notice}] ..."
                 )
             } else {
-                (half, content_budget.saturating_sub(half))
-            };
+                format_large_output_with_meta(
+                    "bash",
+                    combined_trimmed,
+                    MAX_OUTPUT_BYTES,
+                    self.outputs_dir.as_deref(),
+                    capture_note.as_deref(),
+                )
+            }
+        };
 
-            let stdout_view = truncate_head_tail(stdout_body, stdout_budget);
-            let stderr_view = truncate_head_tail(stderr_body, stderr_budget);
-            let archive_notice =
-                format_archive_notice(saved_path.as_deref(), capture_note.as_deref());
-
-            return Ok(format!(
-                "{exit_desc}\n{stdout_view}\n[stderr]\n{stderr_view}\n... [{archive_notice}] ..."
-            ));
+        if let Some(hint) = hint {
+            rendered.push_str("\n[沙箱提示] ");
+            rendered.push_str(hint);
         }
 
-        Ok(format_large_output_with_meta(
-            "bash",
-            combined_trimmed,
-            MAX_OUTPUT_BYTES,
-            self.outputs_dir.as_deref(),
-            capture_note.as_deref(),
-        ))
+        Ok(rendered)
     }
 }
 
@@ -298,6 +352,98 @@ enum Ending {
     Exited(ExitStatus),
     TimedOut,
     Cancelled,
+}
+
+/// 根据沙箱模式与输出特征生成精确的失败提示（供前台 `bash` 与后台 `bg_status` 复用）
+fn sandbox_hint_for_policy(
+    mode: SandboxMode,
+    allow_network: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Option<&'static str> {
+    if mode == SandboxMode::Off {
+        return None;
+    }
+
+    let stderr_lower = stderr.to_ascii_lowercase();
+    let stdout_lower = stdout.to_ascii_lowercase();
+    let any_stream = |pred: fn(&str) -> bool| pred(&stderr_lower) || pred(&stdout_lower);
+
+    let net_hit = any_stream(has_network_block_signature);
+    let write_hit = any_stream(has_write_block_signature);
+    let eperm_hit = any_stream(has_eperm_signature);
+
+    match mode {
+        SandboxMode::ReadOnly => (net_hit || write_hit || eperm_hit).then_some(
+            "当前处于 Plan 只读沙箱，禁止写入与联网；如需修改或联网请按 Tab 或 `/mode build` 切回 Build 模式",
+        ),
+        SandboxMode::WorkspaceWrite if !allow_network => {
+            if net_hit {
+                Some(
+                    "当前沙箱默认禁止访问外网（allow_network = false）；如需执行 npm install / cargo / git push 等联网命令，可通过 `/config` 开启沙箱联网或在 config.toml 的 [sandbox] 中设置 allow_network = true",
+                )
+            } else if write_hit {
+                Some(
+                    "当前沙箱仅允许写入工作区与少量构建缓存；如需写入其他目录，请在 config.toml 的 [sandbox] 中配置 extra_writable",
+                )
+            } else if eperm_hit {
+                Some(
+                    "当前沙箱默认禁止访问外网（allow_network = false）且仅允许写入工作区与少量构建缓存（并保护敏感凭据与 .git 配置）；如需联网可通过 `/config` 开启或设置 allow_network = true，如需写入其他目录请在 config.toml 的 [sandbox] 中配置 extra_writable",
+                )
+            } else {
+                None
+            }
+        }
+        SandboxMode::WorkspaceWrite => (write_hit || eperm_hit).then_some(
+            "当前沙箱仅允许写入工作区与少量构建缓存（并保护敏感凭据与 .git 配置）；如需写入其他目录，请在 config.toml 的 [sandbox] 中配置 extra_writable",
+        ),
+        SandboxMode::Off => None,
+    }
+}
+
+fn has_network_block_signature(lower: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "failed to lookup address",
+        "network is unreachable",
+        "nodename nor servname provided",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+        || contains_ascii_word(lower, "enotfound")
+        || contains_ascii_word(lower, "eai_again")
+}
+
+fn has_write_block_signature(lower: &str) -> bool {
+    lower.contains("read-only file system") || contains_ascii_word(lower, "erofs")
+}
+
+fn has_eperm_signature(lower: &str) -> bool {
+    lower.contains("operation not permitted") || contains_ascii_word(lower, "eperm")
+}
+
+/// ASCII 词边界匹配：避免 `eperm` 误命中 `usePermission` / `filePermission` 等标识符
+fn contains_ascii_word(haystack_lower: &str, word_lower: &str) -> bool {
+    if word_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = haystack_lower[search_from..].find(word_lower) {
+        let start = search_from + rel;
+        let end = start + word_lower.len();
+        let left_ok = start == 0 || !is_ascii_word_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ascii_word_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = start + 1;
+    }
+    false
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 pub(super) async fn kill_process_tree_by_pid(pid: u32) {
     #[cfg(unix)]
@@ -554,4 +700,138 @@ pub(super) async fn read_stream_head_tail<R: AsyncRead + Unpin>(
     buf.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take_text(limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::SandboxPolicy;
+    use std::collections::BTreeSet;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn contains_ascii_word_avoids_identifier_false_positives() {
+        assert!(!contains_ascii_word("usepermission failed", "eperm"));
+        assert!(!contains_ascii_word("filepermission denied", "eperm"));
+        assert!(!contains_ascii_word("foo_eperm_bar", "eperm"));
+        assert!(contains_ascii_word("eperm: operation not permitted", "eperm"));
+        assert!(contains_ascii_word("error (eperm) on socket", "eperm"));
+        assert!(contains_ascii_word("usepermission\nerrno=eperm", "eperm"));
+    }
+
+    #[test]
+    fn sandbox_hint_distinguishes_readonly_network_write_and_allow_network() {
+        // 标识符中包含 eperm 子串绝不误报
+        assert_eq!(
+            sandbox_hint_for_policy(
+                SandboxMode::WorkspaceWrite,
+                false,
+                "TypeError: usePermission is not a function\nfilePermission missing",
+                "",
+            ),
+            None
+        );
+
+        // ReadOnly (Plan) 给出明确切回 Build 模式提示
+        let ro = sandbox_hint_for_policy(
+            SandboxMode::ReadOnly,
+            false,
+            "",
+            "bash: file.txt: Operation not permitted",
+        )
+        .unwrap();
+        assert!(ro.contains("Plan 只读沙箱") && ro.contains("/mode build"), "{ro}");
+
+        // WorkspaceWrite(allow_network = false)：网络错误提示 allow_network
+        let net = sandbox_hint_for_policy(
+            SandboxMode::WorkspaceWrite,
+            false,
+            "",
+            "curl: (6) Could not resolve host: registry.npmjs.org",
+        )
+        .unwrap();
+        assert!(net.contains("allow_network = true"), "{net}");
+
+        // WorkspaceWrite(allow_network = true)：只读路径/EPERM 仍提示 extra_writable，普通网络失败不再误报沙箱
+        let write_with_net = sandbox_hint_for_policy(
+            SandboxMode::WorkspaceWrite,
+            true,
+            "",
+            "mkdir: /opt/foo: Read-only file system",
+        )
+        .unwrap();
+        assert!(write_with_net.contains("extra_writable"), "{write_with_net}");
+        assert!(
+            sandbox_hint_for_policy(
+                SandboxMode::WorkspaceWrite,
+                true,
+                "",
+                "curl: (6) Could not resolve host: example.invalid",
+            )
+            .is_none()
+        );
+
+        // Off 始终不给提示
+        assert!(
+            sandbox_hint_for_policy(SandboxMode::Off, false, "", "Operation not permitted")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_sandboxed_shell_command_strips_llm_keys_and_net_env_when_unshared() {
+        let dir = std::env::temp_dir();
+        let ws_no_net = ToolBox::with_sandbox_policy(
+            dir.clone(),
+            SandboxPolicy {
+                mode: SandboxMode::WorkspaceWrite,
+                work_dir: dir.clone(),
+                memory_write_dir: None,
+                extra_writable: Vec::new(),
+                allow_network: false,
+            },
+        )
+        .unwrap();
+        let cmd_no_net = ws_no_net.build_sandboxed_shell_command("true").unwrap();
+        let removed_no_net: BTreeSet<&OsStr> = cmd_no_net
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        for key in STRIPPED_LLM_ENV_VARS
+            .iter()
+            .chain(STRIPPED_NET_ENV_VARS.iter())
+        {
+            assert!(
+                removed_no_net.contains(OsStr::new(key)),
+                "禁网模式下应移除环境变量 {key}"
+            );
+        }
+
+        let ws_net = ToolBox::with_sandbox_policy(
+            dir.clone(),
+            SandboxPolicy {
+                mode: SandboxMode::WorkspaceWrite,
+                work_dir: dir,
+                memory_write_dir: None,
+                extra_writable: Vec::new(),
+                allow_network: true,
+            },
+        )
+        .unwrap();
+        let cmd_net = ws_net.build_sandboxed_shell_command("true").unwrap();
+        let removed_net: BTreeSet<&OsStr> = cmd_net
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        for key in STRIPPED_LLM_ENV_VARS {
+            assert!(
+                removed_net.contains(OsStr::new(key)),
+                "联网模式下仍应移除 LLM 密钥环境变量 {key}"
+            );
+        }
+        assert!(!removed_net.contains(OsStr::new("HTTPS_PROXY")));
+        assert!(!removed_net.contains(OsStr::new("SSH_AUTH_SOCK")));
+    }
 }

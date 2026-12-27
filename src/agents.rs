@@ -9,8 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use crate::config::TrustPrompt;
-use crate::project::{TrustStatus, TrustStore};
+use crate::project::{TrustPrompt, TrustStatus, TrustStore};
 
 /// 用户级角色定义文件读取上限（防止异常大文件拖慢启动）
 const MAX_ROLE_FILE_BYTES: u64 = 1024 * 1024;
@@ -111,7 +110,7 @@ impl AgentRoleRegistry {
         work_dir: &Path,
         approve_fn: impl FnMut(TrustPrompt<'_>) -> bool,
     ) -> Self {
-        let hac_home = crate::config::default_home_dir();
+        let hac_home = crate::config_file::default_home_dir();
         let trust_path = hac_home.join("trust.json");
         Self::load_in_with_trust(work_dir, &hac_home, &trust_path, approve_fn)
     }

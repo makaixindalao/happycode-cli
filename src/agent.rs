@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -35,7 +35,11 @@ use crate::permission::{
     AgentMode, ApprovalDecision, PLAN_GLOB_PATTERN, PermissionAction, PermissionConfig,
     PermissionEngine, SessionGrant, is_plan_file_path,
 };
-use crate::project::repository_root;
+use crate::project::{has_git_component, is_inside_git_dir, is_secret_file, repository_root};
+use crate::protocol::{
+    ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_MESSAGE, detect_image_media_type,
+    encode_base64, extract_image_at_refs,
+};
 use crate::sandbox::SandboxPolicy;
 use crate::session::{SessionStore, generate_session_id};
 use crate::skills::SkillRegistry;
@@ -153,6 +157,15 @@ pub enum AgentEvent<'a> {
     /// 本轮按需召回了与当前问题相关的跨会话记忆
     MemoryRecalled {
         items: &'a [RecalledMemory],
+    },
+    /// 用户消息成功附带本地图片
+    ImagesAttached {
+        paths: &'a [String],
+    },
+    /// 用户消息中的本地图片引用被跳过及原因
+    ImageSkipped {
+        path: &'a str,
+        reason: &'a str,
     },
     AwaitingApproval,
     /// 一次回答没有说完，但本轮还要继续
@@ -451,7 +464,6 @@ impl<C: LlmClient> Agent<C> {
             mcp,
             hooks,
             roles,
-            #[cfg_attr(test, allow(clippy::arc_with_non_send_sync))]
             checkpoints: options.checkpoints.map(|c| Arc::new(Mutex::new(c))),
             checkpoints_enabled,
             checkpoints_store_dir,
@@ -860,6 +872,16 @@ impl<C: LlmClient> Agent<C> {
         };
 
         let (report, retained, next_epoch) = with_bindings_lock(&store_dir, || -> Result<_> {
+            if self.history.unsaved_structural_count() > 0 {
+                self.history.save();
+                if self.history.unsaved_structural_count() > 0 {
+                    let reason = self.history.save_error().map_or_else(
+                        || "存在未落盘的结构变更记录".to_string(),
+                        |err| format!("{err:#}"),
+                    );
+                    bail!("无法回退会话：此前有记录尚未写入磁盘（{reason}）");
+                }
+            }
             if let Some(disk_ver) = self.history.structural_version()?
                 && disk_ver != expected_epoch
             {
@@ -952,6 +974,29 @@ impl<C: LlmClient> Agent<C> {
         tracing::info!(session_id = %self.session_id, mode = mode.as_str(), "已切换 Agent 权限模式");
     }
 
+    /// 运行时切换子进程沙箱出站联网状态，立即刷新主代理与后续子代理的沙箱策略
+    pub fn set_sandbox_allow_network(&mut self, allow: bool) {
+        self.sandbox_config.allow_network = Some(allow);
+        Arc::make_mut(&mut self.config).sandbox.allow_network = Some(allow);
+        let policy = SandboxPolicy::from_config(
+            &self.sandbox_config,
+            self.mode,
+            self.tools.root().to_path_buf(),
+            None,
+        );
+        self.tools.apply_sandbox_policy(policy);
+        tracing::info!(
+            session_id = %self.session_id,
+            allow_network = allow,
+            "已切换子进程沙箱出站联网配置"
+        );
+    }
+
+    /// 返回当前生效的 OS 沙箱策略
+    pub fn sandbox_policy(&self) -> &SandboxPolicy {
+        self.tools.sandbox_policy()
+    }
+
     fn refresh_system_prompt(&mut self) {
         let system = self.system_message();
         self.history.set_system(system);
@@ -986,8 +1031,13 @@ impl<C: LlmClient> Agent<C> {
         &self.client
     }
 
-    /// 运行时热切换底层 LLM 目标及模型容量上限，不丢失当前会话历史
-    pub fn switch_model(&mut self, target: LlmTarget, model_limits: ModelLimits) {
+    /// 运行时热切换底层 LLM 连接、目标及模型容量上限，不丢失当前会话历史
+    pub fn switch_model_connection(
+        &mut self,
+        connection: Connection,
+        target: LlmTarget,
+        model_limits: ModelLimits,
+    ) {
         tracing::info!(
             session_id = %self.session_id,
             model = %target.model,
@@ -995,18 +1045,28 @@ impl<C: LlmClient> Agent<C> {
             max_output = model_limits.max_output,
             "会话运行时热切换模型"
         );
-        self.active_connection = Connection {
-            base_url: target
-                .endpoint
-                .strip_suffix("/chat/completions")
-                .unwrap_or(&target.endpoint)
-                .to_string(),
-            api_key: target.api_key.clone(),
-        };
+        self.active_connection = connection;
         self.client.switch_target(target);
         self.history.compact_floor = 0;
         self.model_limits = model_limits;
         self.reset_usage_tracking(true);
+    }
+
+    /// 运行时热切换底层 LLM 目标及模型容量上限（保留兼容入口，优先调用 [`Self::switch_model_connection`]）
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn switch_model(&mut self, target: LlmTarget, model_limits: ModelLimits) {
+        let connection = Connection {
+            base_url: target
+                .endpoint
+                .strip_suffix("/chat/completions")
+                .or_else(|| target.endpoint.strip_suffix("/v1/messages"))
+                .or_else(|| target.endpoint.strip_suffix("/messages"))
+                .unwrap_or(&target.endpoint)
+                .to_string(),
+            api_key: target.api_key.clone(),
+            protocol: target.protocol,
+        };
+        self.switch_model_connection(connection, target, model_limits);
     }
 
     /// 运行时调整思考等级，下一次请求起生效
@@ -1082,10 +1142,7 @@ impl<C: LlmClient> Agent<C> {
                         self.chat_checkpoint_indices = bindings;
                         self.bindings_epoch = epoch;
                         self.checkpoints_store_dir = Some(store_dir);
-                        #[cfg_attr(test, allow(clippy::arc_with_non_send_sync))]
-                        {
-                            self.checkpoints = Some(Arc::new(Mutex::new(cp)));
-                        }
+                        self.checkpoints = Some(Arc::new(Mutex::new(cp)));
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -1125,8 +1182,42 @@ impl<C: LlmClient> Agent<C> {
 
     /// 补写还没存进会话文件的内容，仍写不进去时返回原因
     pub fn save_history(&mut self) -> Option<&anyhow::Error> {
+        let had_pending_structural = self.history.unsaved_structural_count() > 0;
         self.history.save();
+        self.sync_bindings_after_structural_flush(had_pending_structural);
         self.history.save_error()
+    }
+
+    fn sync_bindings_after_structural_flush(&self, had_pending_structural: bool) {
+        if !had_pending_structural
+            || self.history.save_error().is_some()
+            || self.history.unsaved_structural_count() > 0
+        {
+            return;
+        }
+        let Some(store_dir) = self.checkpoints_store_dir.as_deref() else {
+            return;
+        };
+        let expected_epoch = self.bindings_epoch;
+        let _ = with_bindings_lock(store_dir, || -> Result<()> {
+            if let Some(disk_ver) = self.history.structural_version()?
+                && disk_ver == expected_epoch
+                && let Err(err) = write_chat_bindings_atomic_unlocked(
+                    store_dir,
+                    &self.session_id,
+                    expected_epoch,
+                    &self.chat_checkpoint_indices,
+                )
+            {
+                let _ = fs::remove_file(store_dir.join(CHAT_BINDINGS_FILE));
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    error = %err,
+                    "补写结构变更记录后更新绑定文件失败，已清理旧绑定文件以 fail-closed"
+                );
+            }
+            Ok(())
+        });
     }
 
     /// 会话没能存入文件时的原因；没存上的部分会在之后补写
@@ -1146,7 +1237,7 @@ impl<C: LlmClient> Agent<C> {
         cancel: &CancellationToken,
     ) -> Result<CompactionOutcome> {
         let (outcome, _) = self
-            .compact_internal(CompactionRequest::Manual { focus }, cancel, None, None)
+            .compact_internal(CompactionRequest::Manual { focus }, cancel, None, &[], None)
             .await?;
         if matches!(outcome, CompactionOutcome::Compacted(_)) {
             self.history.compact_floor = 0;
@@ -1219,8 +1310,9 @@ impl<C: LlmClient> Agent<C> {
             user_content.push_str(&format_recalled_reminder(&recalled));
         }
 
+        let images = self.load_referenced_images(user_input, &mut on_event);
         self.last_sent_mode = Some(self.mode);
-        self.history.ask(user_content, paste);
+        self.history.ask_with_images(user_content, images, paste);
 
         let mut progress = TurnProgress::default();
         let mut turn_pre_edit_captured = false;
@@ -1228,6 +1320,7 @@ impl<C: LlmClient> Agent<C> {
             .run_loop(
                 &mut progress,
                 &mut turn_settled_len,
+                &recalled_ids,
                 &mut turn_pre_edit_captured,
                 cancel,
                 &mut on_event,
@@ -1250,6 +1343,180 @@ impl<C: LlmClient> Agent<C> {
             }
         }
         result
+    }
+
+    /// 安全解析用户输入中通过 `@path/to/image.{png,jpg,jpeg,gif,webp}` 引用的本地图片：
+    /// 仅在 `read_file` 可用且权限明确为 `Allow` 时读取工作区内、非 `.git`、非敏感文件、
+    /// 体积 ≤ 5 MiB 且魔数匹配真实图片的常规文件（单轮最多 4 张），并通过事件汇报附加或跳过结果。
+    fn load_referenced_images(
+        &self,
+        user_input: &str,
+        on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
+    ) -> Vec<ImageAttachment> {
+        let refs = extract_image_at_refs(user_input);
+        if refs.is_empty() {
+            return Vec::new();
+        }
+        if !self.is_tool_allowed("read_file") {
+            for raw_rel in &refs {
+                on_event(AgentEvent::ImageSkipped {
+                    path: raw_rel,
+                    reason: "read_file 工具已被禁用，未自动附加图片",
+                });
+            }
+            return Vec::new();
+        }
+
+        let work_root = self.tools.root();
+        let mut attachments = Vec::new();
+        let mut attached_paths = Vec::new();
+        for raw_rel in refs {
+            if attachments.len() >= MAX_IMAGES_PER_MESSAGE {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "已达到单轮最多 4 张图片上限",
+                });
+                continue;
+            }
+            let rel_path = Path::new(&raw_rel);
+            if rel_path.is_absolute() {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "仅允许附加工作区内的相对路径图片",
+                });
+                continue;
+            }
+            if has_git_component(rel_path) {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "禁止附加 .git 目录内的文件",
+                });
+                continue;
+            }
+            if is_secret_file(rel_path) {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "禁止附加敏感或凭据文件",
+                });
+                continue;
+            }
+            let candidate = work_root.join(rel_path);
+            let Ok(canonical) = candidate.canonicalize() else {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "图片文件不存在或无法解析",
+                });
+                continue;
+            };
+            if !canonical.starts_with(work_root) {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "图片路径超出当前工作区边界",
+                });
+                continue;
+            }
+            if is_inside_git_dir(&canonical, work_root) {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "禁止附加 .git 目录内的文件",
+                });
+                continue;
+            }
+            if is_secret_file(&canonical) {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "禁止附加敏感或凭据文件",
+                });
+                continue;
+            }
+            let rel_target = canonical
+                .strip_prefix(work_root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| raw_rel.clone());
+            if self.permissions.evaluate(self.mode, "read_file", &rel_target)
+                != PermissionAction::Allow
+            {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "该路径受权限规则保护，未自动附加",
+                });
+                continue;
+            }
+            if !fs::metadata(&canonical).is_ok_and(|m| m.is_file()) {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "目标不是普通文件",
+                });
+                continue;
+            }
+            let Ok(file) = fs::File::open(&canonical) else {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "无法打开图片文件",
+                });
+                continue;
+            };
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "目标不是普通文件",
+                });
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if file
+                .take(MAX_IMAGE_ATTACHMENT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "读取图片文件失败",
+                });
+                continue;
+            }
+            if bytes.is_empty() {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "图片文件为空",
+                });
+                continue;
+            }
+            if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                tracing::warn!(
+                    path = %rel_target,
+                    bytes = bytes.len(),
+                    limit = MAX_IMAGE_ATTACHMENT_BYTES,
+                    "跳过超过体积上限的图片附件"
+                );
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "图片超过 5 MiB 体积上限",
+                });
+                continue;
+            }
+            let Some(media_type) = detect_image_media_type(&canonical, &bytes) else {
+                on_event(AgentEvent::ImageSkipped {
+                    path: &raw_rel,
+                    reason: "文件内容与图片格式魔数不符",
+                });
+                continue;
+            };
+            attached_paths.push(rel_target.clone());
+            attachments.push(ImageAttachment {
+                media_type: media_type.to_string(),
+                data_base64: encode_base64(&bytes),
+                source_path: Some(rel_target),
+                stored_path: None,
+            });
+        }
+        if !attached_paths.is_empty() {
+            on_event(AgentEvent::ImagesAttached {
+                paths: &attached_paths,
+            });
+        }
+        attachments
     }
 
     /// 每轮提问前动态扫描记忆目录并按需精选相关记忆（无相关记忆时不注入任何内容）
@@ -1277,7 +1544,7 @@ impl<C: LlmClient> Agent<C> {
                         .tools
                         .permission_target_for_memory_entry(entry.source, &entry.path);
                     self.permissions.evaluate(self.mode, "read_file", &target)
-                        != PermissionAction::Deny
+                        == PermissionAction::Allow
                 })
                 .collect();
         if candidates.is_empty() {
@@ -1349,7 +1616,7 @@ impl<C: LlmClient> Agent<C> {
         Some(archived.path)
     }
 
-    /// 把用户在本轮进行中发出的内容加入对话
+    /// 把用户在本轮进行中发出的内容加入对话（同步解析并附加引用的本地图片）
     fn deliver_follow_ups(
         &mut self,
         progress: &mut TurnProgress,
@@ -1361,14 +1628,17 @@ impl<C: LlmClient> Agent<C> {
             };
             on_event(AgentEvent::FollowUp { text: &item.text });
             let paste = self.archive_large_paste(&prompt, on_event);
-            self.history.ask(prompt, paste);
+            let images = self.load_referenced_images(&prompt, on_event);
+            self.history.ask_with_images(prompt, images, paste);
             progress.unanswered.push(item);
         }
     }
 
     /// 提交一步，此前的用户内容都算得到了答复
     fn commit_step(&mut self, progress: &mut TurnProgress, step: Vec<Message>) {
+        let had_pending_structural = self.history.unsaved_structural_count() > 0;
         self.history.commit(step);
+        self.sync_bindings_after_structural_flush(had_pending_structural);
         progress.unanswered.clear();
         progress.answered = true;
     }
@@ -1389,6 +1659,7 @@ impl<C: LlmClient> Agent<C> {
         &mut self,
         progress: &mut TurnProgress,
         turn_settled_len: &mut Option<usize>,
+        turn_recalled_ids: &[String],
         turn_pre_edit_captured: &mut bool,
         cancel: &CancellationToken,
         on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
@@ -1415,7 +1686,13 @@ impl<C: LlmClient> Agent<C> {
             }
 
             let auto_no_gain = match self
-                .maybe_auto_manage_context(cancel, on_event, turn_settled_len, step == 0)
+                .maybe_auto_manage_context(
+                    cancel,
+                    on_event,
+                    turn_settled_len,
+                    turn_recalled_ids,
+                    step == 0,
+                )
                 .await
             {
                 Ok(attempt) => attempt,
@@ -1429,161 +1706,19 @@ impl<C: LlmClient> Agent<C> {
             step += 1;
             on_event(AgentEvent::Thinking { step });
 
-            let mut prune_retry_used = false;
-            let mut compact_retry_used = false;
-            let mut sent_msg_count;
-            let outcome = loop {
-                sent_msg_count = self.history.messages().len();
-                let stream_res = {
-                    let on_event_mu = std::sync::Mutex::new(&mut *on_event);
-                    let mut stream_cb = |delta: StreamDelta<'_>| {
-                        let mut cb = on_event_mu
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match delta {
-                            StreamDelta::Reasoning(s) => cb(AgentEvent::ReasoningDelta(s)),
-                            StreamDelta::Text(s) => cb(AgentEvent::TextDelta(s)),
-                        }
-                    };
-                    let mut retry_cb = |notice: RetryNotice<'_>| {
-                        let mut cb = on_event_mu
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cb(AgentEvent::LlmRetry(notice));
-                    };
-
-                    self.client
-                        .chat_stream_for(
-                            &self.session_id,
-                            None,
-                            self.history.messages(),
-                            &self.session_tool_defs,
-                            cancel,
-                            &mut stream_cb,
-                            &mut retry_cb,
-                        )
-                        .await
-                };
-
-                match stream_res {
-                    Ok(out) => break out,
-                    Err(err) => {
-                        if is_cancelled_error(&err) || cancel.is_cancelled() {
-                            return Err(Cancelled.into());
-                        }
-                        if is_context_length_exceeded(&err) {
-                            if !prune_retry_used {
-                                prune_retry_used = true;
-                                let mut stats = self.history.prune_tool_outputs();
-                                if stats.pruned_count == 0 {
-                                    stats = self.history.prune_tool_outputs_with_budget(0);
-                                }
-                                if stats.pruned_count > 0 {
-                                    self.reset_usage_tracking(false);
-                                    tracing::warn!(
-                                        session_id = %self.session_id,
-                                        step,
-                                        pruned_count = stats.pruned_count,
-                                        saved_chars = stats.saved_chars,
-                                        error = %err,
-                                        "触发上下文窗口超限，先执行第一层工具输出折叠并重试"
-                                    );
-                                    on_event(AgentEvent::AutoPruned {
-                                        pruned_count: stats.pruned_count,
-                                        saved_chars: stats.saved_chars,
-                                    });
-                                    continue;
-                                }
-                            }
-                            if !compact_retry_used {
-                                compact_retry_used = true;
-                                tracing::warn!(
-                                    session_id = %self.session_id,
-                                    step,
-                                    error = %err,
-                                    "触发上下文窗口超限，尝试自动压缩并重试一次"
-                                );
-                                let max_cut_index = if step == 1 {
-                                    turn_settled_len.map(|s| 1 + s)
-                                } else {
-                                    None
-                                };
-                                match self
-                                    .compact_internal(
-                                        CompactionRequest::Emergency {
-                                            max_cut_index,
-                                            prior_no_gain: auto_no_gain.as_ref(),
-                                        },
-                                        cancel,
-                                        Some(turn_settled_len),
-                                        Some(&mut *on_event),
-                                    )
-                                    .await
-                                {
-                                    Ok((CompactionOutcome::Compacted(res), _)) => {
-                                        on_event(AgentEvent::AutoCompacted {
-                                            before_tokens: res.before_tokens,
-                                            after_tokens: res.after_tokens,
-                                            summarized_count: res.summarized_count,
-                                            kept_count: res.kept_count,
-                                        });
-                                        continue;
-                                    }
-                                    Ok((
-                                        CompactionOutcome::NothingToCompact
-                                        | CompactionOutcome::SkippedNoGain { .. },
-                                        _,
-                                    )) => {
-                                        tracing::warn!(
-                                            session_id = %self.session_id,
-                                            "上下文超限后无足够可安全压缩的历史消息，中止重试"
-                                        );
-                                    }
-                                    Err(_) if cancel.is_cancelled() => {
-                                        return Err(Cancelled.into());
-                                    }
-                                    Err(compact_err) => {
-                                        tracing::warn!(
-                                            session_id = %self.session_id,
-                                            error = %compact_err,
-                                            "上下文超限后自动压缩失败，中止重试"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        return Err(err);
-                    }
-                }
-            };
+            let (outcome, sent_msg_count) = self
+                .call_llm_with_overflow_recovery(
+                    step,
+                    turn_settled_len,
+                    turn_recalled_ids,
+                    auto_no_gain.as_ref(),
+                    cancel,
+                    on_event,
+                )
+                .await?;
 
             if let Some(usage) = &outcome.usage {
-                if let Some(prev) = self.prev_prompt_tokens
-                    && prev >= 2048
-                    && usage.prompt_tokens >= prev
-                    && usage.cached_tokens.saturating_mul(10) < prev.saturating_mul(7)
-                {
-                    tracing::warn!(
-                        session_id = %self.session_id,
-                        step,
-                        mode = self.mode.as_str(),
-                        prev_prompt_tokens = prev,
-                        prompt_tokens = usage.prompt_tokens,
-                        cached_tokens = usage.cached_tokens,
-                        cache_write_tokens = usage.effective_cache_write_tokens(),
-                        messages = sent_msg_count,
-                        tools = self.session_tool_defs.len(),
-                        "检测到疑似 Prompt Cache 前缀断裂或服务端缓存过期"
-                    );
-                }
-                self.prev_prompt_tokens = (usage.prompt_tokens > 0).then_some(usage.prompt_tokens);
-                self.last_usage = Some(usage.clone());
-                self.last_usage_msg_count = sent_msg_count;
-                self.session_usage.record(usage);
-                on_event(AgentEvent::TurnUsage {
-                    usage,
-                    context_window: self.model_limits.context_window,
-                });
+                self.record_turn_usage(step, sent_msg_count, usage, on_event);
             }
 
             let mut reply = outcome.message;
@@ -1600,79 +1735,17 @@ impl<C: LlmClient> Agent<C> {
                     }
                     continue;
                 }
-                if self.hooks.has_hooks_for(HookEvent::Stop) {
-                    let stop_input = HookInput {
-                        event: HookEvent::Stop,
-                        session_id: Some(self.session_id.clone()),
-                        mode: Some(self.mode.as_str().to_string()),
-                        work_dir: self.tools.root().to_string_lossy().into_owned(),
-                        tool_name: None,
-                        tool_target: None,
-                        tool_arguments: None,
-                        tool_output: None,
+                if self
+                    .evaluate_stop_hooks(
                         assistant_text,
-                    };
-                    let hook_res = self.hooks.run_detailed(&stop_input, cancel).await;
-                    if cancel.is_cancelled() {
-                        return Err(Cancelled.into());
-                    }
-                    match hook_res.outcome {
-                        HookOutcome::Allow => {}
-                        HookOutcome::Feedback(fb) => {
-                            let preview = preview_hook_text(&fb);
-                            on_event(AgentEvent::HookFeedback {
-                                event: HookEvent::Stop,
-                                preview: &preview,
-                            });
-                            if let Some(actionable) = hook_res
-                                .actionable_feedback
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                if stop_hook_feedback_continuations
-                                    < MAX_STOP_HOOK_FEEDBACK_CONTINUATIONS
-                                {
-                                    stop_hook_feedback_continuations += 1;
-                                    let reminder = format!(
-                                        "<hook-feedback event=\"stop\">\n{actionable}\n</hook-feedback>\n请根据上述 Stop 钩子反馈补充检查或说明。"
-                                    );
-                                    self.history.ask(reminder, None);
-                                    continue;
-                                }
-                                tracing::warn!(
-                                    session_id = %self.session_id,
-                                    limit = MAX_STOP_HOOK_FEEDBACK_CONTINUATIONS,
-                                    "Stop 钩子反馈已达到续跑上限，停止继续续跑"
-                                );
-                            } else {
-                                tracing::warn!(
-                                    session_id = %self.session_id,
-                                    detail = %preview,
-                                    "Stop 钩子非严格执行告警已忽略续跑"
-                                );
-                            }
-                        }
-                        HookOutcome::Block(reason) => {
-                            on_event(AgentEvent::HookBlocked {
-                                event: HookEvent::Stop,
-                                reason: &reason,
-                            });
-                            if stop_hook_continuations < MAX_STOP_HOOK_CONTINUATIONS {
-                                stop_hook_continuations += 1;
-                                let reminder = format!(
-                                    "<hook-feedback event=\"stop\" blocked=\"true\">\n{reason}\n</hook-feedback>\n请根据上述 Stop 钩子阻断原因继续处理。"
-                                );
-                                self.history.ask(reminder, None);
-                                continue;
-                            }
-                            tracing::warn!(
-                                session_id = %self.session_id,
-                                limit = MAX_STOP_HOOK_CONTINUATIONS,
-                                "Stop 钩子已达到续跑上限，停止继续续跑"
-                            );
-                        }
-                    }
+                        &mut stop_hook_continuations,
+                        &mut stop_hook_feedback_continuations,
+                        cancel,
+                        on_event,
+                    )
+                    .await?
+                {
+                    continue;
                 }
                 on_event(AgentEvent::AssistantDone);
                 return Ok(outcome.cut);
@@ -1681,141 +1754,17 @@ impl<C: LlmClient> Agent<C> {
             if let Some(cut) = outcome.cut.filter(|_| half.is_none() && reply.content.is_some()) {
                 on_event(AgentEvent::AnswerCut(cut));
             }
-            let mut outputs = Vec::with_capacity(tool_calls.len());
-            let mut idx = 0;
-            let mut deferred_subagents: HashMap<usize, DeferredSubagentOutcome> = HashMap::new();
-            while idx < tool_calls.len() {
-                if cancel.is_cancelled() {
-                    break;
-                }
-
-                // 0. 若当前 spawn_subagent 已随本步前面波次并发完成，按原序执行 PostToolUse 并回传定长结果
-                if let Some(outcome) = deferred_subagents.remove(&idx) {
-                    let call = &tool_calls[idx];
-                    let (output, cancelled) = self
-                        .finalize_deferred_subagent(call, outcome, cancel, on_event)
-                        .await;
-                    outputs.push(output);
-                    if cancelled || cancel.is_cancelled() {
-                        break;
-                    }
-                    idx += 1;
-                    continue;
-                }
-
-                // 0.5 截断导致参数残缺的最后一个工具调用直接跳过，不执行
-                if half == Some(idx) {
-                    let call = &tool_calls[idx];
-                    on_event(AgentEvent::ToolCall {
-                        name: &call.function.name,
-                        arguments: &call.function.arguments,
-                    });
-                    let output = HALF_CALL.to_string();
-                    on_event(AgentEvent::ToolResult {
-                        name: &call.function.name,
-                        output: &output,
-                    });
-                    outputs.push(output);
-                    idx += 1;
-                    continue;
-                }
-
-                // 1. 连续 ≥ 2 个静态放行且无副作用的只读工具：真并发执行并严格保序回传
-                let read_batch_end = self.collect_parallel_read_batch(&tool_calls, idx);
-                let read_batch_end = match half {
-                    Some(h) if h >= idx && h < read_batch_end => h,
-                    _ => read_batch_end,
-                };
-                if read_batch_end - idx >= 2 {
-                    let batch = &tool_calls[idx..read_batch_end];
-                    let batch_outputs = self
-                        .execute_parallel_read_batch(batch, cancel, on_event)
-                        .await;
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    outputs.extend(batch_outputs);
-                    idx = read_batch_end;
-                    continue;
-                }
-
-                // 2. 同一步内未跨越副作用边界的全部 spawn_subagent（含中间夹杂只读工具）统一单波次调度
-                if tool_calls[idx].function.name == "spawn_subagent"
-                    && self.is_tool_allowed("spawn_subagent")
-                {
-                    let mut batch_indices = self.collect_step_subagent_indices(&tool_calls, idx);
-                    if let Some(h) = half {
-                        batch_indices.retain(|&i| i != h);
-                    }
-                    if !batch_indices.is_empty() {
-                        let cancelled = self
-                            .launch_spawn_subagent_wave(
-                                &tool_calls,
-                                &batch_indices,
-                                *turn_settled_len,
-                                turn_pre_edit_captured,
-                                &mut deferred_subagents,
-                                cancel,
-                                on_event,
-                                on_approve,
-                            )
-                            .await;
-                        if cancelled || cancel.is_cancelled() {
-                            break;
-                        }
-                        if let Some(outcome) = deferred_subagents.remove(&idx) {
-                            let call = &tool_calls[idx];
-                            let (output, cancelled) = self
-                                .finalize_deferred_subagent(call, outcome, cancel, on_event)
-                                .await;
-                            outputs.push(output);
-                            if cancelled || cancel.is_cancelled() {
-                                break;
-                            }
-                        }
-                        idx += 1;
-                        continue;
-                    }
-                }
-
-                let call = &tool_calls[idx];
-                idx += 1;
-
-                on_event(AgentEvent::ToolCall {
-                    name: &call.function.name,
-                    arguments: &call.function.arguments,
-                });
-
-                let output = if call.function.name == "dispatch_tasks" {
-                    self.execute_dispatch_tasks(
-                        &call.function.arguments,
-                        *turn_settled_len,
-                        turn_pre_edit_captured,
-                        cancel,
-                        on_event,
-                        on_approve,
-                    )
-                    .await
-                } else {
-                    self.execute_regular_tool(
-                        call,
-                        *turn_settled_len,
-                        turn_pre_edit_captured,
-                        cancel,
-                        on_event,
-                        on_approve,
-                    )
-                    .await
-                };
-
-                if !cancel.is_cancelled() {
-                    on_event(AgentEvent::ToolResult {
-                        name: &call.function.name,
-                        output: &output,
-                    });
-                }
-                outputs.push(output);
-            }
+            let mut outputs = self
+                .execute_step_tool_calls(
+                    &tool_calls,
+                    half,
+                    *turn_settled_len,
+                    turn_pre_edit_captured,
+                    cancel,
+                    on_event,
+                    on_approve,
+                )
+                .await;
 
             // 即使中途取消也要提交：已执行的工具可能已经改了文件，模型之后必须知道
             outputs.resize(tool_calls.len(), NOT_EXECUTED.to_string());
@@ -1829,6 +1778,411 @@ impl<C: LlmClient> Agent<C> {
                 return Err(Cancelled.into());
             }
         }
+    }
+
+    /// 发起流式模型调用；遇上下文窗口超限时依次尝试“折叠工具输出 → 急救压缩”最多各重试一次
+    #[allow(clippy::too_many_arguments)]
+    async fn call_llm_with_overflow_recovery(
+        &mut self,
+        step: usize,
+        turn_settled_len: &mut Option<usize>,
+        turn_recalled_ids: &[String],
+        auto_no_gain: Option<&AutoNoGainAttempt>,
+        cancel: &CancellationToken,
+        on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
+    ) -> Result<(crate::llm::ChatOutcome, usize)> {
+        let mut prune_retry_used = false;
+        let mut compact_retry_used = false;
+        loop {
+            let sent_msg_count = self.history.messages().len();
+            let stream_res = {
+                let on_event_mu = std::sync::Mutex::new(&mut *on_event);
+                let mut stream_cb = |delta: StreamDelta<'_>| {
+                    let mut cb = on_event_mu
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match delta {
+                        StreamDelta::Reasoning(s) => cb(AgentEvent::ReasoningDelta(s)),
+                        StreamDelta::Text(s) => cb(AgentEvent::TextDelta(s)),
+                    }
+                };
+                let mut retry_cb = |notice: RetryNotice<'_>| {
+                    let mut cb = on_event_mu
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cb(AgentEvent::LlmRetry(notice));
+                };
+
+                self.client
+                    .chat_stream_for(
+                        &self.session_id,
+                        None,
+                        self.history.messages(),
+                        &self.session_tool_defs,
+                        cancel,
+                        &mut stream_cb,
+                        &mut retry_cb,
+                    )
+                    .await
+            };
+
+            match stream_res {
+                Ok(out) => return Ok((out, sent_msg_count)),
+                Err(err) => {
+                    if is_cancelled_error(&err) || cancel.is_cancelled() {
+                        return Err(Cancelled.into());
+                    }
+                    if is_context_length_exceeded(&err) {
+                        if !prune_retry_used {
+                            prune_retry_used = true;
+                            let mut stats = self.history.prune_tool_outputs();
+                            if stats.pruned_count == 0 {
+                                stats = self.history.prune_tool_outputs_with_budget(0);
+                            }
+                            if stats.pruned_count > 0 {
+                                self.reset_usage_tracking(false);
+                                tracing::warn!(
+                                    session_id = %self.session_id,
+                                    step,
+                                    pruned_count = stats.pruned_count,
+                                    saved_chars = stats.saved_chars,
+                                    error = %err,
+                                    "触发上下文窗口超限，先执行第一层工具输出折叠并重试"
+                                );
+                                on_event(AgentEvent::AutoPruned {
+                                    pruned_count: stats.pruned_count,
+                                    saved_chars: stats.saved_chars,
+                                });
+                                continue;
+                            }
+                        }
+                        if !compact_retry_used {
+                            compact_retry_used = true;
+                            tracing::warn!(
+                                session_id = %self.session_id,
+                                step,
+                                error = %err,
+                                "触发上下文窗口超限，尝试自动压缩并重试一次"
+                            );
+                            let max_cut_index = if step == 1 {
+                                turn_settled_len.map(|s| 1 + s)
+                            } else {
+                                None
+                            };
+                            match self
+                                .compact_internal(
+                                    CompactionRequest::Emergency {
+                                        max_cut_index,
+                                        prior_no_gain: auto_no_gain,
+                                    },
+                                    cancel,
+                                    Some(turn_settled_len),
+                                    turn_recalled_ids,
+                                    Some(&mut *on_event),
+                                )
+                                .await
+                            {
+                                Ok((CompactionOutcome::Compacted(res), _)) => {
+                                    on_event(AgentEvent::AutoCompacted {
+                                        before_tokens: res.before_tokens,
+                                        after_tokens: res.after_tokens,
+                                        summarized_count: res.summarized_count,
+                                        kept_count: res.kept_count,
+                                    });
+                                    continue;
+                                }
+                                Ok((
+                                    CompactionOutcome::NothingToCompact
+                                    | CompactionOutcome::SkippedNoGain { .. },
+                                    _,
+                                )) => {
+                                    tracing::warn!(
+                                        session_id = %self.session_id,
+                                        "上下文超限后无足够可安全压缩的历史消息，中止重试"
+                                    );
+                                }
+                                Err(_) if cancel.is_cancelled() => return Err(Cancelled.into()),
+                                Err(compact_err) => {
+                                    tracing::warn!(
+                                        session_id = %self.session_id,
+                                        error = %compact_err,
+                                        "上下文超限后自动压缩失败，中止重试"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    /// 记录单步 Token 用量并检测疑似 Prompt Cache 前缀断裂
+    fn record_turn_usage(
+        &mut self,
+        step: usize,
+        sent_msg_count: usize,
+        usage: &Usage,
+        on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
+    ) {
+        if let Some(prev) = self.prev_prompt_tokens
+            && prev >= 2048
+            && usage.prompt_tokens >= prev
+            && usage.cached_tokens.saturating_mul(10) < prev.saturating_mul(7)
+        {
+            tracing::warn!(
+                session_id = %self.session_id,
+                step,
+                mode = self.mode.as_str(),
+                prev_prompt_tokens = prev,
+                prompt_tokens = usage.prompt_tokens,
+                cached_tokens = usage.cached_tokens,
+                cache_write_tokens = usage.effective_cache_write_tokens(),
+                messages = sent_msg_count,
+                tools = self.session_tool_defs.len(),
+                "检测到疑似 Prompt Cache 前缀断裂或服务端缓存过期"
+            );
+        }
+        self.prev_prompt_tokens = (usage.prompt_tokens > 0).then_some(usage.prompt_tokens);
+        self.last_usage = Some(usage.clone());
+        self.last_usage_msg_count = sent_msg_count;
+        self.session_usage.record(usage);
+        on_event(AgentEvent::TurnUsage {
+            usage,
+            context_window: self.model_limits.context_window,
+        });
+    }
+
+    /// 执行 Stop 生命周期钩子；返回 `Ok(true)` 表示需要注入反馈并继续下一推理步
+    async fn evaluate_stop_hooks(
+        &mut self,
+        assistant_text: Option<String>,
+        stop_hook_continuations: &mut usize,
+        stop_hook_feedback_continuations: &mut usize,
+        cancel: &CancellationToken,
+        on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
+    ) -> Result<bool> {
+        if !self.hooks.has_hooks_for(HookEvent::Stop) {
+            return Ok(false);
+        }
+        let stop_input = HookInput {
+            event: HookEvent::Stop,
+            session_id: Some(self.session_id.clone()),
+            mode: Some(self.mode.as_str().to_string()),
+            work_dir: self.tools.root().to_string_lossy().into_owned(),
+            tool_name: None,
+            tool_target: None,
+            tool_arguments: None,
+            tool_output: None,
+            assistant_text,
+        };
+        let hook_res = self.hooks.run_detailed(&stop_input, cancel).await;
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        match hook_res.outcome {
+            HookOutcome::Allow => Ok(false),
+            HookOutcome::Feedback(fb) => {
+                let preview = preview_hook_text(&fb);
+                on_event(AgentEvent::HookFeedback {
+                    event: HookEvent::Stop,
+                    preview: &preview,
+                });
+                if let Some(actionable) = hook_res
+                    .actionable_feedback
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if *stop_hook_feedback_continuations < MAX_STOP_HOOK_FEEDBACK_CONTINUATIONS {
+                        *stop_hook_feedback_continuations += 1;
+                        let reminder = format!(
+                            "<hook-feedback event=\"stop\">\n{actionable}\n</hook-feedback>\n请根据上述 Stop 钩子反馈补充检查或说明。"
+                        );
+                        self.history.ask(reminder, None);
+                        return Ok(true);
+                    }
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        limit = MAX_STOP_HOOK_FEEDBACK_CONTINUATIONS,
+                        "Stop 钩子反馈已达到续跑上限，停止继续续跑"
+                    );
+                } else {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        detail = %preview,
+                        "Stop 钩子非严格执行告警已忽略续跑"
+                    );
+                }
+                Ok(false)
+            }
+            HookOutcome::Block(reason) => {
+                on_event(AgentEvent::HookBlocked {
+                    event: HookEvent::Stop,
+                    reason: &reason,
+                });
+                if *stop_hook_continuations < MAX_STOP_HOOK_CONTINUATIONS {
+                    *stop_hook_continuations += 1;
+                    let reminder = format!(
+                        "<hook-feedback event=\"stop\" blocked=\"true\">\n{reason}\n</hook-feedback>\n请根据上述 Stop 钩子阻断原因继续处理。"
+                    );
+                    self.history.ask(reminder, None);
+                    return Ok(true);
+                }
+                tracing::warn!(
+                    session_id = %self.session_id,
+                    limit = MAX_STOP_HOOK_CONTINUATIONS,
+                    "Stop 钩子已达到续跑上限，停止继续续跑"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// 按原序执行单步全部工具调用（含并行只读批、同波次子代理与普通工具调用）
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_step_tool_calls(
+        &mut self,
+        tool_calls: &[ToolCall],
+        half: Option<usize>,
+        turn_settled_len: Option<usize>,
+        turn_pre_edit_captured: &mut bool,
+        cancel: &CancellationToken,
+        on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
+        on_approve: &mut (impl FnMut(ToolApprovalRequest<'_>) -> ApprovalDecision + Send),
+    ) -> Vec<String> {
+        let mut outputs = Vec::with_capacity(tool_calls.len());
+        let mut idx = 0;
+        let mut deferred_subagents: HashMap<usize, DeferredSubagentOutcome> = HashMap::new();
+        while idx < tool_calls.len() {
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            if let Some(outcome) = deferred_subagents.remove(&idx) {
+                let call = &tool_calls[idx];
+                let (output, cancelled) = self
+                    .finalize_deferred_subagent(call, outcome, cancel, on_event)
+                    .await;
+                outputs.push(output);
+                if cancelled || cancel.is_cancelled() {
+                    break;
+                }
+                idx += 1;
+                continue;
+            }
+
+            if half == Some(idx) {
+                let call = &tool_calls[idx];
+                on_event(AgentEvent::ToolCall {
+                    name: &call.function.name,
+                    arguments: &call.function.arguments,
+                });
+                let output = HALF_CALL.to_string();
+                on_event(AgentEvent::ToolResult {
+                    name: &call.function.name,
+                    output: &output,
+                });
+                outputs.push(output);
+                idx += 1;
+                continue;
+            }
+
+            let read_batch_end = self.collect_parallel_read_batch(tool_calls, idx);
+            let read_batch_end = match half {
+                Some(h) if h >= idx && h < read_batch_end => h,
+                _ => read_batch_end,
+            };
+            if read_batch_end - idx >= 2 {
+                let batch = &tool_calls[idx..read_batch_end];
+                let batch_outputs = self
+                    .execute_parallel_read_batch(batch, cancel, on_event)
+                    .await;
+                if cancel.is_cancelled() {
+                    break;
+                }
+                outputs.extend(batch_outputs);
+                idx = read_batch_end;
+                continue;
+            }
+
+            if tool_calls[idx].function.name == "spawn_subagent"
+                && self.is_tool_allowed("spawn_subagent")
+            {
+                let mut batch_indices = self.collect_step_subagent_indices(tool_calls, idx);
+                if let Some(h) = half {
+                    batch_indices.retain(|&i| i != h);
+                }
+                if !batch_indices.is_empty() {
+                    let cancelled = self
+                        .launch_spawn_subagent_wave(
+                            tool_calls,
+                            &batch_indices,
+                            turn_settled_len,
+                            turn_pre_edit_captured,
+                            &mut deferred_subagents,
+                            cancel,
+                            on_event,
+                            on_approve,
+                        )
+                        .await;
+                    if cancelled || cancel.is_cancelled() {
+                        break;
+                    }
+                    if let Some(outcome) = deferred_subagents.remove(&idx) {
+                        let call = &tool_calls[idx];
+                        let (output, cancelled) = self
+                            .finalize_deferred_subagent(call, outcome, cancel, on_event)
+                            .await;
+                        outputs.push(output);
+                        if cancelled || cancel.is_cancelled() {
+                            break;
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+            }
+
+            let call = &tool_calls[idx];
+            idx += 1;
+            on_event(AgentEvent::ToolCall {
+                name: &call.function.name,
+                arguments: &call.function.arguments,
+            });
+
+            let output = if call.function.name == "dispatch_tasks" {
+                self.execute_dispatch_tasks(
+                    &call.function.arguments,
+                    turn_settled_len,
+                    turn_pre_edit_captured,
+                    cancel,
+                    on_event,
+                    on_approve,
+                )
+                .await
+            } else {
+                self.execute_regular_tool(
+                    call,
+                    turn_settled_len,
+                    turn_pre_edit_captured,
+                    cancel,
+                    on_event,
+                    on_approve,
+                )
+                .await
+            };
+
+            if !cancel.is_cancelled() {
+                on_event(AgentEvent::ToolResult {
+                    name: &call.function.name,
+                    output: &output,
+                });
+            }
+            outputs.push(output);
+        }
+        outputs
     }
 
     fn is_parallel_read_eligible(&self, call: &ToolCall) -> bool {
@@ -2187,6 +2541,10 @@ impl<C: LlmClient> Agent<C> {
     /// 在跨进程锁内仅针对与 `self.history` 版本严格一致的绑定表执行非结构化新增（例如 `TurnPreEdit` 打点）。
     /// 绝不采纳其他实例推进的 `epoch`，确保陈旧实例在后续压缩时仍会被版本校验拦截。
     fn insert_chat_binding(&mut self, cp_id: String, chat_idx: usize) {
+        if self.history.unsaved_structural_count() > 0 {
+            self.chat_checkpoint_indices.insert(cp_id, chat_idx);
+            return;
+        }
         let expected_epoch = self.bindings_epoch;
         let Some(store_dir) = self.checkpoints_store_dir.clone() else {
             self.chat_checkpoint_indices.insert(cp_id, chat_idx);
@@ -3436,6 +3794,7 @@ impl<C: LlmClient> Agent<C> {
         cancel: &CancellationToken,
         on_event: &mut (impl FnMut(AgentEvent<'_>) + Send),
         turn_settled_len: &mut Option<usize>,
+        turn_recalled_ids: &[String],
         preserve_turn_boundary: bool,
     ) -> Result<Option<AutoNoGainAttempt>> {
         // 为保护 Prompt Cache 前缀命中率，常规 60%~80% 区间保持历史严格 append-only，
@@ -3460,6 +3819,7 @@ impl<C: LlmClient> Agent<C> {
                 CompactionRequest::Auto { max_cut_index },
                 cancel,
                 Some(turn_settled_len),
+                turn_recalled_ids,
                 Some(&mut *on_event),
             )
             .await;
@@ -3507,6 +3867,7 @@ impl<C: LlmClient> Agent<C> {
         request: CompactionRequest<'_>,
         cancel: &CancellationToken,
         turn_settled_len: Option<&mut Option<usize>>,
+        turn_recalled_ids: &[String],
         mut on_event: Option<&mut (dyn FnMut(AgentEvent<'_>) + Send)>,
     ) -> Result<(CompactionOutcome, Option<AutoNoGainAttempt>)> {
         let initial_plan = match request {
@@ -3644,11 +4005,12 @@ impl<C: LlmClient> Agent<C> {
         let cut_index = plan.cut_index;
         let carried = &plan.carried;
         if let Some(store_dir) = self.checkpoints_store_dir.clone() {
-            // 在跨进程文件锁内以 `.jsonl` 结构版本为单一真值源校验历史版本，
-            // 追加 CompactionRecord 成功后无论绑定文件写入成败均同步推进内存历史与 epoch。
+            // 在跨进程文件锁内以 `.jsonl` 结构版本（含尚未落盘的待补写结构记录）校验历史版本，
+            // 无论本次落盘或绑定文件写入成败均保证内存 `chat_checkpoint_indices`、usage 与 `turn_settled_len` 严格同步。
             let (remapped, next_epoch) = with_bindings_lock(&store_dir, || -> Result<_> {
+                let pending_structural = self.history.unsaved_structural_count();
                 if let Some(disk_ver) = self.history.structural_version()?
-                    && disk_ver != expected_epoch
+                    && disk_ver.saturating_add(pending_structural) != expected_epoch
                 {
                     bail!(
                         "检测到其他会话实例已更新历史版本（期望 epoch={expected_epoch}，实际 epoch={disk_ver}），已拒绝提交过期压缩结果"
@@ -3675,38 +4037,46 @@ impl<C: LlmClient> Agent<C> {
                     })
                     .collect();
                 let next_epoch = expected_epoch.saturating_add(1);
-                // 提交点：先持久化 CompactionRecord 并同步推进内存历史；一旦失败即中止
+                // 提交点：先推进内存历史并尝试落盘 CompactionRecord；
+                // 若磁盘写入失败，保留待补写记录与 `save_error` 告警，不强写新 `chat_bindings.json` 以防 epoch 抢跑，
+                // 但必须继续完成内存 `chat_checkpoint_indices` / usage / `turn_settled_len` 一致性收尾。
                 self.history.replace_with_summary(&plan, &result);
                 if let Some(err) = self.history.save_error() {
-                    bail!("写入压缩记录失败，对话已保留待补写：{err:#}");
-                }
-                let write_res = {
-                    #[cfg(test)]
-                    if self.fail_bindings_write {
-                        Err(anyhow::anyhow!("injected chat_bindings write failure"))
-                    } else {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        error = %format!("{err:#}"),
+                        epoch = next_epoch,
+                        "压缩已在内存生效，但写入会话日志失败（已保留待补写），暂不推进磁盘绑定文件"
+                    );
+                } else {
+                    let write_res = {
+                        #[cfg(test)]
+                        if self.fail_bindings_write {
+                            Err(anyhow::anyhow!("injected chat_bindings write failure"))
+                        } else {
+                            write_chat_bindings_atomic_unlocked(
+                                &store_dir,
+                                &self.session_id,
+                                next_epoch,
+                                &remapped,
+                            )
+                        }
+                        #[cfg(not(test))]
                         write_chat_bindings_atomic_unlocked(
                             &store_dir,
                             &self.session_id,
                             next_epoch,
                             &remapped,
                         )
+                    };
+                    if let Err(err) = write_res {
+                        let _ = fs::remove_file(store_dir.join(CHAT_BINDINGS_FILE));
+                        tracing::warn!(
+                            session_id = %self.session_id,
+                            error = %err,
+                            "压缩记录已追加至会话日志，但绑定文件落盘失败，已清理旧绑定文件以 fail-closed"
+                        );
                     }
-                    #[cfg(not(test))]
-                    write_chat_bindings_atomic_unlocked(
-                        &store_dir,
-                        &self.session_id,
-                        next_epoch,
-                        &remapped,
-                    )
-                };
-                if let Err(err) = write_res {
-                    let _ = fs::remove_file(store_dir.join(CHAT_BINDINGS_FILE));
-                    tracing::warn!(
-                        session_id = %self.session_id,
-                        error = %err,
-                        "压缩记录已追加至会话日志，但绑定文件落盘失败，已清理旧绑定文件以 fail-closed"
-                    );
                 }
                 Ok((remapped, next_epoch))
             })?;
@@ -3726,11 +4096,20 @@ impl<C: LlmClient> Agent<C> {
             self.history.replace_with_summary(&plan, &result);
         }
 
+        // 若本轮刚召回注入记忆的用户消息在压缩后仍原样保留在历史尾部（如 step == 0 自动压缩），
+        // 必须保留当轮刚召回的记忆 ID 集合，防止下一轮重复召回同一批记忆。
+        let current_turn_kept = if let Some(slot) = turn_settled_len {
+            *slot = slot.and_then(|old| remap_settled_index(old, cut_index, carried));
+            slot.is_some()
+        } else {
+            false
+        };
         self.recalled_memory_ids.clear();
-        self.reset_usage_tracking(true);
-        if let Some(slot) = turn_settled_len {
-            *slot = slot.and_then(|old| remap_settled_index(old, plan.cut_index, carried));
+        if current_turn_kept {
+            self.recalled_memory_ids
+                .extend(turn_recalled_ids.iter().cloned());
         }
+        self.reset_usage_tracking(true);
 
         tracing::info!(
             session_id = %self.session_id,
@@ -4613,6 +4992,7 @@ mod tests {
                 role: "assistant".into(),
                 content: None,
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: Some(
                     calls
                         .into_iter()
@@ -4627,6 +5007,7 @@ mod tests {
                         .collect(),
                 ),
                 tool_call_id: None,
+                images: Vec::new(),
             },
             usage: None,
         })
@@ -5156,6 +5537,8 @@ mod tests {
                 api_key: "sk-new".into(),
                 model: "deepseek-v4-pro".into(),
                 reasoning_effort: None,
+                protocol: crate::protocol::ApiProtocol::OpenAi,
+                max_output: None,
             },
             ModelLimits {
                 context_window: 200_000,
@@ -5690,6 +6073,7 @@ mod tests {
                     role: "assistant".into(),
                     content: None,
                     reasoning_content: None,
+                    thinking_blocks: Vec::new(),
                     tool_calls: Some(vec![ToolCall {
                         id: "c_kept".into(),
                         kind: "function".into(),
@@ -5699,6 +6083,7 @@ mod tests {
                         },
                     }]),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 Message::tool_result("c_kept", "X".repeat(800)),
                 Message::assistant("已读"),
@@ -7210,6 +7595,7 @@ for line in sys.stdin:
             active_connection: Connection {
                 base_url: "https://pro.example/v1".to_string(),
                 api_key: "sk-pro".to_string(),
+                protocol: crate::protocol::ApiProtocol::OpenAi,
             },
             ..AgentOptions::default()
         };
@@ -9980,6 +10366,7 @@ for line in sys.stdin:
                 role: "assistant".into(),
                 content: None,
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: Some(vec![ToolCall {
                     id: "t_old".into(),
                     kind: "function".into(),
@@ -9989,6 +10376,7 @@ for line in sys.stdin:
                     },
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             },
             Message::tool_result("t_old", big1),
             Message::assistant(format!("old done 1: {}", "analysis details ".repeat(80))),
@@ -10714,6 +11102,7 @@ for line in sys.stdin:
                 active_connection: Connection {
                     base_url: "https://pro.example/v1".to_string(),
                     api_key: "sk-pro".to_string(),
+                    protocol: crate::protocol::ApiProtocol::OpenAi,
                 },
                 ..AgentOptions::default()
             },
@@ -11530,6 +11919,7 @@ for line in sys.stdin:
                 role: "assistant".into(),
                 content: None,
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: Some(vec![ToolCall {
                     id: "call_old".into(),
                     kind: "function".into(),
@@ -11539,6 +11929,7 @@ for line in sys.stdin:
                     },
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             },
             Message::tool_result("call_old", old_big_output.clone()),
             Message::assistant("已读完历史文件。"),
@@ -11755,5 +12146,465 @@ for line in sys.stdin:
         );
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn at_image_refs_attach_valid_workspace_images_and_reject_spoofed_or_outside_files() {
+        let parent = make_temp_dir("img_attach_parent");
+        let work = parent.join("repo");
+        fs::create_dir_all(work.join("assets")).unwrap();
+        // 合法 1x1 PNG 魔数头
+        let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        fs::write(work.join("assets/ok.png"), png_bytes).unwrap();
+        fs::write(work.join("assets/fake.png"), b"not really a png").unwrap();
+        fs::write(parent.join("outside.png"), png_bytes).unwrap();
+
+        let mock = MockLlm::with_stream(vec![text_reply("已看到图片")]);
+        let mut agent = Agent::new(
+            mock,
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions::default(),
+            None,
+            Vec::new(),
+        );
+        agent
+            .run_turn(
+                "分析 @assets/ok.png 以及 @assets/fake.png 和 @../outside.png",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+
+        let user_msg = agent
+            .history
+            .messages()
+            .iter()
+            .find(|m| m.role == "user")
+            .expect("应存在用户消息");
+        assert_eq!(user_msg.images.len(), 1);
+        assert_eq!(user_msg.images[0].media_type, "image/png");
+        assert_eq!(user_msg.images[0].source_path.as_deref(), Some("assets/ok.png"));
+        assert_eq!(user_msg.images[0].data_base64, encode_base64(&png_bytes));
+
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn image_refs_enforce_ask_permission_git_dir_tool_whitelist_and_emit_events() {
+        let parent = make_temp_dir("img_perm_events");
+        let work = parent.join("repo");
+        fs::create_dir_all(work.join("assets")).unwrap();
+        fs::create_dir_all(work.join(".git")).unwrap();
+        let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        fs::write(work.join("assets/ok.png"), png_bytes).unwrap();
+        fs::write(work.join("assets/protected.png"), png_bytes).unwrap();
+        fs::write(work.join(".git/secret.png"), png_bytes).unwrap();
+
+        let permission: PermissionConfig = toml::from_str(
+            r#"
+            [read_file]
+            "assets/protected.png" = "ask"
+            "#,
+        )
+        .unwrap();
+        let mut agent = Agent::new(
+            MockLlm::with_stream(vec![text_reply("ok")]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                permission,
+                ..AgentOptions::default()
+            },
+            None,
+            Vec::new(),
+        );
+
+        let mut attached = Vec::new();
+        let mut skipped = Vec::new();
+        agent
+            .run_turn(
+                "查看 @assets/ok.png @assets/protected.png @.git/secret.png @assets/missing.png",
+                &CancellationToken::new(),
+                |ev| match ev {
+                    AgentEvent::ImagesAttached { paths } => attached.extend(paths.iter().cloned()),
+                    AgentEvent::ImageSkipped { path, reason } => {
+                        skipped.push((path.to_string(), reason.to_string()));
+                    }
+                    _ => {}
+                },
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(attached, vec!["assets/ok.png"]);
+        assert_eq!(skipped.len(), 3);
+        assert!(skipped.iter().any(|(p, _)| p == "assets/protected.png"));
+        assert!(skipped.iter().any(|(p, _)| p == ".git/secret.png"));
+        assert!(skipped.iter().any(|(p, _)| p == "assets/missing.png"));
+
+        // 当 read_file 不在 allowed_tools 白名单中时，不得自动读取任何图片
+        let mut disallowed_agent = Agent::new(
+            MockLlm::with_stream(vec![text_reply("ok")]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                allowed_tools: Some(HashSet::from(["list_dir".to_string()])),
+                ..AgentOptions::default()
+            },
+            None,
+            Vec::new(),
+        );
+        let mut blocked_events = Vec::new();
+        disallowed_agent
+            .run_turn(
+                "看看 @assets/ok.png",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::ImageSkipped { path, .. } = ev {
+                        blocked_events.push(path.to_string());
+                    }
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_events, vec!["assets/ok.png"]);
+        let msg = disallowed_agent
+            .history
+            .messages()
+            .iter()
+            .find(|m| m.role == "user")
+            .unwrap();
+        assert!(msg.images.is_empty());
+
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[tokio::test]
+    async fn follow_ups_attach_referenced_images() {
+        let work = make_temp_dir("followup_img");
+        fs::create_dir_all(work.join("assets")).unwrap();
+        let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 5, 6, 7, 8];
+        fs::write(work.join("assets/follow.png"), png_bytes).unwrap();
+
+        let mock = MockLlm::with_stream(vec![list_dir_reply("c1"), text_reply("看到了追问图片")]);
+        let mut agent = Agent::new(
+            mock,
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions::default(),
+            None,
+            Vec::new(),
+        );
+        let inbox = Inbox::default();
+        agent.set_inbox(inbox.clone());
+
+        let mut attached = Vec::new();
+        agent
+            .run_turn(
+                "先列目录",
+                &CancellationToken::new(),
+                |ev| match ev {
+                    AgentEvent::ToolCall { .. } => {
+                        inbox.push(
+                            "补充看图 @assets/follow.png".into(),
+                            Some("补充看图 @assets/follow.png".into()),
+                        );
+                    }
+                    AgentEvent::ImagesAttached { paths } => {
+                        attached.extend(paths.iter().cloned());
+                    }
+                    _ => {}
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(attached, vec!["assets/follow.png"]);
+        let follow_msg = agent
+            .history
+            .messages()
+            .iter()
+            .find(|m| {
+                m.role == "user"
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("补充看图"))
+            })
+            .expect("应存在追问用户消息");
+        assert_eq!(follow_msg.images.len(), 1);
+        assert_eq!(
+            follow_msg.images[0].source_path.as_deref(),
+            Some("assets/follow.png")
+        );
+
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recall_memories_never_bypasses_ask_and_step0_auto_compact_keeps_current_turn_ids() {
+        let base = make_temp_dir("mem_ask_and_step0");
+        let work = base.join("repo");
+        let hac_home = base.join("home/.happycode");
+        let user_home = base.join("home");
+        fs::create_dir_all(work.join(".git")).unwrap();
+        let slug = crate::memory::project_slug(&work.canonicalize().unwrap());
+        let primary_mem = hac_home.join("projects").join(&slug).join("memory");
+        fs::create_dir_all(&primary_mem).unwrap();
+        fs::write(
+            primary_mem.join("feedback_postgres.md"),
+            "---\ntype: feedback\ndescription: PostgreSQL 集成测试禁止 mock，必须连接真实数据库\n---\n规则：禁用 mock PostgreSQL。\n",
+        )
+        .unwrap();
+
+        // 1) memory = "ask" 时不得绕过审批静默召回
+        let ask_perm: PermissionConfig = toml::from_str("memory = \"ask\"\n").unwrap();
+        let store_ask = MemoryStore::discover_in(
+            &work,
+            &hac_home,
+            &user_home,
+            None,
+            None,
+            MemoryRecallMode::Local,
+            None,
+            None,
+        );
+        let mut ask_agent = Agent::new(
+            MockLlm::with_stream(vec![text_reply("ok")]),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                permission: ask_perm,
+                memory: Some(store_ask),
+                ..AgentOptions::default()
+            },
+            None,
+            Vec::new(),
+        );
+        ask_agent
+            .run_turn(
+                "帮我写 PostgreSQL 集成测试",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+        assert!(ask_agent.recalled_memory_ids().is_empty());
+
+        // 2) step == 0 自动压缩保留当前轮刚召回的记忆 ID，下一轮不得重复召回
+        let store_allow = MemoryStore::discover_in(
+            &work,
+            &hac_home,
+            &user_home,
+            None,
+            None,
+            MemoryRecallMode::Local,
+            None,
+            None,
+        );
+        let big_old = vec![
+            Message::user("历史问题一"),
+            Message::assistant("历史详细背景说明。".repeat(350)),
+            Message::user("历史问题二"),
+            Message::assistant("更多排查细节记录。".repeat(350)),
+        ];
+        let mut compact_agent = Agent::new(
+            MockLlm::with_both(
+                vec![text_reply("第一轮完成"), text_reply("第二轮完成")],
+                vec![text_reply("## 1. 用户核心目标与硬约束\n历史摘要")],
+            ),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                model_limits: ModelLimits {
+                    context_window: 2_000,
+                    max_output: Some(256),
+                },
+                memory: Some(store_allow),
+                ..AgentOptions::default()
+            },
+            None,
+            big_old,
+        );
+
+        let mut compacted_count = 0usize;
+        let mut turn1_recalled = 0usize;
+        compact_agent
+            .run_turn(
+                "帮我写 PostgreSQL 集成测试",
+                &CancellationToken::new(),
+                |ev| match ev {
+                    AgentEvent::AutoCompacted { .. } => compacted_count += 1,
+                    AgentEvent::MemoryRecalled { items } => turn1_recalled += items.len(),
+                    _ => {}
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn1_recalled, 1);
+        assert_eq!(compacted_count, 1, "应在 step == 0 触发自动压缩");
+        assert_eq!(
+            compact_agent.recalled_memory_ids().len(),
+            1,
+            "step == 0 自动压缩后必须保留本轮刚召回的记忆 ID"
+        );
+
+        let mut turn2_recalled = 0usize;
+        compact_agent
+            .run_turn(
+                "再帮我优化 PostgreSQL 集成测试",
+                &CancellationToken::new(),
+                |ev| {
+                    if let AgentEvent::MemoryRecalled { items } = ev {
+                        turn2_recalled += items.len();
+                    }
+                },
+                |_| ApprovalDecision::Deny,
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn2_recalled, 0, "下一轮不得重复召回已保留在对话中的同一记忆");
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn switch_model_connection_preserves_custom_proxy_and_sandbox_network_toggles_live() {
+        let dir = make_temp_dir("switch_conn_sandbox");
+        let mut agent = Agent::new(
+            MockLlm::with_stream(vec![]),
+            ToolBox::new(dir.clone()).unwrap(),
+            AgentOptions::default(),
+            None,
+            Vec::new(),
+        );
+
+        let custom_conn = Connection {
+            base_url: "https://proxy.example.com/custom/anthropic".into(),
+            api_key: "sk-proxy".into(),
+            protocol: crate::protocol::ApiProtocol::Anthropic,
+        };
+        agent.switch_model_connection(
+            custom_conn.clone(),
+            LlmTarget {
+                endpoint: "https://proxy.example.com/custom/anthropic/v1/messages".into(),
+                api_key: "sk-proxy".into(),
+                model: "claude-sonnet-4".into(),
+                reasoning_effort: None,
+                protocol: crate::protocol::ApiProtocol::Anthropic,
+                max_output: Some(8_192),
+            },
+            ModelLimits {
+                context_window: 200_000,
+                max_output: Some(8_192),
+            },
+        );
+        assert_eq!(agent.active_connection(), &custom_conn);
+
+        assert!(!agent.sandbox_policy().allow_network);
+        agent.set_sandbox_allow_network(true);
+        assert!(agent.sandbox_policy().allow_network);
+        assert_eq!(agent.subagent_env().config.sandbox.allow_network, Some(true));
+        agent.set_sandbox_allow_network(false);
+        assert!(!agent.sandbox_policy().allow_network);
+        assert_eq!(
+            agent.subagent_env().config.sandbox.allow_network,
+            Some(false)
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_with_jsonl_save_failure_keeps_memory_consistent_and_heals_after_flush() {
+        let base = make_temp_dir("cp_compact_jsonl_fail");
+        let work = base.join("work");
+        let sessions_dir = base.join("sessions");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("f.txt"), "v0 line content\n".repeat(40)).unwrap();
+
+        let store =
+            SessionStore::create(sessions_dir.clone(), "sess_jfail".into(), &work, "mock").unwrap();
+        let bindings_path = store.checkpoints_dir().join(CHAT_BINDINGS_FILE);
+        let cp = CheckpointStore::open(work.clone(), store.checkpoints_dir()).unwrap();
+        let mut agent = Agent::new(
+            MockLlm::with_both(
+                vec![
+                    tool_calls_reply(vec![("r1", "read_file", r#"{"path":"f.txt"}"#)]),
+                    text_reply("t1 done"),
+                    tool_calls_reply(vec![(
+                        "w2",
+                        "write_file",
+                        r#"{"path":"f.txt","content":"v1\n"}"#,
+                    )]),
+                    text_reply("t2 done"),
+                ],
+                vec![text_reply("summary when jsonl write fails")],
+            ),
+            ToolBox::new(work.clone()).unwrap(),
+            AgentOptions {
+                checkpoints: Some(cp),
+                ..AgentOptions::default()
+            },
+            Some(store),
+            Vec::new(),
+        );
+        agent
+            .run_turn(
+                "turn 1",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        agent
+            .run_turn(
+                "turn 2",
+                &CancellationToken::new(),
+                |_| {},
+                |_| ApprovalDecision::AllowOnce,
+            )
+            .await
+            .unwrap();
+        let bindings_before = fs::read_to_string(&bindings_path).unwrap();
+        assert!(bindings_before.contains("\"epoch\":0"));
+
+        // 注入 .jsonl 写入失败后执行 compact：内存状态必须一致推进，不误报 bail，且磁盘绑定文件不抢跑 epoch
+        agent.history.fail_writes(true);
+        let compacted = agent
+            .compact(None, &CancellationToken::new())
+            .await
+            .unwrap()
+            .into_compacted()
+            .expect("落盘失败时内存仍应完成压缩并保留待补写告警");
+        assert!(agent.save_error().is_some());
+        assert_eq!(agent.bindings_epoch, 1);
+        assert_eq!(agent.settled_len(), 2 + compacted.kept_count);
+        assert!(agent.last_usage.is_none());
+        assert!(agent.prev_prompt_tokens.is_none());
+        for summary in agent.list_checkpoints() {
+            assert!(summary.message_index <= agent.settled_len());
+        }
+        assert_eq!(
+            fs::read_to_string(&bindings_path).unwrap(),
+            bindings_before,
+            "磁盘 .jsonl 未落盘前不得推进 chat_bindings.json 的 epoch"
+        );
+
+        // 磁盘恢复可写后补写：.jsonl 与 chat_bindings.json 同步收敛至 epoch 1
+        agent.history.fail_writes(false);
+        assert!(agent.save_history().is_none());
+        let bindings_after = fs::read_to_string(&bindings_path).unwrap();
+        assert!(bindings_after.contains("\"epoch\":1"));
+        drop(agent);
+
+        let (_, _, reopened_msgs, ver) =
+            SessionStore::open_existing_with_version(sessions_dir, "sess_jfail").unwrap();
+        assert_eq!(ver, 1);
+        assert!(compact::is_compaction_summary(&reopened_msgs[0]));
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

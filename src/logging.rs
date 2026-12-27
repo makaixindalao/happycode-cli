@@ -20,7 +20,7 @@ pub struct LogGuard {
 
 /// 默认日志目录：`~/.happycode/logs`
 pub fn default_logs_dir() -> PathBuf {
-    crate::config::default_home_dir().join("logs")
+    crate::config_file::default_home_dir().join("logs")
 }
 
 /// 初始化按天滚动的非阻塞文件日志。
@@ -77,7 +77,7 @@ mod tests {
     fn default_logs_dir_ends_with_logs() {
         let dir = default_logs_dir();
         assert!(dir.ends_with("logs"));
-        assert_eq!(dir, crate::config::default_home_dir().join("logs"));
+        assert_eq!(dir, crate::config_file::default_home_dir().join("logs"));
     }
 
     #[test]

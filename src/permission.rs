@@ -540,11 +540,6 @@ impl PermissionEngine {
         true
     }
 
-    /// 返回当前模式下该工具是否允许特定子代理角色（未彻底拒绝）
-    pub fn can_use_subagent_role(&self, mode: AgentMode, role: &str) -> bool {
-        self.evaluate_static(mode, "spawn_subagent", role) != PermissionAction::Deny
-    }
-
     /// 按角色真实只读属性评估 `spawn_subagent` 权限：
     /// - 在 `AgentMode::Plan` 下以传入的 `is_read_only` 计算内置默认动作（`true => Allow`，`false => Deny`）；
     /// - 再叠加 `[permission]` / `[permission.<mode>]` / `session_grants` 规则。

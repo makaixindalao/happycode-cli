@@ -6,15 +6,16 @@
 //! - 兼容只读读取 Claude Code、OpenAI Codex 与 Gemini CLI 的本机记忆位置，绝不修改外部工具目录；
 //! - 每轮按需动态扫描元数据（文件名 / 章节标题 / 一句话描述），先筛选相关性，只加载真正有用的记忆正文。
 
-use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::llm::{LlmTarget, Message};
+pub use crate::config_file::MemoryRecallMode;
 use crate::project::{is_secret_file, repository_root};
+use crate::protocol::{LlmTarget, Message};
 
 /// 触发自动召回时单轮最多注入的记忆条数
 pub const MAX_RECALL_ITEMS: usize = 3;
@@ -45,53 +46,6 @@ const MAX_DESCRIPTION_BYTES: usize = 160;
 const MAX_RECALL_QUERY_BYTES: usize = 1200;
 /// 本地相关性匹配阈值（越高越克制，避免无关记忆混入上下文）
 const LOCAL_MIN_SCORE: f64 = 2.6;
-
-/// 自动记忆召回策略
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MemoryRecallMode {
-    /// 自动（默认）：优先用轻量 LLM 语义精选，失败或超时自动降级到本地高阈值匹配
-    #[default]
-    Auto,
-    /// 仅本地词法与字符匹配（零额外网络请求与费用）
-    Local,
-    /// 关闭自动召回（仍允许模型按需用 list_dir / read_file 主动查阅记忆目录）
-    Off,
-}
-
-impl MemoryRecallMode {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Local, Self::Off];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Local => "local",
-            Self::Off => "off",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动语义召回",
-            Self::Local => "仅本地匹配",
-            Self::Off => "关闭自动召回",
-        }
-    }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Self::Auto => "每轮语义筛选相关记忆，失败时降级为本地匹配",
-            Self::Local => "仅按本地关键词/词元匹配召回，零额外请求",
-            Self::Off => "不自动注入，由模型按需查阅记忆目录",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|mode| s.trim().eq_ignore_ascii_case(mode.as_str()))
-    }
-}
 
 /// 记忆来源类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -179,7 +133,7 @@ impl MemoryStore {
         recall_model_label: Option<String>,
     ) -> Self {
         let user_home = user_home_dir();
-        let hac_home = crate::config::default_home_dir();
+        let hac_home = crate::config_file::default_home_dir();
         Self::discover_in(
             work_dir,
             &hac_home,
@@ -736,15 +690,28 @@ fn read_safe_markdown(path: &Path) -> Option<String> {
     if !canon.is_file() || is_secret_file(&canon) {
         return None;
     }
-    let meta = fs::metadata(&canon).ok()?;
-    if meta.len() > MAX_SCAN_FILE_BYTES {
-        let bytes = fs::read(&canon).ok()?;
-        let cut = bytes.len().min(MAX_SCAN_FILE_BYTES as usize);
-        let text = String::from_utf8_lossy(&bytes[..cut]);
-        return Some(text.into_owned());
+    let file = File::open(&canon).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
-    let bytes = fs::read(&canon).ok()?;
-    String::from_utf8(bytes).ok()
+    let mut bytes = Vec::new();
+    file.take(MAX_SCAN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let truncated = bytes.len() as u64 > MAX_SCAN_FILE_BYTES;
+    if truncated {
+        bytes.truncate(MAX_SCAN_FILE_BYTES as usize);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid = err.utf8_error().valid_up_to();
+            let mut raw = err.into_bytes();
+            raw.truncate(valid);
+            String::from_utf8(raw).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 fn read_markdown_head(path: &Path) -> Option<(String, u64)> {
@@ -752,15 +719,26 @@ fn read_markdown_head(path: &Path) -> Option<(String, u64)> {
     if !canon.is_file() || is_secret_file(&canon) {
         return None;
     }
-    let meta = fs::metadata(&canon).ok()?;
+    let file = File::open(&canon).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let len = meta.len();
-    let bytes = fs::read(&canon).ok()?;
-    let slice = if bytes.len() > HEADER_SCAN_BYTES {
-        &bytes[..HEADER_SCAN_BYTES]
-    } else {
-        &bytes
+    let mut bytes = Vec::new();
+    file.take(HEADER_SCAN_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) if err.utf8_error().error_len().is_none() => {
+            let valid = err.utf8_error().valid_up_to();
+            let mut raw = err.into_bytes();
+            raw.truncate(valid);
+            String::from_utf8(raw).unwrap_or_default()
+        }
+        Err(err) => String::from_utf8_lossy(&err.into_bytes()).into_owned(),
     };
-    let text = String::from_utf8_lossy(slice).into_owned();
     Some((text, len))
 }
 
@@ -1532,5 +1510,26 @@ mod tests {
         assert!(list_pos < query_pos, "静态候选清单必须位于动态问题之前: {u1}");
         // 两轮不同问题在“用户本轮问题：”之前的前缀完全逐字节一致
         assert_eq!(&u1[..query_pos], &u2[..u2.find("用户本轮问题：").unwrap()]);
+    }
+
+    #[test]
+    fn bounded_markdown_readers_truncate_safely_on_utf8_boundaries() {
+        let env = TempEnv::new("bounded_read");
+        let big = env.path().join("big.md");
+        let mut data = Vec::new();
+        data.extend(std::iter::repeat_n(b'a', HEADER_SCAN_BYTES - 1));
+        data.extend_from_slice("中".as_bytes());
+        data.extend(std::iter::repeat_n(b'b', MAX_SCAN_FILE_BYTES as usize));
+        // 在超过 MAX_SCAN_FILE_BYTES 的尾部故意放非法 UTF-8 字节，证明不会读取超出上限的字节
+        data.push(0xFF);
+        fs::write(&big, &data).unwrap();
+
+        let (head, total_len) = read_markdown_head(&big).expect("应成功流式读取头部");
+        assert_eq!(total_len, data.len() as u64);
+        assert_eq!(head.len(), HEADER_SCAN_BYTES - 1);
+
+        let body = read_safe_markdown(&big).expect("应流式截断且不触及越界非法字节");
+        assert!(body.len() <= MAX_SCAN_FILE_BYTES as usize);
+        assert!(body.contains("中"));
     }
 }

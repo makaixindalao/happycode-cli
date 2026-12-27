@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::TrustPrompt;
-use crate::project::{TrustStatus, TrustStore};
+use crate::project::{TrustPrompt, TrustStatus, TrustStore};
 
 /// 用户级工作流配置最大读取字节数
 const MAX_WORKFLOW_FILE_BYTES: u64 = 1024 * 1024;
@@ -305,7 +304,7 @@ impl WorkflowRegistry {
         work_dir: &Path,
         approve_fn: impl FnMut(TrustPrompt<'_>) -> bool,
     ) -> Self {
-        let hac_home = crate::config::default_home_dir();
+        let hac_home = crate::config_file::default_home_dir();
         let trust_path = hac_home.join("trust.json");
         Self::load_in_with_trust(work_dir, &hac_home, &trust_path, approve_fn)
     }

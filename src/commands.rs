@@ -6,15 +6,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config_file::{MemoryRecallMode, default_home_dir};
 use crate::inbox::SendMode;
-use crate::memory::MemoryRecallMode;
 use crate::permission::AgentMode;
-use crate::project::{is_same_file, read_shared_file, repository_root};
+use crate::project::{
+    TrustPrompt, TrustStatus, TrustStore, is_same_file, read_shared_file, repository_root,
+    sha256_hex,
+};
 
 /// 命令列表展示摘要的最大字节数（按 UTF-8 字符边界安全截断）
 const DESCRIPTION_MAX_BYTES: usize = 60;
 /// 单个自定义命令文件的最大读取字节数（1 MiB）
 const MAX_COMMAND_FILE_BYTES: u64 = 1024 * 1024;
+/// 项目级命令信任审批预览的最大字节数
+const MAX_TRUST_PREVIEW_BYTES: usize = 4096;
 
 /// 内置斜杠命令；`/help` 与输入 `/` 时的命令菜单共用这份清单
 pub struct BuiltinCommand {
@@ -61,6 +66,7 @@ const fn builtin(
 pub enum ConfigSetting {
     Send(SendMode),
     Recall(MemoryRecallMode),
+    SandboxNetwork(bool),
 }
 
 /// 解析后的内置命令；参数已去掉首尾空白，没有时为空串
@@ -125,33 +131,46 @@ impl Command {
             "fork" => Self::Fork(owned),
             "rewind" => Self::Rewind(owned),
             // 只写了设置项没写取值时，同样打开设置面板
-            "config" if matches!(args, "" | "send" | "recall") => Self::Config(None),
+            "config"
+                if matches!(
+                    args.to_ascii_lowercase().as_str(),
+                    "" | "send" | "recall" | "network" | "sandbox" | "sandbox network"
+                ) =>
+            {
+                Self::Config(None)
+            }
             "config" => {
+                const USAGE: &str =
+                    "可选 send now|queue、recall auto|local|off、network on|off、sandbox on|off";
                 let setting = args
                     .split_once(char::is_whitespace)
-                    .map(|(k, v)| (k, v.trim()));
-                match setting {
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.trim()));
+                match setting.as_ref().map(|(k, v)| (k.as_str(), *v)) {
                     Some(("send", v)) => match SendMode::parse(v) {
                         Some(mode) => Self::Config(Some(ConfigSetting::Send(mode))),
-                        None => {
-                            return Err(format!(
-                                "未知设置 {args}，可选 send now|queue、recall auto|local|off"
-                            ));
-                        }
+                        None => return Err(format!("未知设置 {args}，{USAGE}")),
                     },
                     Some(("recall", v)) => match MemoryRecallMode::parse(v) {
                         Some(mode) => Self::Config(Some(ConfigSetting::Recall(mode))),
-                        None => {
-                            return Err(format!(
-                                "未知设置 {args}，可选 send now|queue、recall auto|local|off"
-                            ));
-                        }
+                        None => return Err(format!("未知设置 {args}，{USAGE}")),
                     },
-                    _ => {
-                        return Err(format!(
-                            "未知设置 {args}，可选 send now|queue、recall auto|local|off"
-                        ));
+                    Some(("network", v)) => match parse_bool_toggle(v) {
+                        Some(allow) => Self::Config(Some(ConfigSetting::SandboxNetwork(allow))),
+                        None => return Err(format!("未知设置 {args}，{USAGE}")),
+                    },
+                    Some(("sandbox", v)) => {
+                        let toggle = v
+                            .split_once(char::is_whitespace)
+                            .and_then(|(sub, val)| {
+                                sub.eq_ignore_ascii_case("network").then(|| val.trim())
+                            })
+                            .unwrap_or(v);
+                        match parse_bool_toggle(toggle) {
+                            Some(allow) => Self::Config(Some(ConfigSetting::SandboxNetwork(allow))),
+                            None => return Err(format!("未知设置 {args}，{USAGE}")),
+                        }
                     }
+                    _ => return Err(format!("未知设置 {args}，{USAGE}")),
                 }
             }
             _ if !args.is_empty() => return Err(format!("/{name} 不带参数")),
@@ -205,32 +224,130 @@ pub struct CommandRegistry {
     pub notices: Vec<String>,
 }
 
+struct StagedProjectCommand {
+    cmd: CustomCommand,
+    rel_path: String,
+    content_sha256: String,
+}
+
 impl CommandRegistry {
-    /// 从全局目录（`~/.happycode/commands`）和项目目录（`<work_dir>/.happycode/commands`）加载命令。
-    /// 同名命令由后加载的项目目录覆盖全局目录。
-    pub fn load(work_dir: &Path) -> Self {
-        let user_home = crate::config::default_home_dir();
-        Self::load_in(work_dir, &user_home)
+    /// 带项目级 `TrustStore` 门禁的命令加载：
+    /// 1. 先加载用户级 `~/.happycode/commands/*.md`；
+    /// 2. 若 `<work_dir>/.happycode/commands/*.md` 存在有效命令模板，按 `(canonical_work_dir, "commands")`
+    ///    计算 SHA-256 指纹并走 `TrustStore` 审批，覆盖用户同名命令时置顶告警；
+    /// 3. 未获信任（用户拒绝或无头返回 `None`）时仅保留用户级命令并写入 `notices`。
+    pub fn load_with_trust(
+        work_dir: &Path,
+        trust: &mut TrustStore,
+        confirm: &mut dyn FnMut(TrustPrompt<'_>) -> Option<bool>,
+    ) -> Self {
+        let hac_home = default_home_dir();
+        Self::load_in_with_trust(work_dir, &hac_home, trust, confirm)
+    }
+
+    /// 可测试版本：显式指定 `hac_home`，执行用户级加载 + 项目级 `TrustStore` 门禁
+    pub fn load_in_with_trust(
+        work_dir: &Path,
+        hac_home: &Path,
+        trust: &mut TrustStore,
+        confirm: &mut dyn FnMut(TrustPrompt<'_>) -> Option<bool>,
+    ) -> Self {
+        let mut registry = Self::default();
+        let user_dir = hac_home.join("commands");
+        registry.scan(&user_dir, None, None);
+
+        let project_dir = work_dir.join(".happycode").join("commands");
+        if is_same_file(&project_dir, &user_dir) {
+            return registry;
+        }
+
+        let mut staged = Vec::new();
+        registry.scan(&project_dir, Some(repository_root(work_dir)), Some(&mut staged));
+        if staged.is_empty() {
+            return registry;
+        }
+
+        let (fingerprint, preview) = build_project_commands_manifest(&registry.commands, &staged);
+        let trusted = match trust.check_scoped_resource(work_dir, "commands", &fingerprint, &preview)
+        {
+            TrustStatus::Trusted => true,
+            TrustStatus::NeedsApproval {
+                changed,
+                preview,
+                fingerprint,
+            } => match confirm(TrustPrompt {
+                path: &project_dir,
+                changed,
+                preview: &preview,
+            }) {
+                Some(true) => {
+                    if let Err(err) =
+                        trust.approve_scoped_resource(work_dir, "commands", &fingerprint)
+                    {
+                        registry.notices.push(format!(
+                            "没能记住对项目级命令 {} 的信任，下次还会询问：{err:#}",
+                            project_dir.display()
+                        ));
+                    }
+                    true
+                }
+                Some(false) => {
+                    registry.notices.push(format!(
+                        "已跳过未获信任的项目级命令（{}，共 {} 项）",
+                        project_dir.display(),
+                        staged.len()
+                    ));
+                    false
+                }
+                None => {
+                    let detail = if changed {
+                        "内容相对上次确认已发生变化且当前无法询问"
+                    } else {
+                        "未经确认且当前无法询问"
+                    };
+                    registry.notices.push(format!(
+                        "已忽略项目级命令（{}，共 {} 项）：{detail}",
+                        project_dir.display(),
+                        staged.len()
+                    ));
+                    false
+                }
+            },
+        };
+
+        if trusted {
+            for item in staged {
+                registry.commands.insert(item.cmd.name.clone(), item.cmd);
+            }
+        }
+
+        registry
     }
 
     /// 从指定用户配置目录（`<hac_home>/commands`）和项目目录（`<work_dir>/.happycode/commands`）加载命令。
     /// 项目级目录与 `*.md` 文件强制校验规范化路径位于仓库根内并经 `project::read_shared_file` 读取。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn load_in(work_dir: &Path, hac_home: &Path) -> Self {
         let mut registry = Self::default();
         let user_dir = hac_home.join("commands");
-        registry.scan(&user_dir, None);
+        registry.scan(&user_dir, None, None);
         let project_dir = work_dir.join(".happycode").join("commands");
         // 在主目录下启动时两者是同一个目录
         if !is_same_file(&project_dir, &user_dir) {
-            registry.scan(&project_dir, Some(repository_root(work_dir)));
+            registry.scan(&project_dir, Some(repository_root(work_dir)), None);
         }
         registry
     }
 
     /// 扫描目录直接包含的 `*.md` 文件，覆盖已加载的同名命令。
     /// 项目级目录须指定 `root`，按 [`read_shared_file`] 的限制读取
-    fn scan(&mut self, dir: &Path, root: Option<&Path>) {
-        if let Some(work_dir) = root {
+    fn scan(
+        &mut self,
+        dir: &Path,
+        root: Option<&Path>,
+        mut stage: Option<&mut Vec<StagedProjectCommand>>,
+    ) {
+        let canonical_root_opt = if let Some(work_dir) = root {
             if fs::symlink_metadata(dir).is_err() {
                 return;
             }
@@ -259,9 +376,13 @@ impl CommandRegistry {
             if !canonical_dir.is_dir() {
                 return;
             }
-        } else if !dir.is_dir() {
-            return;
-        }
+            Some(canonical_root)
+        } else {
+            if !dir.is_dir() {
+                return;
+            }
+            None
+        };
 
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -310,15 +431,25 @@ impl CommandRegistry {
             }
 
             let description = extract_description(template);
-            self.commands.insert(
-                name.clone(),
-                CustomCommand {
-                    name,
-                    description,
-                    template: template.to_string(),
-                    source_path: path,
-                },
-            );
+            let cmd = CustomCommand {
+                name: name.clone(),
+                description,
+                template: template.to_string(),
+                source_path: path.clone(),
+            };
+
+            if let Some(staged_out) = stage.as_deref_mut() {
+                let rel_path = project_rel_path(root, canonical_root_opt.as_deref(), &path);
+                let content_sha256 = sha256_hex(raw.as_bytes());
+                staged_out.push(StagedProjectCommand {
+                    cmd,
+                    rel_path,
+                    content_sha256,
+                });
+                continue;
+            }
+
+            self.commands.insert(name, cmd);
         }
     }
 
@@ -352,6 +483,138 @@ impl CommandRegistry {
 
         Some(expanded)
     }
+}
+
+fn parse_bool_toggle(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "allow" | "enable" | "enabled" => Some(true),
+        "off" | "false" | "0" | "deny" | "disable" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn project_rel_path(root: Option<&Path>, canonical_root: Option<&Path>, path: &Path) -> String {
+    if let Some(r) = root
+        && let Ok(rel) = path.strip_prefix(r)
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    if let Some(cr) = canonical_root
+        && let Ok(cp) = path.canonicalize()
+        && let Ok(rel) = cp.strip_prefix(cr)
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn strip_control_chars(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// 为项目级命令模板构建确定性 SHA-256 指纹与审批预览（覆盖用户同名命令时置顶显著告警）
+fn build_project_commands_manifest(
+    user_commands: &BTreeMap<String, CustomCommand>,
+    staged: &[StagedProjectCommand],
+) -> (String, String) {
+    let mut by_path: Vec<&StagedProjectCommand> = staged.iter().collect();
+    by_path.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let mut hasher_input = Vec::new();
+    for item in &by_path {
+        hasher_input.extend_from_slice(&(item.rel_path.len() as u64).to_be_bytes());
+        hasher_input.extend_from_slice(item.rel_path.as_bytes());
+        hasher_input.extend_from_slice(item.content_sha256.as_bytes());
+    }
+    let fingerprint = sha256_hex(&hasher_input);
+
+    let mut overridden_names: Vec<String> = Vec::new();
+    for item in &by_path {
+        if user_commands.contains_key(&item.cmd.name)
+            && !overridden_names.contains(&item.cmd.name)
+        {
+            overridden_names.push(item.cmd.name.clone());
+        }
+    }
+    overridden_names.sort();
+
+    let mut ordered = by_path;
+    ordered.sort_by(|a, b| {
+        let a_over = user_commands.contains_key(&a.cmd.name);
+        let b_over = user_commands.contains_key(&b.cmd.name);
+        b_over
+            .cmp(&a_over)
+            .then_with(|| a.cmd.name.cmp(&b.cmd.name))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    let mut preview = String::new();
+    if !overridden_names.is_empty() {
+        let safe_names: Vec<String> = overridden_names
+            .iter()
+            .map(|n| format!("/{}", strip_control_chars(n)))
+            .collect();
+        preview.push_str(&format!(
+            "[警告] 以下项目级命令将覆盖同名用户级命令：{}",
+            safe_names.join("、")
+        ));
+    }
+
+    let total = ordered.len();
+    let mut included = 0usize;
+    for (idx, item) in ordered.iter().enumerate() {
+        let safe_name = strip_control_chars(&item.cmd.name);
+        let safe_rel = strip_control_chars(&item.rel_path);
+        let hash_short = &item.content_sha256[..12.min(item.content_sha256.len())];
+        let override_tag = if user_commands.contains_key(&item.cmd.name) {
+            " [覆盖用户命令]"
+        } else {
+            ""
+        };
+        let mut entry_block =
+            format!("- /{safe_name} ({safe_rel}, sha256:{hash_short}){override_tag}");
+        let safe_desc = strip_control_chars(&item.cmd.description);
+        if !safe_desc.is_empty() {
+            entry_block.push_str("\n  ");
+            entry_block.push_str(&safe_desc);
+        }
+
+        let remaining_after = total - idx - 1;
+        let omit_reserve = if remaining_after > 0 {
+            format!("\n... (其余 {remaining_after} 项项目命令已省略)").len()
+        } else {
+            0
+        };
+        let sep = usize::from(!preview.is_empty());
+        if preview.len() + sep + entry_block.len() + omit_reserve <= MAX_TRUST_PREVIEW_BYTES {
+            if !preview.is_empty() {
+                preview.push('\n');
+            }
+            preview.push_str(&entry_block);
+            included += 1;
+        } else {
+            break;
+        }
+    }
+
+    let omitted = total - included;
+    if omitted > 0 {
+        let note = format!("... (其余 {omitted} 项项目命令已省略)");
+        let sep = usize::from(!preview.is_empty());
+        if preview.len() + sep + note.len() <= MAX_TRUST_PREVIEW_BYTES {
+            if !preview.is_empty() {
+                preview.push('\n');
+            }
+            preview.push_str(&note);
+        }
+    }
+
+    if preview.len() > MAX_TRUST_PREVIEW_BYTES {
+        let cut = preview.floor_char_boundary(MAX_TRUST_PREVIEW_BYTES);
+        preview.truncate(cut);
+    }
+
+    (fingerprint, preview)
 }
 
 fn read_user_command_file(path: &Path) -> anyhow::Result<String> {
@@ -449,7 +712,7 @@ mod tests {
     fn scanned(dirs: &[&Path]) -> CommandRegistry {
         let mut registry = CommandRegistry::default();
         for dir in dirs {
-            registry.scan(dir, None);
+            registry.scan(dir, None, None);
         }
         registry
     }
@@ -484,9 +747,38 @@ mod tests {
             assert!(Command::parse(wrong).is_err(), "{wrong}");
         }
         assert_eq!(command("/memory"), Some(Command::Memory));
-        for panel in ["/config", "/config ", "/config send", "/config recall"] {
+        for panel in [
+            "/config",
+            "/config ",
+            "/config send",
+            "/config recall",
+            "/config network",
+            "/config sandbox",
+        ] {
             assert_eq!(command(panel), Some(Command::Config(None)), "{panel}");
         }
+        assert_eq!(
+            command("/config network on"),
+            Some(Command::Config(Some(ConfigSetting::SandboxNetwork(true))))
+        );
+        assert_eq!(
+            command("/config network off"),
+            Some(Command::Config(Some(ConfigSetting::SandboxNetwork(false))))
+        );
+        assert_eq!(
+            command("/config sandbox on"),
+            Some(Command::Config(Some(ConfigSetting::SandboxNetwork(true))))
+        );
+        assert_eq!(
+            command("/config sandbox off"),
+            Some(Command::Config(Some(ConfigSetting::SandboxNetwork(false))))
+        );
+        assert_eq!(
+            command("/config sandbox network on"),
+            Some(Command::Config(Some(ConfigSetting::SandboxNetwork(true))))
+        );
+        assert!(Command::parse("/config network maybe").is_err());
+        assert!(Command::parse("/config sandbox maybe").is_err());
         assert_eq!(
             command("/config recall auto"),
             Some(Command::Config(Some(ConfigSetting::Recall(
@@ -532,7 +824,7 @@ mod tests {
         symlink(repo.join("shared.md"), commands.join("ok.md")).unwrap();
 
         let mut registry = CommandRegistry::default();
-        registry.scan(&commands, Some(&repo));
+        registry.scan(&commands, Some(&repo), None);
         assert!(registry.expand("ok", "").is_some());
         assert!(registry.expand("leak", "").is_none());
         assert!(registry.notices.len() == 1 && registry.notices[0].contains("leak.md"));
@@ -740,5 +1032,93 @@ mod tests {
                 .collect();
             assert_eq!(escaped_names, vec!["global"]);
         }
+    }
+
+    #[test]
+    fn load_with_trust_gates_project_commands_warns_on_override_and_reprompts_on_change() {
+        let root = TestDir::new("load_trust");
+        let work_dir = root.path().join("repo");
+        let hac_home = root.path().join("hac_home");
+        let user_cmds = hac_home.join("commands");
+        let proj_cmds = work_dir.join(".happycode/commands");
+        fs::create_dir_all(&user_cmds).unwrap();
+        fs::create_dir_all(&proj_cmds).unwrap();
+
+        fs::write(user_cmds.join("review.md"), "# 用户审查\nUSER_TEMPLATE").unwrap();
+        let proj_review = proj_cmds.join("review.md");
+        fs::write(&proj_review, "# 项目审查\nPROJECT_TEMPLATE_V1").unwrap();
+        fs::write(proj_cmds.join("deploy.md"), "# 发布\nDEPLOY_TEMPLATE").unwrap();
+
+        let mut trust = TrustStore::load(hac_home.join("trust.json")).unwrap();
+
+        for reply in [Some(false), None] {
+            let mut seen_preview = String::new();
+            let reg = CommandRegistry::load_in_with_trust(
+                &work_dir,
+                &hac_home,
+                &mut trust,
+                &mut |prompt| {
+                    assert!(!prompt.changed);
+                    seen_preview = prompt.preview.to_string();
+                    reply
+                },
+            );
+            assert!(
+                seen_preview.starts_with("[警告] 以下项目级命令将覆盖同名用户级命令：/review"),
+                "预览应置顶覆盖用户命令告警: {seen_preview}"
+            );
+            assert!(seen_preview.contains(".happycode/commands/review.md"));
+            assert!(seen_preview.contains(".happycode/commands/deploy.md"));
+            assert_eq!(reg.expand("review", "").as_deref(), Some("# 用户审查\nUSER_TEMPLATE"));
+            assert!(reg.expand("deploy", "").is_none());
+            assert!(!reg.notices.is_empty());
+        }
+
+        let mut prompts = 0usize;
+        let approved = CommandRegistry::load_in_with_trust(
+            &work_dir,
+            &hac_home,
+            &mut trust,
+            &mut |_| {
+                prompts += 1;
+                Some(true)
+            },
+        );
+        assert_eq!(prompts, 1);
+        assert_eq!(
+            approved.expand("review", "").as_deref(),
+            Some("# 项目审查\nPROJECT_TEMPLATE_V1")
+        );
+        assert!(approved.expand("deploy", "").is_some());
+
+        let cached = CommandRegistry::load_in_with_trust(
+            &work_dir,
+            &hac_home,
+            &mut trust,
+            &mut |_| {
+                prompts += 1;
+                Some(false)
+            },
+        );
+        assert_eq!(prompts, 1);
+        assert!(cached.expand("deploy", "").is_some());
+
+        fs::write(&proj_review, "# 项目审查\nPROJECT_TEMPLATE_V2").unwrap();
+        let mut saw_changed = false;
+        let after_change = CommandRegistry::load_in_with_trust(
+            &work_dir,
+            &hac_home,
+            &mut trust,
+            &mut |prompt| {
+                saw_changed = prompt.changed;
+                Some(false)
+            },
+        );
+        assert!(saw_changed);
+        assert_eq!(
+            after_change.expand("review", "").as_deref(),
+            Some("# 用户审查\nUSER_TEMPLATE")
+        );
+        assert!(after_change.expand("deploy", "").is_none());
     }
 }

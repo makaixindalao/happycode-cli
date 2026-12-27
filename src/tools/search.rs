@@ -9,8 +9,8 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use super::output::format_large_output_with_meta;
-use super::{MAX_OUTPUT_BYTES, ToolBox, is_inside_git_dir};
-use crate::project::is_secret_file;
+use super::{MAX_OUTPUT_BYTES, ToolBox};
+use crate::project::{is_inside_git_dir, is_secret_file};
 
 /// 搜索归档硬采集上限（与 8KB 展示截断解耦，确保真实尾部进入归档）
 const MAX_FIND_CAPTURE_RESULTS: usize = 5_000;
@@ -18,6 +18,7 @@ const MAX_GREP_CAPTURE_MATCHES: usize = 5_000;
 const MAX_SEARCH_CAPTURE_BYTES: usize = 512 * 1024;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GREP_LINE_BYTES: usize = 240;
+const MAX_GREP_CONTEXT_LINES: usize = 5;
 
 #[derive(Clone, Copy)]
 struct SearchLimits {
@@ -53,11 +54,24 @@ struct GrepArgs {
     glob: Option<String>,
     #[serde(default)]
     case_insensitive: Option<bool>,
+    #[serde(default)]
+    context_lines: Option<usize>,
+    #[serde(default)]
+    files_only: Option<bool>,
+    #[serde(default)]
+    fixed_strings: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct GrepOptions {
+    context_lines: usize,
+    files_only: bool,
 }
 
 struct GrepState {
     out: String,
     match_count: usize,
+    skipped_large_files: usize,
     truncated_by_matches: bool,
     truncated_by_bytes: bool,
 }
@@ -67,6 +81,7 @@ impl GrepState {
         Self {
             out: String::new(),
             match_count: 0,
+            skipped_large_files: 0,
             truncated_by_matches: false,
             truncated_by_bytes: false,
         }
@@ -121,10 +136,17 @@ impl ToolBox {
 
         let mut walker = WalkBuilder::new(&search_root);
         walker
-            .hidden(true)
+            .hidden(false)
             .git_ignore(true)
             .require_git(false)
             .follow_links(false)
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+            })
             .sort_by_file_path(Path::cmp);
 
         let mut out = String::new();
@@ -230,7 +252,17 @@ impl ToolBox {
         }
 
         let ci = args.case_insensitive.unwrap_or(false);
-        let regex = RegexBuilder::new(&args.pattern)
+        let fixed_strings = args.fixed_strings.unwrap_or(false);
+        let options = GrepOptions {
+            context_lines: args.context_lines.unwrap_or(0).min(MAX_GREP_CONTEXT_LINES),
+            files_only: args.files_only.unwrap_or(false),
+        };
+        let regex_pattern = if fixed_strings {
+            regex::escape(&args.pattern)
+        } else {
+            args.pattern.clone()
+        };
+        let regex = RegexBuilder::new(&regex_pattern)
             .case_insensitive(ci)
             .build()
             .with_context(|| format!("无效的正则表达式: {}", args.pattern))?;
@@ -267,15 +299,22 @@ impl ToolBox {
             if !may_include(&self.permission_target_for_path(&search_target)) {
                 skipped += 1;
             } else if allowed_by_glob {
-                self.grep_file(&search_target, &regex, limits, &mut state);
+                self.grep_file(&search_target, &regex, limits, options, &mut state);
             }
         } else if search_target.is_dir() {
             let mut walker = WalkBuilder::new(&search_target);
             walker
-                .hidden(true)
+                .hidden(false)
                 .git_ignore(true)
                 .require_git(false)
                 .follow_links(false)
+                .filter_entry(|entry| {
+                    entry.depth() == 0
+                        || !entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+                })
                 .sort_by_file_path(Path::cmp);
 
             for entry in walker.build() {
@@ -312,14 +351,20 @@ impl ToolBox {
                     skipped += 1;
                     continue;
                 }
-                self.grep_file(path, &regex, limits, &mut state);
+                self.grep_file(path, &regex, limits, options, &mut state);
             }
         } else {
             bail!("目标路径既不是文件也不是目录: {raw_path}");
         }
 
-        if state.match_count == 0 {
-            return Ok(format!("未找到匹配 \"{}\" 的内容{}", args.pattern, skipped_note(skipped)));
+        let large_note = large_skipped_note(state.skipped_large_files);
+        if state.match_count == 0 && state.out.is_empty() {
+            return Ok(format!(
+                "未找到匹配 \"{}\" 的内容{}{}",
+                args.pattern,
+                skipped_note(skipped),
+                large_note
+            ));
         }
 
         let capture_note = if state.truncated_by_matches {
@@ -344,14 +389,23 @@ impl ToolBox {
             capture_note.as_deref(),
         );
         rendered.push_str(&skipped_note(skipped));
+        rendered.push_str(&large_note);
         Ok(rendered)
     }
 
-    fn grep_file(&self, path: &Path, regex: &Regex, limits: SearchLimits, state: &mut GrepState) {
+    fn grep_file(
+        &self,
+        path: &Path,
+        regex: &Regex,
+        limits: SearchLimits,
+        options: GrepOptions,
+        state: &mut GrepState,
+    ) {
         let Ok(meta) = fs::metadata(path) else {
             return;
         };
         if meta.len() > MAX_GREP_FILE_BYTES {
+            state.skipped_large_files += 1;
             return;
         }
 
@@ -368,43 +422,124 @@ impl ToolBox {
 
         let rel_path = self.display_relative(path);
 
-        for (idx, line) in content.lines().enumerate() {
-            if !regex.is_match(line) {
-                continue;
+        if options.files_only {
+            if !content.lines().any(|line| regex.is_match(line)) {
+                return;
             }
             if state.match_count >= limits.max_items {
                 state.truncated_by_matches = true;
                 return;
             }
+            push_grep_line(state, &rel_path, limits.max_capture_bytes, true);
+            return;
+        }
 
-            let line_no = idx + 1;
-            let trimmed = line.trim();
-            let display_line = if trimmed.len() > MAX_GREP_LINE_BYTES {
-                let cut = trimmed.floor_char_boundary(MAX_GREP_LINE_BYTES);
-                format!("{}...", &trimmed[..cut])
-            } else {
-                trimmed.to_string()
-            };
-
-            let formatted = format!("{rel_path}:{line_no}: {display_line}");
-            let extra_len = formatted.len() + usize::from(!state.out.is_empty());
-            if state.out.len() + extra_len > limits.max_capture_bytes {
-                if state.out.is_empty() {
-                    let cut = formatted.floor_char_boundary(limits.max_capture_bytes);
-                    state.out.push_str(&formatted[..cut]);
-                    state.match_count += 1;
+        if options.context_lines == 0 {
+            for (idx, line) in content.lines().enumerate() {
+                if !regex.is_match(line) {
+                    continue;
                 }
-                state.truncated_by_bytes = true;
+                if state.match_count >= limits.max_items {
+                    state.truncated_by_matches = true;
+                    return;
+                }
+                let formatted = format_grep_line(&rel_path, idx + 1, ':', line);
+                if !push_grep_line(state, &formatted, limits.max_capture_bytes, true) {
+                    return;
+                }
+            }
+            return;
+        }
+
+        let lines: Vec<&str> = content.lines().collect();
+        let match_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| regex.is_match(line).then_some(idx))
+            .collect();
+        if match_indices.is_empty() {
+            return;
+        }
+
+        let remaining = limits.max_items.saturating_sub(state.match_count);
+        if remaining == 0 {
+            state.truncated_by_matches = true;
+            return;
+        }
+        let capped = match_indices.len() > remaining;
+        let effective = &match_indices[..match_indices.len().min(remaining)];
+
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &idx in effective {
+            let start = idx.saturating_sub(options.context_lines);
+            let end = (idx + options.context_lines).min(lines.len() - 1);
+            if let Some(last) = ranges.last_mut()
+                && start <= last.1 + 1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                ranges.push((start, end));
+            }
+        }
+
+        let mut match_pos = 0usize;
+        for (range_idx, (start, end)) in ranges.into_iter().enumerate() {
+            if range_idx > 0 && !push_grep_line(state, "--", limits.max_capture_bytes, false) {
                 return;
             }
-
-            if !state.out.is_empty() {
-                state.out.push('\n');
+            for (line_idx, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+                let is_match = effective.get(match_pos) == Some(&line_idx);
+                if is_match {
+                    match_pos += 1;
+                }
+                let sep = if is_match { ':' } else { '-' };
+                let formatted = format_grep_line(&rel_path, line_idx + 1, sep, line);
+                if !push_grep_line(state, &formatted, limits.max_capture_bytes, is_match) {
+                    return;
+                }
             }
-            state.out.push_str(&formatted);
-            state.match_count += 1;
+        }
+
+        if capped {
+            state.truncated_by_matches = true;
         }
     }
+}
+
+fn format_grep_line(rel_path: &str, line_no: usize, sep: char, line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.len() > MAX_GREP_LINE_BYTES {
+        let cut = trimmed.floor_char_boundary(MAX_GREP_LINE_BYTES);
+        format!("{rel_path}:{line_no}{sep} {}...", &trimmed[..cut])
+    } else {
+        format!("{rel_path}:{line_no}{sep} {trimmed}")
+    }
+}
+
+fn push_grep_line(
+    state: &mut GrepState,
+    formatted: &str,
+    max_capture_bytes: usize,
+    is_match: bool,
+) -> bool {
+    let extra_len = formatted.len() + usize::from(!state.out.is_empty());
+    if state.out.len() + extra_len > max_capture_bytes {
+        if state.out.is_empty() {
+            let cut = formatted.floor_char_boundary(max_capture_bytes);
+            state.out.push_str(&formatted[..cut]);
+            state.match_count = state.match_count.max(1);
+        }
+        state.truncated_by_bytes = true;
+        return false;
+    }
+    if !state.out.is_empty() {
+        state.out.push('\n');
+    }
+    state.out.push_str(formatted);
+    if is_match {
+        state.match_count += 1;
+    }
+    true
 }
 
 /// 说明结果不完整，避免模型把「没搜到」当成「不存在」
@@ -412,6 +547,17 @@ fn skipped_note(skipped: usize) -> String {
     match skipped {
         0 => String::new(),
         _ => format!("\n... (有 {skipped} 个文件因权限规则未包含在内)"),
+    }
+}
+
+/// 说明因超过单文件体积上限被 `grep` 跳过的文件数量
+fn large_skipped_note(skipped_large: usize) -> String {
+    match skipped_large {
+        0 => String::new(),
+        n => format!(
+            "\n... (有 {n} 个文件超过 {} MiB 单文件搜索上限已跳过)",
+            MAX_GREP_FILE_BYTES / (1024 * 1024)
+        ),
     }
 }
 
@@ -573,5 +719,116 @@ mod tests {
 
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(outputs_dir).unwrap();
+    }
+
+    #[test]
+    fn finds_and_greps_hidden_project_files_while_excluding_git_and_secrets() {
+        let dir = make_temp_dir("hidden_files");
+        fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+        fs::create_dir_all(dir.join(".happycode/plans")).unwrap();
+        fs::create_dir_all(dir.join(".cargo")).unwrap();
+        fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        fs::write(dir.join(".github/workflows/ci.yml"), "name: HIDDEN_NEEDLE\n").unwrap();
+        fs::write(dir.join(".happycode/plans/p1.md"), "# HIDDEN_NEEDLE plan\n").unwrap();
+        fs::write(dir.join(".cargo/config.toml"), "# HIDDEN_NEEDLE cargo\n[build]\n").unwrap();
+        fs::write(dir.join(".gitignore"), "# HIDDEN_NEEDLE ignore\n").unwrap();
+        fs::write(dir.join(".env"), "API=HIDDEN_NEEDLE\n").unwrap();
+        fs::write(dir.join(".happycode/config.toml"), "api_key = \"HIDDEN_NEEDLE\"\n").unwrap();
+        fs::write(dir.join(".git/config"), "# HIDDEN_NEEDLE git\n").unwrap();
+
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        let found = tools
+            .exec_find_files(r#"{"pattern":"*"}"#, &|_| true, &cancel)
+            .unwrap();
+        assert!(found.contains(".github/workflows/ci.yml"), "{found}");
+        assert!(found.contains(".happycode/plans/p1.md"), "{found}");
+        assert!(found.contains(".cargo/config.toml"), "{found}");
+        assert!(found.contains(".gitignore"), "{found}");
+        assert!(!found.contains(".env"), "{found}");
+        assert!(!found.contains(".happycode/config.toml"), "{found}");
+        assert!(!found.contains(".git/config"), "{found}");
+
+        let grepped = tools
+            .exec_grep(r#"{"pattern":"HIDDEN_NEEDLE"}"#, &|_| true, &cancel)
+            .unwrap();
+        assert!(grepped.contains(".github/workflows/ci.yml:1:"), "{grepped}");
+        assert!(grepped.contains(".happycode/plans/p1.md:1:"), "{grepped}");
+        assert!(grepped.contains(".cargo/config.toml:1:"), "{grepped}");
+        assert!(grepped.contains(".gitignore:1:"), "{grepped}");
+        assert!(!grepped.contains(".env"), "{grepped}");
+        assert!(!grepped.contains(".happycode/config.toml"), "{grepped}");
+        assert!(!grepped.contains(".git/config"), "{grepped}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grep_supports_context_lines_files_only_fixed_strings_and_reports_large_skips() {
+        let dir = make_temp_dir("grep_opts");
+        fs::write(
+            dir.join("sample.rs"),
+            "l1\nl2\nlet x = foo(bar[0]).baz+?;\nl4\nl5\nl6\nl7\nl8\nMATCH_SECOND\nl10\n",
+        )
+        .unwrap();
+        fs::write(dir.join("other.rs"), "foo(bar[0]).baz+? again\n").unwrap();
+
+        // 创建一个超过 MAX_GREP_FILE_BYTES 的稀疏文件，验证会注明跳过数量
+        let huge = dir.join("huge.log");
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(MAX_GREP_FILE_BYTES + 1).unwrap();
+        drop(f);
+
+        let tools = ToolBox::new(dir.clone()).unwrap();
+        let cancel = CancellationToken::new();
+
+        // fixed_strings=true 字面量匹配正则元字符
+        let literal = tools
+            .exec_grep(
+                r#"{"pattern":"foo(bar[0]).baz+?","fixed_strings":true,"path":"sample.rs"}"#,
+                &|_| true,
+                &cancel,
+            )
+            .unwrap();
+        assert!(literal.contains("sample.rs:3: let x = foo(bar[0]).baz+?;"), "{literal}");
+
+        // files_only=true 仅输出命中文件路径并报告超大文件跳过数量
+        let files_only = tools
+            .exec_grep(
+                r#"{"pattern":"foo(bar[0]).baz+?","fixed_strings":true,"files_only":true}"#,
+                &|_| true,
+                &cancel,
+            )
+            .unwrap();
+        assert!(files_only.contains("other.rs"), "{files_only}");
+        assert!(files_only.contains("sample.rs"), "{files_only}");
+        assert!(!files_only.contains(":3:"), "{files_only}");
+        assert!(files_only.contains("有 1 个文件超过 2 MiB 单文件搜索上限已跳过"), "{files_only}");
+
+        // context_lines=1 输出前后上下文且非相邻块以 `--` 分隔
+        let with_ctx = tools
+            .exec_grep(
+                r#"{"pattern":"foo\\(bar|MATCH_SECOND","path":"sample.rs","context_lines":1}"#,
+                &|_| true,
+                &cancel,
+            )
+            .unwrap();
+        assert!(with_ctx.contains("sample.rs:2- l2"), "{with_ctx}");
+        assert!(with_ctx.contains("sample.rs:3: let x = foo(bar[0]).baz+?;"), "{with_ctx}");
+        assert!(with_ctx.contains("sample.rs:4- l4"), "{with_ctx}");
+        assert!(with_ctx.contains("\n--\n"), "{with_ctx}");
+        assert!(with_ctx.contains("sample.rs:8- l8"), "{with_ctx}");
+        assert!(with_ctx.contains("sample.rs:9: MATCH_SECOND"), "{with_ctx}");
+        assert!(with_ctx.contains("sample.rs:10- l10"), "{with_ctx}");
+
+        // 零命中时同样说明跳过了超大文件
+        let no_hit = tools
+            .exec_grep(r#"{"pattern":"NEVER_EXISTS_XYZ"}"#, &|_| true, &cancel)
+            .unwrap();
+        assert!(no_hit.contains("未找到匹配"), "{no_hit}");
+        assert!(no_hit.contains("有 1 个文件超过 2 MiB 单文件搜索上限已跳过"), "{no_hit}");
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

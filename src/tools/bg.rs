@@ -159,7 +159,12 @@ impl BgManager {
     }
 
     /// 查询全部后台任务概览，或查看指定任务的状态、PID、耗时与尾部输出
-    pub fn status(&self, task_id: Option<&str>, tail_lines: usize) -> Result<String> {
+    pub fn status(
+        &self,
+        task_id: Option<&str>,
+        tail_lines: usize,
+        sandbox_hint: impl FnOnce(&str) -> Option<&'static str>,
+    ) -> Result<String> {
         let normalized = task_id.map(str::trim).filter(|s| !s.is_empty());
 
         let Some(id) = normalized.filter(|id| !id.eq_ignore_ascii_case("all")) else {
@@ -224,6 +229,13 @@ impl BgManager {
             } else {
                 out.push_str(&format!("\n--- output ---\n{tail}"));
             }
+        }
+
+        if matches!(status, BgStatus::Exited(code) if code != Some(0))
+            && let Some(hint) = sandbox_hint(&raw_output)
+        {
+            out.push_str("\n[沙箱提示] ");
+            out.push_str(hint);
         }
 
         Ok(out)
@@ -455,7 +467,9 @@ impl ToolBox {
             serde_json::from_str(arguments_json).context("bg_status 参数 JSON 格式无效")?
         };
         let tail_lines = args.tail_lines.unwrap_or(DEFAULT_TAIL_LINES);
-        self.bg.status(args.task_id.as_deref(), tail_lines)
+        self.bg.status(args.task_id.as_deref(), tail_lines, |output| {
+            self.sandbox_hint(output, "")
+        })
     }
 
     pub(super) async fn exec_bg_kill(&self, arguments_json: &str) -> Result<String> {

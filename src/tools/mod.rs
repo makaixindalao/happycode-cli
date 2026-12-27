@@ -22,7 +22,7 @@ use crate::permission::{
     AgentMode, MEMORY_EXT_TARGET_PREFIX, MEMORY_TARGET_PREFIX, PLAN_GLOB_PATTERN, PermissionAction,
     PermissionEngine, is_memory_target, normalize_rel_path,
 };
-use crate::project::is_secret_file;
+use crate::project::{has_git_component, is_secret_file};
 use crate::sandbox::{
     DisabledSandbox, ProcessSandbox, SandboxPolicy, SandboxStatus, create_sandbox,
 };
@@ -192,6 +192,11 @@ impl ToolBox {
         }
     }
 
+    /// 返回当前工具箱生效的沙箱策略（供欢迎页与 `Agent` 查询当前模式与联网状态）
+    pub fn sandbox_policy(&self) -> &SandboxPolicy {
+        &self.sandbox_policy
+    }
+
     /// 为并行子代理派生隔离副本：独立 `root`、独立 `BgManager`、独立 `FileReadTracker` 与对应沙箱策略，
     /// 同时继承只读归档目录与 `outputs_dir` 以便子代理读取与落盘大输出。
     pub fn with_isolation(&self, work_root: PathBuf, mut policy: SandboxPolicy) -> Result<Self> {
@@ -345,7 +350,7 @@ impl ToolBox {
             ),
             ToolDefinition::function(
                 "find_files",
-                "按 glob 模式在工作目录内搜索文件（自动忽略 `.gitignore` 与 `.git` 目录），快速定位项目文件。",
+                "按 glob 模式在工作目录内搜索文件（自动忽略 `.gitignore`、`.git` 目录与密钥文件；支持 `.github/`、`.happycode/plans/` 等隐藏配置文件），快速定位项目文件。",
                 json!({
                     "type": "object",
                     "properties": {
@@ -363,13 +368,13 @@ impl ToolBox {
             ),
             ToolDefinition::function(
                 "grep",
-                "在工作目录内按正则表达式或关键词搜索文本内容（自动忽略 `.gitignore`、二进制文件与密钥配置文件），返回 `路径:行号: 内容`。",
+                "在工作目录内按正则表达式或字面量搜索文本内容（自动忽略 `.gitignore`、`.git`、二进制文件与密钥配置文件；支持 `.github/`、`.happycode/plans/` 等隐藏配置文件），返回 `路径:行号: 内容`（或仅命中文件路径）。",
                 json!({
                     "type": "object",
                     "properties": {
                         "pattern": {
                             "type": "string",
-                            "description": "要搜索的正则表达式或关键词"
+                            "description": "要搜索的正则表达式或关键词（fixed_strings=true 时按字面量匹配）"
                         },
                         "path": {
                             "type": "string",
@@ -382,6 +387,22 @@ impl ToolBox {
                         "case_insensitive": {
                             "type": "boolean",
                             "description": "是否忽略大小写，默认 false"
+                        },
+                        "context_lines": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 5,
+                            "description": "每条匹配前后附带的上下文行数（0..=5，默认 0；files_only=true 时忽略）"
+                        },
+                        "files_only": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "是否仅列出包含匹配的文件路径而不输出具体行内容，默认 false"
+                        },
+                        "fixed_strings": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "是否将 pattern 视为字面量字符串而非正则表达式，默认 false"
                         }
                     },
                     "required": ["pattern"]
@@ -411,224 +432,38 @@ impl ToolBox {
 
     fn all_definitions(&self, mode: AgentMode) -> Vec<ToolDefinition> {
         let mut defs = self.read_only_tool_defs();
-
-        let (write_desc, edit_desc, bash_desc) = match mode {
-            AgentMode::Build => (
-                "在工作目录或项目记忆目录内新建/覆写文本文件（父目录不存在会自动创建）。修改已有文件局部代码优先用 edit_file；除非要求，不主动创建多余说明文档。",
-                "精准修改已有文件（或项目记忆 `.md`）的局部内容：默认要求 old_string 在文件中唯一匹配后替换为 new_string；如需替换全部匹配可设置 replace_all=true。使用前请先用 read_file 核对准确代码和缩进。",
-                "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。自带超时控制和头尾截断落盘。禁止使用交互式参数（如 git rebase -i / git add -i）；未经用户明确要求不执行 git commit 或 git push，严禁提交 .env 或密钥文件；不要用 bash 执行 cat/head/tail/sed 读文件，优先使用内置文件与搜索工具。",
-            ),
-            AgentMode::Plan => (
-                "创建或更新规划文档（.happycode/plans/*.md）或项目记忆文件（记忆目录内的 *.md）；当前处于 Plan 规划模式，严禁修改任何项目源码或配置文件。",
-                "局部编辑已有规划文档（.happycode/plans/*.md）或项目记忆文件（记忆目录内的 *.md）；当前处于 Plan 规划模式，严禁修改任何项目源码或配置文件。",
-                "在当前工作目录执行 Shell 命令（当前处于 Plan 规划模式，仅建议执行只读查询或诊断命令，执行前将触发用户审批；禁止交互式参数，严禁修改代码或提交变更）。",
-            ),
+        let copy = match mode {
+            AgentMode::Build => MutableToolCopy {
+                write_desc: "在工作目录或项目记忆目录内新建/覆写文本文件（父目录不存在会自动创建）。修改已有文件局部代码优先用 edit_file；除非要求，不主动创建多余说明文档。",
+                write_path_desc: "相对工作目录的目标文件路径，例如 \"src/utils.rs\"",
+                edit_desc: "精准修改已有文件（或项目记忆 `.md`）的局部内容：默认要求 old_string 在文件中唯一匹配后替换为 new_string；如需替换全部匹配可设置 replace_all=true。使用前请先用 read_file 核对准确代码和缩进。",
+                edit_path_desc: "相对工作目录的目标文件路径",
+                bash_desc: "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。自带超时控制和头尾截断落盘。禁止使用交互式参数（如 git rebase -i / git add -i）；未经用户明确要求不执行 git commit 或 git push，严禁提交 .env 或密钥文件；不要用 bash 执行 cat/head/tail/sed 读文件，优先使用内置文件与搜索工具。",
+                bash_bg_desc: "在后台启动长时间运行的 Shell 命令（如 dev server、日志监听、耗时构建），立即返回任务 ID（如 bg_1）而不阻塞。配合 bg_status 查看状态与日志，用 bg_kill 停止。",
+            },
+            AgentMode::Plan => MutableToolCopy {
+                write_desc: "创建或更新规划文档（.happycode/plans/*.md）或项目记忆文件（记忆目录内的 *.md）；当前处于 Plan 规划模式，严禁修改任何项目源码或配置文件。",
+                write_path_desc: "计划文档相对路径，必须匹配 \".happycode/plans/*.md\"",
+                edit_desc: "局部编辑已有规划文档（.happycode/plans/*.md）或项目记忆文件（记忆目录内的 *.md）；当前处于 Plan 规划模式，严禁修改任何项目源码或配置文件。",
+                edit_path_desc: "计划文档相对路径，必须匹配 \".happycode/plans/*.md\"",
+                bash_desc: "在当前工作目录执行 Shell 命令（当前处于 Plan 规划模式，仅建议执行只读查询或诊断命令，执行前将触发用户审批；禁止交互式参数，严禁修改代码或提交变更）。",
+                bash_bg_desc: "在后台启动长时间运行的 Shell 命令（如 dev server、日志监听、耗时构建），立即返回任务 ID（如 bg_1）而不阻塞。配合 bg_status 查看状态与日志，用 bg_kill 停止。",
+            },
         };
-
-        defs.extend([
-            ToolDefinition::function(
-                "write_file",
-                write_desc,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": if mode == AgentMode::Plan {
-                                "计划文档相对路径，必须匹配 \".happycode/plans/*.md\""
-                            } else {
-                                "相对工作目录的目标文件路径，例如 \"src/utils.rs\""
-                            }
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "要写入的完整文本内容"
-                        }
-                    },
-                    "required": ["path", "content"]
-                }),
-            ),
-            ToolDefinition::function(
-                "edit_file",
-                edit_desc,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": if mode == AgentMode::Plan {
-                                "计划文档相对路径，必须匹配 \".happycode/plans/*.md\""
-                            } else {
-                                "相对工作目录的目标文件路径"
-                            }
-                        },
-                        "old_string": {
-                            "type": "string",
-                            "description": "要被替换的原始文本片段（replace_all 为 false 时必须在文件中唯一出现）"
-                        },
-                        "new_string": {
-                            "type": "string",
-                            "description": "替换后的新文本片段"
-                        },
-                        "replace_all": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "是否替换文件中所有匹配的 old_string（默认 false，保持唯一匹配安全行为）"
-                        }
-                    },
-                    "required": ["path", "old_string", "new_string"]
-                }),
-            ),
-            ToolDefinition::function(
-                "bash",
-                bash_desc,
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": "要执行的命令行字符串"
-                        },
-                        "timeout_secs": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 120,
-                            "description": "超时时间（秒），默认 30，最大 120"
-                        }
-                    },
-                    "required": ["command"]
-                }),
-            ),
-            ToolDefinition::function(
-                "bash_bg",
-                "在后台启动长时间运行的 Shell 命令（如 dev server、日志监听、耗时构建），立即返回任务 ID（如 bg_1）而不阻塞。配合 bg_status 查看状态与日志，用 bg_kill 停止。",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": "要在后台执行的命令行字符串"
-                        }
-                    },
-                    "required": ["command"]
-                }),
-            ),
-            ToolDefinition::function(
-                "bg_kill",
-                "立即终止指定的后台任务及其子进程树，并返回最后少量输出。",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "task_id": {
-                            "type": "string",
-                            "description": "要终止的后台任务 ID（如 \"bg_1\"）"
-                        }
-                    },
-                    "required": ["task_id"]
-                }),
-            ),
-        ]);
-
+        defs.extend(build_mutable_tool_defs(copy));
         defs
     }
 
     fn session_all_definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = self.read_only_tool_defs();
-        defs.extend([
-            ToolDefinition::function(
-                "write_file",
-                "在工作目录或项目记忆目录内新建/覆写文本文件（父目录不存在会自动创建）。修改已有文件局部代码优先用 edit_file；除非要求，不主动创建多余说明文档。Plan 规划模式下仅允许写入 `.happycode/plans/*.md` 与项目记忆 `.md`。",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "相对工作目录的目标文件路径（Plan 模式下须匹配 \".happycode/plans/*.md\" 或记忆目录 `.md`），例如 \"src/utils.rs\""
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "要写入的完整文本内容"
-                        }
-                    },
-                    "required": ["path", "content"]
-                }),
-            ),
-            ToolDefinition::function(
-                "edit_file",
-                "精准修改已有文件（或项目记忆 `.md`）的局部内容：默认要求 old_string 在文件中唯一匹配后替换为 new_string；如需替换全部匹配可设置 replace_all=true。使用前请先用 read_file 核对准确代码和缩进。Plan 规划模式下仅允许编辑 `.happycode/plans/*.md` 与项目记忆 `.md`。",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "相对工作目录的目标文件路径（Plan 模式下须匹配 \".happycode/plans/*.md\" 或记忆目录 `.md`）"
-                        },
-                        "old_string": {
-                            "type": "string",
-                            "description": "要被替换的原始文本片段（replace_all 为 false 时必须在文件中唯一出现）"
-                        },
-                        "new_string": {
-                            "type": "string",
-                            "description": "替换后的新文本片段"
-                        },
-                        "replace_all": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "是否替换文件中所有匹配的 old_string（默认 false，保持唯一匹配安全行为）"
-                        }
-                    },
-                    "required": ["path", "old_string", "new_string"]
-                }),
-            ),
-            ToolDefinition::function(
-                "bash",
-                "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。自带超时控制和头尾截断落盘。禁止使用交互式参数（如 git rebase -i / git add -i）；未经用户明确要求不执行 git commit 或 git push，严禁提交 .env 或密钥文件；不要用 bash 执行 cat/head/tail/sed 读文件，优先使用内置文件与搜索工具。Plan 规划模式下仅用于必要只读诊断命令并需审批。",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": "要执行的命令行字符串"
-                        },
-                        "timeout_secs": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 120,
-                            "description": "超时时间（秒），默认 30，最大 120"
-                        }
-                    },
-                    "required": ["command"]
-                }),
-            ),
-            ToolDefinition::function(
-                "bash_bg",
-                "在后台启动长时间运行的 Shell 命令（如 dev server、日志监听、耗时构建），立即返回任务 ID（如 bg_1）而不阻塞。配合 bg_status 查看状态与日志，用 bg_kill 停止（仅 Build 模式可用）。",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": "要在后台执行的命令行字符串"
-                        }
-                    },
-                    "required": ["command"]
-                }),
-            ),
-            ToolDefinition::function(
-                "bg_kill",
-                "立即终止指定的后台任务及其子进程树，并返回最后少量输出。",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "task_id": {
-                            "type": "string",
-                            "description": "要终止的后台任务 ID（如 \"bg_1\"）"
-                        }
-                    },
-                    "required": ["task_id"]
-                }),
-            ),
-        ]);
+        defs.extend(build_mutable_tool_defs(MutableToolCopy {
+            write_desc: "在工作目录或项目记忆目录内新建/覆写文本文件（父目录不存在会自动创建）。修改已有文件局部代码优先用 edit_file；除非要求，不主动创建多余说明文档。Plan 规划模式下仅允许写入 `.happycode/plans/*.md` 与项目记忆 `.md`。",
+            write_path_desc: "相对工作目录的目标文件路径（Plan 模式下须匹配 \".happycode/plans/*.md\" 或记忆目录 `.md`），例如 \"src/utils.rs\"",
+            edit_desc: "精准修改已有文件（或项目记忆 `.md`）的局部内容：默认要求 old_string 在文件中唯一匹配后替换为 new_string；如需替换全部匹配可设置 replace_all=true。使用前请先用 read_file 核对准确代码和缩进。Plan 规划模式下仅允许编辑 `.happycode/plans/*.md` 与项目记忆 `.md`。",
+            edit_path_desc: "相对工作目录的目标文件路径（Plan 模式下须匹配 \".happycode/plans/*.md\" 或记忆目录 `.md`）",
+            bash_desc: "在当前工作目录执行 Shell 命令（如 cargo check、cargo test、git status 等），返回退出码与输出。自带超时控制和头尾截断落盘。禁止使用交互式参数（如 git rebase -i / git add -i）；未经用户明确要求不执行 git commit 或 git push，严禁提交 .env 或密钥文件；不要用 bash 执行 cat/head/tail/sed 读文件，优先使用内置文件与搜索工具。Plan 规划模式下仅用于必要只读诊断命令并需审批。",
+            bash_bg_desc: "在后台启动长时间运行的 Shell 命令（如 dev server、日志监听、耗时构建），立即返回任务 ID（如 bg_1）而不阻塞。配合 bg_status 查看状态与日志，用 bg_kill 停止（仅 Build 模式可用）。",
+        }));
         defs
     }
 
@@ -1041,7 +876,7 @@ impl ToolBox {
             bail!("安全限制：禁止访问工作目录之外的路径: {raw_path}");
         }
 
-        if !in_root && is_inside_git_dir(&canonical, &canonical) {
+        if !in_root && has_git_component(&canonical) {
             bail!("安全限制：禁止访问外部目录中的 .git 内部文件: {raw_path}");
         }
 
@@ -1126,67 +961,111 @@ impl ToolBox {
     }
 }
 
-/// 返回子代理派发工具（`spawn_subagent`）的 Schema，按当前模式与权限规则动态收敛角色枚举
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn subagent_tool_definition(
-    mode: AgentMode,
-    permissions: &PermissionEngine,
-) -> Option<ToolDefinition> {
-    let allow_research = permissions.can_use_subagent_role(mode, "research");
-    let allow_worker = permissions.can_use_subagent_role(mode, "worker");
-    if !allow_research && !allow_worker {
-        return None;
-    }
+struct MutableToolCopy {
+    write_desc: &'static str,
+    write_path_desc: &'static str,
+    edit_desc: &'static str,
+    edit_path_desc: &'static str,
+    bash_desc: &'static str,
+    bash_bg_desc: &'static str,
+}
 
-    let (roles, default_role, description, role_desc) = match (allow_research, allow_worker) {
-        (true, false) => (
-            json!(["research"]),
-            "research",
-            "派发独立子代理执行调研任务（拥有独立上下文，避免污染主对话）。当前处于 Plan 规划模式，仅允许使用 role=\"research\"（只读调研，同轮多个会自动并行执行），禁止写入文件或运行命令。",
-            "子代理角色：当前仅允许 \"research\"（只读调研，默认）",
-        ),
-        (false, true) => (
-            json!(["worker"]),
-            "worker",
-            "派发独立子代理执行子任务（拥有独立上下文，避免污染主对话）。当前权限策略允许 role=\"worker\"。",
-            "子代理角色：\"worker\"（独立子任务读写执行）",
-        ),
-        (true, true) => (
-            json!(["research", "worker"]),
-            "research",
-            "派发独立子代理执行任务（拥有独立上下文，避免污染主对话）。支持两种角色：\"research\"（只读调研，同轮多个会自动并行执行）与 \"worker\"（独立子任务读写执行，拥有独立上下文避免污染主对话）。",
-            "子代理角色：\"research\"（只读调研，同轮多个会自动并行执行，默认）或 \"worker\"（独立子任务读写执行，拥有独立上下文避免污染主对话）",
-        ),
-        (false, false) => unreachable!(),
-    };
-
-    Some(ToolDefinition::function(
-        "spawn_subagent",
-        description,
-        json!({
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "交给子代理的完整任务说明（需自包含背景、目标路径与期望产出）"
+fn build_mutable_tool_defs(copy: MutableToolCopy) -> [ToolDefinition; 5] {
+    [
+        ToolDefinition::function(
+            "write_file",
+            copy.write_desc,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": copy.write_path_desc
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "要写入的完整文本内容"
+                    }
                 },
-                "role": {
-                    "type": "string",
-                    "enum": roles,
-                    "default": default_role,
-                    "description": role_desc
+                "required": ["path", "content"]
+            }),
+        ),
+        ToolDefinition::function(
+            "edit_file",
+            copy.edit_desc,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": copy.edit_path_desc
+                    },
+                    "old_string": {
+                        "type": "string",
+                        "description": "要被替换的原始文本片段（replace_all 为 false 时必须在文件中唯一出现）"
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "替换后的新文本片段"
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "是否替换文件中所有匹配的 old_string（默认 false，保持唯一匹配安全行为）"
+                    }
                 },
-                "max_steps": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 30,
-                    "default": 20,
-                    "description": "子代理最大工具调用步数（1..=30，默认 20）"
-                }
-            },
-            "required": ["prompt"]
-        }),
-    ))
+                "required": ["path", "old_string", "new_string"]
+            }),
+        ),
+        ToolDefinition::function(
+            "bash",
+            copy.bash_desc,
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "要执行的命令行字符串"
+                    },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 600,
+                        "description": "超时时间（秒），默认 60，最大 600"
+                    }
+                },
+                "required": ["command"]
+            }),
+        ),
+        ToolDefinition::function(
+            "bash_bg",
+            copy.bash_bg_desc,
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "要在后台执行的命令行字符串"
+                    }
+                },
+                "required": ["command"]
+            }),
+        ),
+        ToolDefinition::function(
+            "bg_kill",
+            "立即终止指定的后台任务及其子进程树，并返回最后少量输出。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "要终止的后台任务 ID（如 \"bg_1\"）"
+                    }
+                },
+                "required": ["task_id"]
+            }),
+        ),
+    ]
 }
 
 fn preview_find_files(arguments_json: &str) -> Option<String> {
@@ -1284,25 +1163,10 @@ fn ensure_writable_target(path: &Path, display_path: &str) -> Result<()> {
     if is_secret_file(path) || is_secret_file(Path::new(display_path.trim())) {
         bail!("安全限制：禁止修改包含密钥的本地配置文件: {display_path}");
     }
-    if path.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
-    }) {
+    if has_git_component(path) {
         bail!("安全限制：禁止直接修改 .git 内部文件: {display_path}");
     }
     Ok(())
-}
-
-fn is_inside_git_dir(path: &Path, base: &Path) -> bool {
-    path.strip_prefix(base)
-        .unwrap_or(path)
-        .components()
-        .any(|c| {
-            c.as_os_str()
-                .to_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
-        })
 }
 
 
@@ -1521,6 +1385,20 @@ mod tests {
             "a\r\nB\r\nc\r\n"
         );
 
+        // 单行 old_string 替换为多行 LF new_string 时也必须保持 CRLF 换行风格一致
+        let single_to_multi = tools
+            .execute(
+                "edit_file",
+                r#"{"path":"win.txt","old_string":"B","new_string":"B1\nB2"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(single_to_multi.contains("已修改 win.txt"), "{single_to_multi}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("win.txt")).unwrap(),
+            "a\r\nB1\r\nB2\r\nc\r\n"
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1609,7 +1487,7 @@ mod tests {
     #[tokio::test]
     async fn truncates_large_files_with_pagination_hint() {
         let dir = make_temp_dir("truncate");
-        let big = (1..=350)
+        let big = (1..=550)
             .map(|i| format!("row {i}"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -1622,9 +1500,9 @@ mod tests {
             .await;
 
         assert!(out.contains("   1 | row 1"));
-        assert!(out.contains(" 200 | row 200"));
-        assert!(!out.contains(" 201 | row 201"));
-        assert!(out.contains("start_line=201"));
+        assert!(out.contains(" 400 | row 400"));
+        assert!(!out.contains(" 401 | row 401"));
+        assert!(out.contains("start_line=401"));
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1790,10 +1668,21 @@ mod tests {
         let grep_res = tools.execute("grep", &grep_args, &cancel).await;
         assert!(grep_res.contains(":2: second line"));
 
-        // 即使在 extra_read_dir 中也禁止读取密钥配置文件
+        // 即使在 extra_read_dir 中也禁止读取密钥配置文件与 .git 内部文件
         let secret_args = json!({ "path": paste_secret.to_string_lossy() }).to_string();
         let secret_res = tools.execute("read_file", &secret_args, &cancel).await;
         assert!(secret_res.starts_with("Error:"));
+
+        let paste_git_dir = paste_dir.join(".git");
+        std::fs::create_dir_all(&paste_git_dir).unwrap();
+        let paste_git_cfg = paste_git_dir.join("config");
+        std::fs::write(&paste_git_cfg, "[core]\n").unwrap();
+        let git_args = json!({ "path": paste_git_cfg.to_string_lossy() }).to_string();
+        let git_res = tools.execute("read_file", &git_args, &cancel).await;
+        assert!(
+            git_res.starts_with("Error:") && git_res.contains(".git"),
+            "外部只读目录中的 .git 文件必须被拦截: {git_res}"
+        );
 
         // 禁止向 extra_read_dir 写入或编辑（无论是已有文件还是新建文件）
         let overwrite_args = json!({
@@ -2100,7 +1989,7 @@ mod tests {
         let bash_default = tools
             .preview_action("bash", r#"{"command":"git status"}"#)
             .expect("bash 应返回命令预览");
-        assert_eq!(bash_default, "执行命令：git status（超时 30 秒）");
+        assert_eq!(bash_default, "执行命令：git status（超时 60 秒）");
 
         let bash_custom = tools
             .preview_action("bash", r#"{"command":"cargo test","timeout_secs":45}"#)
@@ -2225,47 +2114,6 @@ mod tests {
         assert!(after.contains("killed"), "got: {after}");
 
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn subagent_tool_definition_matches_mode_contract() {
-        let perms = PermissionEngine::default();
-        let plan_def = subagent_tool_definition(AgentMode::Plan, &perms)
-            .expect("Plan 应暴露 research 子代理");
-        assert_eq!(plan_def.function.name, "spawn_subagent");
-        assert!(plan_def.function.description.contains("research"));
-        assert!(plan_def.function.description.contains("Plan"));
-        assert_eq!(plan_def.function.parameters["required"], json!(["prompt"]));
-        assert_eq!(
-            plan_def.function.parameters["properties"]["role"]["enum"],
-            json!(["research"])
-        );
-        assert_eq!(
-            plan_def.function.parameters["properties"]["role"]["default"],
-            json!("research")
-        );
-        assert_eq!(
-            plan_def.function.parameters["properties"]["max_steps"]["minimum"],
-            json!(1)
-        );
-        assert_eq!(
-            plan_def.function.parameters["properties"]["max_steps"]["maximum"],
-            json!(30)
-        );
-        assert_eq!(
-            plan_def.function.parameters["properties"]["max_steps"]["default"],
-            json!(20)
-        );
-
-        let build_def = subagent_tool_definition(AgentMode::Build, &perms)
-            .expect("Build 应暴露全部子代理");
-        assert_eq!(build_def.function.name, "spawn_subagent");
-        assert!(build_def.function.description.contains("research"));
-        assert!(build_def.function.description.contains("worker"));
-        assert_eq!(
-            build_def.function.parameters["properties"]["role"]["enum"],
-            json!(["research", "worker"])
-        );
     }
 
     #[tokio::test]
@@ -2704,14 +2552,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_file_paginates_single_line_over_8kb_via_byte_offset() {
+    async fn read_file_paginates_single_line_over_24kb_via_byte_offset() {
         let dir = make_temp_dir("single_long_line");
         let mut line = String::from("START_TOKEN_");
-        for i in 0..600 {
-            line.push_str(&format!("段{i:03}_abcdefghijklmnopqrstuvwxyz|"));
+        for i in 0..1600 {
+            line.push_str(&format!("段{i:04}_abcdefghijklmnopqrstuvwxyz|"));
         }
         line.push_str("END_TOKEN_FINAL");
-        assert!(line.len() > MAX_OUTPUT_BYTES * 2);
+        assert!(line.len() > 24 * 1024 * 2);
         std::fs::write(dir.join("one_line.log"), &line).unwrap();
 
         let tools = ToolBox::new(dir.clone()).unwrap();
@@ -2719,6 +2567,7 @@ mod tests {
 
         let mut offset = 0usize;
         let mut recovered = String::new();
+        let mut chunks = 0usize;
         for _ in 0..10 {
             let args = if offset == 0 {
                 json!({ "path": "one_line.log", "start_line": 1 }).to_string()
@@ -2727,6 +2576,7 @@ mod tests {
             };
             let chunk = tools.execute("read_file", &args, &cancel).await;
             assert!(!chunk.starts_with("Error:"), "{chunk}");
+            chunks += 1;
 
             let first = chunk.lines().next().unwrap();
             let content = if offset == 0 {
@@ -2751,6 +2601,7 @@ mod tests {
             }
         }
 
+        assert!(chunks >= 3, "应实际触发多段 byte_offset 分页，实际 chunks={chunks}");
         assert_eq!(recovered, line);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3137,6 +2988,10 @@ mod tests {
             status_outside.contains("Operation not permitted"),
             "{status_outside}"
         );
+        assert!(
+            status_outside.contains("\n[沙箱提示] ") && status_outside.contains("extra_writable"),
+            "后台任务命中沙箱拦截应附带独立沙箱提示: {status_outside}"
+        );
         assert!(!outside_target.exists());
 
         // ReadOnly 隔离副本的后台命令禁止写入工作区内
@@ -3152,6 +3007,7 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(ro_tools.sandbox_policy().mode, SandboxMode::ReadOnly);
         let start_ro = ro_tools
             .execute(
                 "bash_bg",
@@ -3172,6 +3028,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(status_ro.contains("Operation not permitted"), "{status_ro}");
+        assert!(
+            status_ro.contains("\n[沙箱提示] ") && status_ro.contains("Plan 只读沙箱"),
+            "ReadOnly 后台任务被拦截应提示切回 Build 模式: {status_ro}"
+        );
         assert!(!work.join("bg_ro_blocked.txt").exists());
 
         std::fs::remove_dir_all(base).unwrap();
@@ -3334,7 +3194,29 @@ mod tests {
             ro_write.contains("Operation not permitted"),
             "{ro_write}"
         );
+        assert!(
+            ro_write.contains("\n[沙箱提示] ") && ro_write.contains("Plan 只读沙箱"),
+            "{ro_write}"
+        );
         assert!(!work.join("ro_blocked.txt").exists());
+
+        // 大输出失败命中沙箱特征时，归档仍标为“完整输出已保存至”而非“部分采集输出”，提示独立附于末尾
+        let outputs_dir = base.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        tools.set_outputs_dir(Some(outputs_dir));
+        let large_denied = tools
+            .execute(
+                "bash",
+                r#"{"command":"i=1; while [ $i -le 300 ]; do echo \"log_row_$i abcdefghijklmnopqrstuvwxyz\"; i=$((i+1)); done; echo nope > ro_blocked.txt"}"#,
+                &cancel,
+            )
+            .await;
+        assert!(large_denied.contains("完整输出已保存至"), "{large_denied}");
+        assert!(!large_denied.contains("部分采集输出"), "{large_denied}");
+        assert!(
+            large_denied.ends_with("切回 Build 模式") && large_denied.contains("\n[沙箱提示] "),
+            "{large_denied}"
+        );
 
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -3528,7 +3410,10 @@ mod tests {
         // .git 大小写变体防护
         for git_dir in [".git", ".GIT", ".Git"] {
             let candidate = dir.join(git_dir).join("config");
-            assert!(is_inside_git_dir(&candidate, &dir), "应识别 {git_dir}");
+            assert!(
+                crate::project::is_inside_git_dir(&candidate, &dir),
+                "应识别 {git_dir}"
+            );
             assert!(
                 ensure_writable_target(&candidate, &format!("{git_dir}/config")).is_err(),
                 "应阻止写入 {git_dir}/config"

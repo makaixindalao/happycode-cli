@@ -2,12 +2,14 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::llm::Message;
+use crate::protocol::{
+    ImageAttachment, MAX_IMAGE_ATTACHMENT_BYTES, Message, decode_base64, extension_for_media_type,
+};
 
 /// 触发大段粘贴外置归档的字符数阈值（超过该值将写入 pastes 目录）
 pub const LARGE_PASTE_CHAR_THRESHOLD: usize = 3_000;
@@ -16,6 +18,8 @@ pub const LARGE_PASTE_LINE_THRESHOLD: usize = 50;
 
 /// 会话列表中首条用户消息预览的最大字节数（UTF-8 安全截断）
 const PREVIEW_MAX_BYTES: usize = 60;
+/// 扫描历史会话摘要时允许完整解析的单行最大字节数（2 MiB，跳过历史遗留超大 Base64 行防内存暴涨）
+const MAX_SUMMARY_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -31,7 +35,7 @@ pub fn generate_session_id() -> String {
 
 /// 默认会话持久化目录：`~/.happycode/sessions`
 pub fn default_sessions_dir() -> PathBuf {
-    crate::config::default_home_dir().join("sessions")
+    crate::config_file::default_home_dir().join("sessions")
 }
 
 /// 会话元信息（写入 `.jsonl` 文件首行）
@@ -167,6 +171,7 @@ impl SessionStore {
     }
 
     /// 从给定活跃消息快照克隆创建一个独立新会话（原会话不受影响）
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn fork(
         base_dir: PathBuf,
         new_session_id: String,
@@ -174,15 +179,37 @@ impl SessionStore {
         model: &str,
         messages: &[Message],
     ) -> Result<Self> {
+        Self::fork_with_messages(base_dir, new_session_id, work_dir, model, messages)
+            .map(|(store, _)| store)
+    }
+
+    /// 从给定活跃消息快照克隆创建一个独立新会话，同时返回外置图片路径已更新至新会话目录的消息列表
+    pub fn fork_with_messages(
+        base_dir: PathBuf,
+        new_session_id: String,
+        work_dir: &Path,
+        model: &str,
+        messages: &[Message],
+    ) -> Result<(Self, Vec<Message>)> {
         let mut store = Self::create(base_dir, new_session_id, work_dir, model)?;
-        let entries: Vec<SessionEntry> = messages.iter().map(SessionEntry::message).collect();
+        let mut archived_messages = Vec::with_capacity(messages.len());
+        let mut entries = Vec::with_capacity(messages.len());
+        for msg in messages {
+            let mut cloned = msg.clone();
+            if !cloned.images.is_empty() {
+                store.archive_images(&mut cloned.images);
+            }
+            entries.push(SessionEntry::message(&cloned));
+            archived_messages.push(cloned);
+        }
         if !entries.is_empty()
             && let Err(err) = store.append(&entries)
         {
             let _ = fs::remove_file(&store.file_path);
+            let _ = fs::remove_dir_all(store.images_dir());
             return Err(err);
         }
-        Ok(store)
+        Ok((store, archived_messages))
     }
 
     /// 打开已有会话并按压缩与回退边界回放有效对话消息（不含 System Prompt）。
@@ -371,6 +398,116 @@ impl SessionStore {
     /// 超大工具输出落盘目录：`<base_dir>/<session_id>_outputs`
     pub fn outputs_dir(&self) -> PathBuf {
         self.base_dir.join(format!("{}_outputs", self.session_id))
+    }
+
+    /// 用户消息图片附件外置归档目录：`<base_dir>/<session_id>_images`
+    pub fn images_dir(&self) -> PathBuf {
+        self.base_dir.join(format!("{}_images", self.session_id))
+    }
+
+    /// 将消息中的图片附件外置归档至 `<session_id>_images/img_NNN.<ext>`，
+    /// 设置 `stored_path` 并清空 `data_base64`，防止数 MB Base64 写入 `.jsonl`。
+    pub fn archive_images(&self, images: &mut [ImageAttachment]) {
+        if images.is_empty() {
+            return;
+        }
+        let images_dir = self.images_dir();
+        let mut dir_ready = false;
+        let mut next_idx: u64 = 1;
+
+        for img in images.iter_mut() {
+            if let Some(existing) = img.stored_path.as_ref()
+                && existing.starts_with(&images_dir)
+                && existing.is_file()
+            {
+                img.data_base64.clear();
+                continue;
+            }
+
+            let raw_bytes = if !img.data_base64.is_empty() {
+                match decode_base64(&img.data_base64) {
+                    Some(bytes) if !bytes.is_empty() => bytes,
+                    _ => {
+                        tracing::warn!(
+                            session_id = %self.session_id,
+                            source = ?img.source_path,
+                            "跳过无法解码的图片附件 base64，未外置归档"
+                        );
+                        continue;
+                    }
+                }
+            } else if let Some(existing) = img.stored_path.as_ref() {
+                match read_bounded_image_bytes(existing) {
+                    Some(bytes) => bytes,
+                    None => {
+                        tracing::warn!(
+                            session_id = %self.session_id,
+                            path = %existing.display(),
+                            "读取已有外置图片副本失败，保留原 stored_path"
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                continue;
+            };
+
+            if !dir_ready {
+                if let Err(err) = fs::create_dir_all(&images_dir) {
+                    tracing::warn!(
+                        session_id = %self.session_id,
+                        dir = %images_dir.display(),
+                        error = %err,
+                        "创建图片归档目录失败"
+                    );
+                    return;
+                }
+                dir_ready = true;
+            }
+
+            let ext = extension_for_media_type(&img.media_type);
+            let archived_path = loop {
+                let candidate = images_dir.join(format!("img_{next_idx:03}.{ext}"));
+                next_idx = next_idx.saturating_add(1);
+                let mut opts = OpenOptions::new();
+                opts.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
+                    Ok(mut file) => {
+                        if let Err(err) = file.write_all(&raw_bytes).and_then(|()| file.flush()) {
+                            let _ = fs::remove_file(&candidate);
+                            tracing::warn!(
+                                session_id = %self.session_id,
+                                path = %candidate.display(),
+                                error = %err,
+                                "写入图片归档文件失败"
+                            );
+                            break None;
+                        }
+                        break Some(candidate);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %self.session_id,
+                            path = %candidate.display(),
+                            error = %err,
+                            "创建图片归档文件失败"
+                        );
+                        break None;
+                    }
+                }
+            };
+
+            if let Some(path) = archived_path {
+                img.stored_path = Some(path);
+                img.data_base64.clear();
+            }
+        }
     }
 
     /// 追加一组记录。要么全部写入，要么报错且不留下残缺内容
@@ -575,12 +712,119 @@ fn parse_log(raw: &[u8]) -> Log {
     log
 }
 
+fn read_bounded_image_bytes(path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let limit = MAX_IMAGE_ATTACHMENT_BYTES as u64;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > limit {
+        return None;
+    }
+    Some(bytes)
+}
+
 struct IndexedSummary {
     summary: SessionSummary,
     mtime: Option<SystemTime>,
 }
 
-fn message_preview(message: &Message) -> Option<String> {
+/// 轻量摘要反序列化结构（跳过 `images` / `tool_calls` / `thinking_blocks` 等大字段，降低 `/sessions` 扫描开销）
+#[derive(Deserialize)]
+struct SummaryMessage {
+    role: String,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SummaryCompaction {
+    #[serde(default)]
+    kept_messages: Vec<SummaryMessage>,
+    created_at_secs: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SummaryEntry {
+    Meta(SessionMeta),
+    Message {
+        message: SummaryMessage,
+        ts: u64,
+    },
+    Compaction(Box<SummaryCompaction>),
+    Rewind {
+        keep_messages: usize,
+        ts: u64,
+    },
+}
+
+enum LineRead {
+    Eof,
+    Complete,
+    Oversized,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    buf.clear();
+    let mut oversized = false;
+    let mut saw_any = false;
+
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if chunk.is_empty() {
+            if !saw_any {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(if oversized {
+                LineRead::Oversized
+            } else {
+                LineRead::Complete
+            });
+        }
+        saw_any = true;
+
+        let newline_pos = chunk.iter().position(|&b| b == b'\n');
+        let consume_len = newline_pos.map_or(chunk.len(), |pos| pos + 1);
+
+        if !oversized {
+            if buf.len().saturating_add(consume_len) > max_bytes {
+                let head_cap = 4096usize.min(max_bytes);
+                if buf.len() < head_cap {
+                    let take = (head_cap - buf.len()).min(consume_len);
+                    buf.extend_from_slice(&chunk[..take]);
+                } else {
+                    buf.truncate(head_cap);
+                }
+                buf.shrink_to(head_cap);
+                oversized = true;
+            } else {
+                buf.extend_from_slice(&chunk[..consume_len]);
+            }
+        }
+
+        reader.consume(consume_len);
+        if newline_pos.is_some() {
+            return Ok(if oversized {
+                LineRead::Oversized
+            } else {
+                LineRead::Complete
+            });
+        }
+    }
+}
+
+fn summary_message_preview(message: &SummaryMessage) -> Option<String> {
     (message.role == "user")
         .then(|| message.content.as_deref().unwrap_or(""))
         .map(make_preview)
@@ -588,7 +832,18 @@ fn message_preview(message: &Message) -> Option<String> {
 }
 
 fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
-    let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    parse_session_summary_with_limit(path, MAX_SUMMARY_LINE_BYTES)
+}
+
+fn parse_session_summary_with_limit(path: &Path, max_line_bytes: usize) -> Option<IndexedSummary> {
+    let file = File::open(path).ok()?;
+    let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
+    let mtime_secs = mtime
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::with_capacity(4096);
+
     let mut meta: Option<SessionMeta> = None;
     let mut updated_at_secs: u64 = 0;
     let mut message_count: usize = 0;
@@ -597,18 +852,42 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
     let mut fallback_preview: Option<String> = None;
     let mut compaction_len: Option<usize> = None;
 
-    for entry in parse_log(&fs::read(path).ok()?).entries {
+    loop {
+        match read_bounded_line(&mut reader, &mut line_buf, max_line_bytes).ok()? {
+            LineRead::Eof => break,
+            LineRead::Oversized => {
+                // 历史遗留超长行（如旧版内联数 MB Base64 图片）：流式跳过，避免整文件读入内存
+                let head = line_buf.trim_ascii_start();
+                if head.starts_with(br#"{"type":"message""#) {
+                    message_count += 1;
+                    active_previews.push(None);
+                }
+                if let Some(secs) = mtime_secs {
+                    updated_at_secs = updated_at_secs.max(secs);
+                }
+                continue;
+            }
+            LineRead::Complete => {}
+        }
+
+        if line_buf.trim_ascii().is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<SummaryEntry>(&line_buf) else {
+            continue;
+        };
+
         match entry {
-            SessionEntry::Meta(m) => {
+            SummaryEntry::Meta(m) => {
                 updated_at_secs = updated_at_secs.max(m.created_at_secs);
                 meta.get_or_insert(m);
             }
-            SessionEntry::Message { message, ts } => {
+            SummaryEntry::Message { message, ts } => {
                 message_count += 1;
                 updated_at_secs = updated_at_secs.max(ts);
-                active_previews.push(message_preview(&message));
+                active_previews.push(summary_message_preview(&message));
             }
-            SessionEntry::Compaction(rec) => {
+            SummaryEntry::Compaction(rec) => {
                 updated_at_secs = updated_at_secs.max(rec.created_at_secs);
                 if fallback_preview.is_none() {
                     fallback_preview = active_previews.iter().flatten().next().cloned();
@@ -618,11 +897,11 @@ fn parse_session_summary(path: &Path) -> Option<IndexedSummary> {
                 active_previews.push(None);
                 active_previews.push(None);
                 for kept in &rec.kept_messages {
-                    active_previews.push(message_preview(kept));
+                    active_previews.push(summary_message_preview(kept));
                 }
                 compaction_len = Some(active_previews.len());
             }
-            SessionEntry::Rewind {
+            SummaryEntry::Rewind {
                 keep_messages, ts, ..
             } => {
                 updated_at_secs = updated_at_secs.max(ts);
@@ -701,7 +980,7 @@ fn make_preview(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{FunctionCall, ToolCall};
+    use crate::protocol::{FunctionCall, ToolCall};
 
     struct TestDir(PathBuf);
 
@@ -731,13 +1010,7 @@ mod tests {
     }
 
     fn assistant_msg(content: &str) -> Message {
-        Message {
-            role: "assistant".to_string(),
-            content: Some(content.to_string()),
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: None,
-        }
+        Message::assistant(content)
     }
 
     fn assert_message_eq(actual: &Message, expected: &Message) {
@@ -764,6 +1037,7 @@ mod tests {
             role: "assistant".to_string(),
             content: None,
             reasoning_content: None,
+            thinking_blocks: Vec::new(),
             tool_calls: Some(vec![ToolCall {
                 id: "c1".to_string(),
                 kind: "function".to_string(),
@@ -773,6 +1047,7 @@ mod tests {
                 },
             }]),
             tool_call_id: None,
+            images: Vec::new(),
         };
         let tr = Message::tool_result("c1", "ok".to_string());
         store
@@ -869,5 +1144,113 @@ mod tests {
         let found = SessionStore::open_latest(dir.path(), &work).unwrap();
         assert_eq!(found.map(|(s, _, skipped)| (s.session_id, skipped)), Some(("s1".into(), 1)));
         drop(s2);
+    }
+
+    #[test]
+    fn archive_images_writes_external_files_strips_base64_and_fork_clones_independently() {
+        let dir = TestDir::new("img_archive");
+        let work = dir.path().join("proj");
+        fs::create_dir_all(&work).unwrap();
+
+        let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let b64 = crate::protocol::encode_base64(&png_bytes);
+        let mut msg = Message::user_with_images(
+            "看看 @shot.png",
+            vec![ImageAttachment {
+                media_type: "image/png".into(),
+                data_base64: b64.clone(),
+                source_path: Some("shot.png".into()),
+                stored_path: None,
+            }],
+        );
+
+        let mut store =
+            SessionStore::create(dir.path().to_path_buf(), "s_img".into(), &work, "m1").unwrap();
+        store.archive_images(&mut msg.images);
+        assert!(msg.images[0].data_base64.is_empty());
+        let stored = msg.images[0]
+            .stored_path
+            .clone()
+            .expect("归档后应设置 stored_path");
+        assert!(stored.starts_with(store.images_dir()));
+        assert_eq!(stored.extension().and_then(OsStr::to_str), Some("png"));
+        assert_eq!(fs::read(&stored).unwrap(), png_bytes);
+
+        store.append(&[SessionEntry::message(&msg)]).unwrap();
+        let raw_jsonl = fs::read_to_string(store.file_path()).unwrap();
+        assert!(
+            !raw_jsonl.contains(&b64),
+            ".jsonl 不得包含原始 Base64 图片载荷"
+        );
+        assert!(raw_jsonl.contains("stored_path"));
+
+        // fork 应为新会话复制独立图片副本，不内联 base64
+        let forked = SessionStore::fork(
+            dir.path().to_path_buf(),
+            "s_img_fork".into(),
+            &work,
+            "m1",
+            &[msg],
+        )
+        .unwrap();
+        let fork_dir = forked.images_dir();
+        drop(forked);
+        drop(store);
+
+        let (_, _, forked_msgs) =
+            SessionStore::open_existing(dir.path().to_path_buf(), "s_img_fork").unwrap();
+        assert_eq!(forked_msgs.len(), 1);
+        assert!(forked_msgs[0].images[0].data_base64.is_empty());
+        let forked_img = forked_msgs[0].images[0]
+            .stored_path
+            .as_ref()
+            .expect("fork 后的图片应有独立 stored_path");
+        assert!(forked_img.starts_with(&fork_dir));
+        assert_ne!(forked_img, &stored);
+        assert_eq!(fs::read(forked_img).unwrap(), png_bytes);
+    }
+
+    #[test]
+    fn parse_session_summary_streams_and_skips_oversized_legacy_lines() {
+        let dir = TestDir::new("stream_summary");
+        let work = dir.path().join("proj");
+        fs::create_dir_all(&work).unwrap();
+        let path = dir.path().join("legacy.jsonl");
+
+        let meta = serde_json::to_string(&SessionEntry::Meta(SessionMeta {
+            session_id: "legacy".into(),
+            work_dir: work.to_string_lossy().into_owned(),
+            model: "m".into(),
+            created_at_secs: 100,
+        }))
+        .unwrap();
+        let huge_payload = "A".repeat(8192);
+        let huge_msg = serde_json::to_string(&SessionEntry::Message {
+            message: Message::user_with_images(
+                "旧图片消息",
+                vec![ImageAttachment {
+                    media_type: "image/png".into(),
+                    data_base64: huge_payload,
+                    source_path: Some("big.png".into()),
+                    stored_path: None,
+                }],
+            ),
+            ts: 150,
+        })
+        .unwrap();
+        let normal_msg = serde_json::to_string(&SessionEntry::Message {
+            message: Message::user("后续正常问题"),
+            ts: 200,
+        })
+        .unwrap();
+
+        fs::write(&path, format!("{meta}\n{huge_msg}\n{normal_msg}\n")).unwrap();
+
+        let indexed =
+            parse_session_summary_with_limit(&path, 2048).expect("跳过超长行后仍应解析出摘要");
+        assert_eq!(indexed.summary.session_id, "legacy");
+        assert_eq!(indexed.summary.message_count, 2);
+        assert_eq!(indexed.summary.preview, "后续正常问题");
+        assert!(indexed.summary.updated_at_secs >= 200);
     }
 }

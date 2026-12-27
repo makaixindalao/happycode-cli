@@ -136,7 +136,9 @@ pub fn classify_tier(goal: &str, explicit: WorkflowTier) -> WorkflowTier {
         "full-stack",
         "architecture redesign",
         "across modules",
-        "batch",
+        "batch refactor",
+        "batch update",
+        "batch migrate",
     ];
     let parallel_hits = parallel_cn.iter().filter(|kw| lower.contains(**kw)).count()
         + parallel_en
@@ -1582,20 +1584,145 @@ where
         store.save(state).map_err(StageExecError::SaveStateFailed)?;
     }
 
+    if let Some(early_fail) = run_pending_dag_waves(
+        state,
+        stage_idx,
+        stage_def,
+        &parsed_units,
+        prev_gate_note,
+        env,
+        store,
+        &cancel,
+        on_event,
+    )
+    .await?
+    {
+        return Ok(early_fail);
+    }
+
+    finalize_dag_stage_outcome(state, stage_idx, stage_def, store, &cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pending_dag_waves<C, FEvent>(
+    state: &mut WorkflowRunState,
+    stage_idx: usize,
+    stage_def: &WorkflowStageDef,
+    parsed_units: &[ParsedDagUnit],
+    prev_gate_note: Option<&str>,
+    env: &SubagentEnv<C>,
+    store: &WorkflowStore,
+    cancel: &CancellationToken,
+    on_event: &mut FEvent,
+) -> std::result::Result<Option<StageOutcome>, StageExecError>
+where
+    C: LlmClient,
+    FEvent: FnMut(WorkflowEvent<'_>) + Send,
+{
+    let (specs, original_deps_by_id) =
+        match prepare_runnable_dag_specs(state, stage_idx, stage_def, parsed_units, prev_gate_note, store)? {
+            PreparedDagSpecs::Empty => return Ok(None),
+            PreparedDagSpecs::Invalid(error) => {
+                return Ok(Some(StageOutcome::Failed {
+                    error,
+                    artifact_path: None,
+                }));
+            }
+            PreparedDagSpecs::Ready(specs, deps) => (specs, deps),
+        };
+
+    // 复用 subagent 单一真值源对完整待执行 DAG 执行拓扑分层与全波次静态预检
+    let waves = match subagent::preflight_subagent_dag(env, &specs) {
+        Ok(w) => w,
+        Err(err) => {
+            return Ok(Some(StageOutcome::Failed {
+                error: format!("DAG 全图预检失败: {err:#}"),
+                artifact_path: None,
+            }));
+        }
+    };
+    let total_waves = waves.len();
+    let mut paused_by_conflict = false;
+    let mut preflight_error: Option<String> = None;
+
+    for (wave_idx, wave_spec_indices) in waves.iter().enumerate() {
+        if cancel.is_cancelled() || paused_by_conflict {
+            break;
+        }
+        let wave_num = wave_idx + 1;
+        let ready_specs = filter_ready_wave_specs(
+            state,
+            stage_idx,
+            &specs,
+            wave_spec_indices,
+            &original_deps_by_id,
+            store,
+        )?;
+        if ready_specs.is_empty() {
+            continue;
+        }
+
+        match execute_single_dag_wave(
+            state,
+            stage_idx,
+            stage_def,
+            wave_num,
+            total_waves,
+            ready_specs,
+            env,
+            store,
+            cancel,
+            on_event,
+        )
+        .await?
+        {
+            WaveStepResult::Clean => {}
+            WaveStepResult::PausedByConflict => paused_by_conflict = true,
+            WaveStepResult::DispatchError(err_msg) => {
+                preflight_error = Some(err_msg);
+                break;
+            }
+        }
+    }
+
+    if let Some(err_msg) = preflight_error {
+        let report_text = format_wave_report(stage_def, &state.stages[stage_idx].units);
+        let artifact_path = stage_def
+            .output_artifact
+            .as_deref()
+            .and_then(|name| store.write_artifact(&state.run_id, name, &report_text).ok());
+        return Ok(Some(StageOutcome::Failed {
+            error: err_msg,
+            artifact_path,
+        }));
+    }
+    Ok(None)
+}
+
+enum PreparedDagSpecs {
+    Empty,
+    Invalid(String),
+    Ready(Vec<SubagentSpec>, HashMap<String, Vec<String>>),
+}
+
+fn prepare_runnable_dag_specs(
+    state: &WorkflowRunState,
+    stage_idx: usize,
+    stage_def: &WorkflowStageDef,
+    parsed_units: &[ParsedDagUnit],
+    prev_gate_note: Option<&str>,
+    store: &WorkflowStore,
+) -> std::result::Result<PreparedDagSpecs, StageExecError> {
     let parsed_by_id: HashMap<&str, &ParsedDagUnit> = parsed_units
         .iter()
         .map(|u| (u.unit_id.as_str(), u))
         .collect();
-
-    // 仅调度处于 Pending / Running 且未被 Failed/Skipped 上游阻断的单元；
-    // 已 Completed 的单元绝不重跑，仅用于满足下游依赖。
     let completed_ids: BTreeSet<String> = state.stages[stage_idx]
         .units
         .iter()
         .filter(|u| u.status == UnitStatus::Completed)
         .map(|u| u.unit_id.clone())
         .collect();
-
     let blocked_ids = compute_blocked_unit_ids(&state.stages[stage_idx].units, true);
     let runnable_indices: Vec<usize> = state.stages[stage_idx]
         .units
@@ -1611,311 +1738,296 @@ where
             }
         })
         .collect();
-
-    if !runnable_indices.is_empty() {
-        let artifact_refs = collect_unit_artifact_refs(
-            store,
-            &state.run_id,
-            stage_def,
-            MAX_UNIT_ARTIFACT_PREVIEW_BYTES,
-        )
-        .map_err(StageExecError::StageFailed)?;
-        let runnable_id_set: BTreeSet<String> = runnable_indices
-            .iter()
-            .map(|&i| state.stages[stage_idx].units[i].unit_id.clone())
-            .collect();
-
-        // 第一阶段：纯只读校验与 SubagentSpec 组装，绝不在全部校验通过前改写单元 Running / attempt
-        let mut specs: Vec<SubagentSpec> = Vec::with_capacity(runnable_indices.len());
-        let mut original_deps_by_id: HashMap<String, Vec<String>> =
-            HashMap::with_capacity(runnable_indices.len());
-        for &unit_idx in &runnable_indices {
-            let unit_state = &state.stages[stage_idx].units[unit_idx];
-            let Some(parsed) = parsed_by_id.get(unit_state.unit_id.as_str()) else {
-                return Ok(StageOutcome::Failed {
-                    error: format!("上游产物中找不到待执行 DAG 单元 `{}`", unit_state.unit_id),
-                    artifact_path: None,
-                });
-            };
-
-            let remaining_deps: Vec<String> = unit_state
-                .depends_on
-                .iter()
-                .filter(|dep| !completed_ids.contains(*dep))
-                .cloned()
-                .collect();
-            if let Some(missing_dep) = remaining_deps
-                .iter()
-                .find(|dep| !runnable_id_set.contains(*dep))
-            {
-                return Ok(StageOutcome::Failed {
-                    error: format!(
-                        "DAG 单元 `{}` 依赖未就绪或未重置的单元 `{missing_dep}`",
-                        unit_state.unit_id
-                    ),
-                    artifact_path: None,
-                });
-            }
-
-            let prompt = build_dag_unit_prompt(
-                &state.task,
-                &stage_def.prompt_template,
-                &parsed.prompt,
-                &artifact_refs,
-                prev_gate_note,
-            );
-            original_deps_by_id.insert(parsed.unit_id.clone(), unit_state.depends_on.clone());
-            specs.push(SubagentSpec {
-                task_id: parsed.unit_id.clone(),
-                role: parsed.role.clone(),
-                prompt,
-                max_steps: parsed.max_steps,
-                isolation: parsed.isolation,
-                owned_paths: parsed.owned_paths.clone(),
-                depends_on: remaining_deps,
-            });
-        }
-
-        // 第二阶段：复用 subagent 单一真值源对完整待执行 DAG 执行拓扑分层与全波次静态预检
-        // （确保任何后续波次的非法路径/重叠 owned_paths 在第 1 波修改工作区之前即被拦截）
-        let waves = match subagent::preflight_subagent_dag(env, &specs) {
-            Ok(w) => w,
-            Err(err) => {
-                return Ok(StageOutcome::Failed {
-                    error: format!("DAG 全图预检失败: {err:#}"),
-                    artifact_path: None,
-                });
-            }
-        };
-        let total_waves = waves.len();
-        let mut paused_by_conflict = false;
-        let mut preflight_error: Option<String> = None;
-
-        for (wave_idx, wave_spec_indices) in waves.iter().enumerate() {
-            if cancel.is_cancelled() || paused_by_conflict {
-                break;
-            }
-            let wave_num = wave_idx + 1;
-
-            let mut ready_specs = Vec::with_capacity(wave_spec_indices.len());
-            let mut dep_skipped = false;
-            for &spec_idx in wave_spec_indices {
-                let mut spec = specs[spec_idx].clone();
-                let orig_deps = original_deps_by_id
-                    .get(&spec.task_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let failed_deps: Vec<String> = orig_deps
-                    .iter()
-                    .filter(|dep| {
-                        state.stages[stage_idx]
-                            .units
-                            .iter()
-                            .find(|u| u.unit_id == **dep)
-                            .is_none_or(|u| u.status != UnitStatus::Completed)
-                    })
-                    .cloned()
-                    .collect();
-
-                if !failed_deps.is_empty() {
-                    if let Some(unit) = state.stages[stage_idx]
-                        .units
-                        .iter_mut()
-                        .find(|u| u.unit_id == spec.task_id)
-                    {
-                        let now_skip = now_unix_secs();
-                        let msg =
-                            format!("已跳过：前置依赖未成功完成: {}", failed_deps.join(", "));
-                        unit.status = UnitStatus::Skipped;
-                        unit.summary = Some(msg.clone());
-                        unit.error = Some(msg);
-                        unit.updated_at_secs = now_skip;
-                        dep_skipped = true;
-                    }
-                    continue;
-                }
-
-                // 单波次内前置依赖均已 Completed，清空 depends_on 交由 run_subagent_dag 并行调度
-                spec.depends_on.clear();
-                ready_specs.push(spec);
-            }
-
-            if dep_skipped {
-                state.updated_at_secs = now_unix_secs();
-                store.save(state).map_err(StageExecError::SaveStateFailed)?;
-            }
-
-            if ready_specs.is_empty() {
-                continue;
-            }
-
-            let prev_attempts: HashMap<String, u32> = ready_specs
-                .iter()
-                .filter_map(|s| {
-                    state.stages[stage_idx]
-                        .units
-                        .iter()
-                        .find(|u| u.unit_id == s.task_id)
-                        .map(|u| (u.unit_id.clone(), u.attempt))
-                })
-                .collect();
-
-            let stage_id_owned = stage_def.id.clone();
-            let wave_cancel = cancel.child_token();
-            let cancel_for_cb = wave_cancel.clone();
-            let mut save_err: Option<anyhow::Error> = None;
-            let mut wave_merge_failed = false;
-            // 完成/合入事件延后到本波完整检查点原子落盘后再发布，确保回调读取 state.json 已含 trace/summary/files
-            let mut pending_post_save_events: Vec<String> = Vec::new();
-
-            let wave_result =
-                subagent::run_subagent_dag(env, ready_specs.clone(), wave_cancel, |prog| {
-                    let deferred = matches!(
-                        prog,
-                        SubagentProgress::Done { .. } | SubagentProgress::WaveMerged { .. }
-                    );
-                    if let Some(summary) =
-                        format_subagent_progress(&prog, Some((wave_num, total_waves)))
-                    {
-                        if deferred {
-                            pending_post_save_events.push(summary);
-                        } else {
-                            on_event(WorkflowEvent::UnitProgress {
-                                stage_id: &stage_id_owned,
-                                summary: &summary,
-                            });
-                        }
-                    }
-                    match prog {
-                        // 仅在子代理真正进入 Start 后才记录 Running 与 attempt+1；预检失败不会伪造执行记录
-                        SubagentProgress::Start { task_id, .. } => {
-                            if let Some(unit) = state.stages[stage_idx]
-                                .units
-                                .iter_mut()
-                                .find(|u| u.unit_id == task_id)
-                            {
-                                let now_start = now_unix_secs();
-                                unit.status = UnitStatus::Running;
-                                unit.attempt = unit.attempt.saturating_add(1);
-                                unit.error = None;
-                                unit.updated_at_secs = now_start;
-                                state.updated_at_secs = now_start;
-                                if let Err(err) = store.save(state)
-                                    && save_err.is_none()
-                                {
-                                    save_err = Some(err);
-                                    cancel_for_cb.cancel();
-                                }
-                            }
-                        }
-                        SubagentProgress::WaveMerged { clean: false, .. } => {
-                            wave_merge_failed = true;
-                        }
-                        _ => {}
-                    }
-                })
-                .await;
-
-            // 检查点保存失败绝不吞掉，立即中止后续波次调度且不发布完成通知
-            if let Some(err) = save_err {
-                return Err(StageExecError::SaveStateFailed(err));
-            }
-
-            match wave_result {
-                Ok(wave_report) => {
-                    if wave_report
-                        .merge_outcomes
-                        .iter()
-                        .any(|(_, outcome)| matches!(outcome, MergeOutcome::Conflict { .. }))
-                    {
-                        wave_merge_failed = true;
-                    }
-
-                    let now_after = now_unix_secs();
-                    for report in &wave_report.reports {
-                        if let Some(unit) = state.stages[stage_idx]
-                            .units
-                            .iter_mut()
-                            .find(|u| u.unit_id == report.task_id)
-                        {
-                            unit.status = classify_dag_unit_status(report);
-                            // 未真正启动（跳过 / 未启动即取消 / 冲突暂停）时回滚 attempt
-                            let not_started = unit.status == UnitStatus::Skipped
-                                || (unit.status == UnitStatus::Pending && report.steps == 0);
-                            if not_started
-                                && let Some(&prev_attempt) = prev_attempts.get(&unit.unit_id)
-                            {
-                                unit.attempt = prev_attempt;
-                            }
-                            unit.trace_path = Some(report.trace_path.clone());
-                            unit.summary =
-                                Some(truncate_utf8(&report.summary, MAX_UNIT_SUMMARY_BYTES));
-                            unit.error = if matches!(
-                                unit.status,
-                                UnitStatus::Completed | UnitStatus::Pending
-                            ) {
-                                None
-                            } else {
-                                Some(truncate_utf8(
-                                    &format_report_error(report),
-                                    MAX_UNIT_ERROR_BYTES,
-                                ))
-                            };
-                            unit.modified_files = report.modified_files.clone();
-                            unit.updated_at_secs = now_after;
-                        }
-                    }
-                    state.updated_at_secs = now_after;
-                    // 先原子持久化完整检查点，成功后再对外发布本波 Done / WaveMerged 通知
-                    store.save(state).map_err(StageExecError::SaveStateFailed)?;
-                    for summary in pending_post_save_events {
-                        on_event(WorkflowEvent::UnitProgress {
-                            stage_id: &stage_id_owned,
-                            summary: &summary,
-                        });
-                    }
-
-                    if wave_merge_failed {
-                        paused_by_conflict = true;
-                    }
-                }
-                Err(err) => {
-                    let err_msg = truncate_utf8(&format!("{err:#}"), MAX_UNIT_ERROR_BYTES);
-                    let now_err = now_unix_secs();
-                    // 仅把已真正启动（Running）的单元标记为 Failed；预检失败尚未启动的单元保持 Pending 与原 attempt
-                    for spec in &ready_specs {
-                        if let Some(unit) = state.stages[stage_idx]
-                            .units
-                            .iter_mut()
-                            .find(|u| u.unit_id == spec.task_id)
-                            && unit.status == UnitStatus::Running
-                        {
-                            unit.status = UnitStatus::Failed;
-                            unit.error = Some(err_msg.clone());
-                            unit.updated_at_secs = now_err;
-                        }
-                    }
-                    state.updated_at_secs = now_err;
-                    store.save(state).map_err(StageExecError::SaveStateFailed)?;
-                    preflight_error = Some(format!("DAG 波次 {wave_num} 调度失败: {err_msg}"));
-                    break;
-                }
-            }
-        }
-
-        if let Some(err_msg) = preflight_error {
-            let report_text = format_wave_report(stage_def, &state.stages[stage_idx].units);
-            let artifact_path = stage_def
-                .output_artifact
-                .as_deref()
-                .and_then(|name| store.write_artifact(&state.run_id, name, &report_text).ok());
-            return Ok(StageOutcome::Failed {
-                error: err_msg,
-                artifact_path,
-            });
-        }
+    if runnable_indices.is_empty() {
+        return Ok(PreparedDagSpecs::Empty);
     }
 
+    let artifact_refs = collect_unit_artifact_refs(
+        store,
+        &state.run_id,
+        stage_def,
+        MAX_UNIT_ARTIFACT_PREVIEW_BYTES,
+    )
+    .map_err(StageExecError::StageFailed)?;
+    let runnable_id_set: BTreeSet<String> = runnable_indices
+        .iter()
+        .map(|&i| state.stages[stage_idx].units[i].unit_id.clone())
+        .collect();
+
+    let mut specs = Vec::with_capacity(runnable_indices.len());
+    let mut original_deps_by_id = HashMap::with_capacity(runnable_indices.len());
+    for &unit_idx in &runnable_indices {
+        let unit_state = &state.stages[stage_idx].units[unit_idx];
+        let Some(parsed) = parsed_by_id.get(unit_state.unit_id.as_str()) else {
+            return Ok(PreparedDagSpecs::Invalid(format!(
+                "上游产物中找不到待执行 DAG 单元 `{}`",
+                unit_state.unit_id
+            )));
+        };
+        let remaining_deps: Vec<String> = unit_state
+            .depends_on
+            .iter()
+            .filter(|dep| !completed_ids.contains(*dep))
+            .cloned()
+            .collect();
+        if let Some(missing_dep) = remaining_deps
+            .iter()
+            .find(|dep| !runnable_id_set.contains(*dep))
+        {
+            return Ok(PreparedDagSpecs::Invalid(format!(
+                "DAG 单元 `{}` 依赖未就绪或未重置的单元 `{missing_dep}`",
+                unit_state.unit_id
+            )));
+        }
+
+        let prompt = build_dag_unit_prompt(
+            &state.task,
+            &stage_def.prompt_template,
+            &parsed.prompt,
+            &artifact_refs,
+            prev_gate_note,
+        );
+        original_deps_by_id.insert(parsed.unit_id.clone(), unit_state.depends_on.clone());
+        specs.push(SubagentSpec {
+            task_id: parsed.unit_id.clone(),
+            role: parsed.role.clone(),
+            prompt,
+            max_steps: parsed.max_steps,
+            isolation: parsed.isolation,
+            owned_paths: parsed.owned_paths.clone(),
+            depends_on: remaining_deps,
+        });
+    }
+
+    Ok(PreparedDagSpecs::Ready(specs, original_deps_by_id))
+}
+
+fn filter_ready_wave_specs(
+    state: &mut WorkflowRunState,
+    stage_idx: usize,
+    specs: &[SubagentSpec],
+    wave_spec_indices: &[usize],
+    original_deps_by_id: &HashMap<String, Vec<String>>,
+    store: &WorkflowStore,
+) -> std::result::Result<Vec<SubagentSpec>, StageExecError> {
+    let mut ready_specs = Vec::with_capacity(wave_spec_indices.len());
+    let mut dep_skipped = false;
+    for &spec_idx in wave_spec_indices {
+        let mut spec = specs[spec_idx].clone();
+        let orig_deps = original_deps_by_id
+            .get(&spec.task_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let failed_deps: Vec<String> = orig_deps
+            .iter()
+            .filter(|dep| {
+                state.stages[stage_idx]
+                    .units
+                    .iter()
+                    .find(|u| u.unit_id == **dep)
+                    .is_none_or(|u| u.status != UnitStatus::Completed)
+            })
+            .cloned()
+            .collect();
+
+        if !failed_deps.is_empty() {
+            if let Some(unit) = state.stages[stage_idx]
+                .units
+                .iter_mut()
+                .find(|u| u.unit_id == spec.task_id)
+            {
+                let now_skip = now_unix_secs();
+                let msg = format!("已跳过：前置依赖未成功完成: {}", failed_deps.join(", "));
+                unit.status = UnitStatus::Skipped;
+                unit.summary = Some(msg.clone());
+                unit.error = Some(msg);
+                unit.updated_at_secs = now_skip;
+                dep_skipped = true;
+            }
+            continue;
+        }
+        spec.depends_on.clear();
+        ready_specs.push(spec);
+    }
+
+    if dep_skipped {
+        state.updated_at_secs = now_unix_secs();
+        store.save(state).map_err(StageExecError::SaveStateFailed)?;
+    }
+    Ok(ready_specs)
+}
+
+enum WaveStepResult {
+    Clean,
+    PausedByConflict,
+    DispatchError(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_dag_wave<C, FEvent>(
+    state: &mut WorkflowRunState,
+    stage_idx: usize,
+    stage_def: &WorkflowStageDef,
+    wave_num: usize,
+    total_waves: usize,
+    ready_specs: Vec<SubagentSpec>,
+    env: &SubagentEnv<C>,
+    store: &WorkflowStore,
+    cancel: &CancellationToken,
+    on_event: &mut FEvent,
+) -> std::result::Result<WaveStepResult, StageExecError>
+where
+    C: LlmClient,
+    FEvent: FnMut(WorkflowEvent<'_>) + Send,
+{
+    let prev_attempts: HashMap<String, u32> = ready_specs
+        .iter()
+        .filter_map(|s| {
+            state.stages[stage_idx]
+                .units
+                .iter()
+                .find(|u| u.unit_id == s.task_id)
+                .map(|u| (u.unit_id.clone(), u.attempt))
+        })
+        .collect();
+
+    let stage_id_owned = stage_def.id.clone();
+    let wave_cancel = cancel.child_token();
+    let cancel_for_cb = wave_cancel.clone();
+    let mut save_err: Option<anyhow::Error> = None;
+    let mut wave_merge_failed = false;
+    let mut pending_post_save_events: Vec<String> = Vec::new();
+
+    let wave_result = subagent::run_subagent_dag(env, ready_specs.clone(), wave_cancel, |prog| {
+        let deferred = matches!(
+            prog,
+            SubagentProgress::Done { .. } | SubagentProgress::WaveMerged { .. }
+        );
+        if let Some(summary) = format_subagent_progress(&prog, Some((wave_num, total_waves))) {
+            if deferred {
+                pending_post_save_events.push(summary);
+            } else {
+                on_event(WorkflowEvent::UnitProgress {
+                    stage_id: &stage_id_owned,
+                    summary: &summary,
+                });
+            }
+        }
+        match prog {
+            SubagentProgress::Start { task_id, .. } => {
+                if let Some(unit) = state.stages[stage_idx]
+                    .units
+                    .iter_mut()
+                    .find(|u| u.unit_id == task_id)
+                {
+                    let now_start = now_unix_secs();
+                    unit.status = UnitStatus::Running;
+                    unit.attempt = unit.attempt.saturating_add(1);
+                    unit.error = None;
+                    unit.updated_at_secs = now_start;
+                    state.updated_at_secs = now_start;
+                    if let Err(err) = store.save(state)
+                        && save_err.is_none()
+                    {
+                        save_err = Some(err);
+                        cancel_for_cb.cancel();
+                    }
+                }
+            }
+            SubagentProgress::WaveMerged { clean: false, .. } => {
+                wave_merge_failed = true;
+            }
+            _ => {}
+        }
+    })
+    .await;
+
+    if let Some(err) = save_err {
+        return Err(StageExecError::SaveStateFailed(err));
+    }
+
+    match wave_result {
+        Ok(wave_report) => {
+            if wave_report
+                .merge_outcomes
+                .iter()
+                .any(|(_, outcome)| matches!(outcome, MergeOutcome::Conflict { .. }))
+            {
+                wave_merge_failed = true;
+            }
+            let now_after = now_unix_secs();
+            for report in &wave_report.reports {
+                if let Some(unit) = state.stages[stage_idx]
+                    .units
+                    .iter_mut()
+                    .find(|u| u.unit_id == report.task_id)
+                {
+                    unit.status = classify_dag_unit_status(report);
+                    let not_started = unit.status == UnitStatus::Skipped
+                        || (unit.status == UnitStatus::Pending && report.steps == 0);
+                    if not_started && let Some(&prev_attempt) = prev_attempts.get(&unit.unit_id) {
+                        unit.attempt = prev_attempt;
+                    }
+                    unit.trace_path = Some(report.trace_path.clone());
+                    unit.summary = Some(truncate_utf8(&report.summary, MAX_UNIT_SUMMARY_BYTES));
+                    unit.error = if matches!(unit.status, UnitStatus::Completed | UnitStatus::Pending)
+                    {
+                        None
+                    } else {
+                        Some(truncate_utf8(
+                            &format_report_error(report),
+                            MAX_UNIT_ERROR_BYTES,
+                        ))
+                    };
+                    unit.modified_files = report.modified_files.clone();
+                    unit.updated_at_secs = now_after;
+                }
+            }
+            state.updated_at_secs = now_after;
+            store.save(state).map_err(StageExecError::SaveStateFailed)?;
+            for summary in pending_post_save_events {
+                on_event(WorkflowEvent::UnitProgress {
+                    stage_id: &stage_id_owned,
+                    summary: &summary,
+                });
+            }
+            Ok(if wave_merge_failed {
+                WaveStepResult::PausedByConflict
+            } else {
+                WaveStepResult::Clean
+            })
+        }
+        Err(err) => {
+            let err_msg = truncate_utf8(&format!("{err:#}"), MAX_UNIT_ERROR_BYTES);
+            let now_err = now_unix_secs();
+            for spec in &ready_specs {
+                if let Some(unit) = state.stages[stage_idx]
+                    .units
+                    .iter_mut()
+                    .find(|u| u.unit_id == spec.task_id)
+                    && unit.status == UnitStatus::Running
+                {
+                    unit.status = UnitStatus::Failed;
+                    unit.error = Some(err_msg.clone());
+                    unit.updated_at_secs = now_err;
+                }
+            }
+            state.updated_at_secs = now_err;
+            store.save(state).map_err(StageExecError::SaveStateFailed)?;
+            Ok(WaveStepResult::DispatchError(format!(
+                "DAG 波次 {wave_num} 调度失败: {err_msg}"
+            )))
+        }
+    }
+}
+
+fn finalize_dag_stage_outcome(
+    state: &WorkflowRunState,
+    stage_idx: usize,
+    stage_def: &WorkflowStageDef,
+    store: &WorkflowStore,
+    cancel: &CancellationToken,
+) -> std::result::Result<StageOutcome, StageExecError> {
     let report_text = format_wave_report(stage_def, &state.stages[stage_idx].units);
     let artifact_path = if let Some(output_name) = &stage_def.output_artifact {
         match store.write_artifact(&state.run_id, output_name, &report_text) {
@@ -3551,6 +3663,7 @@ mod tests {
         let active_connection = Connection {
             base_url: "https://test.example/v1".to_string(),
             api_key: "test-key".to_string(),
+            protocol: crate::protocol::ApiProtocol::OpenAi,
         };
         let hooks = HookRunner::new(&FileHooksConfig::default(), work_dir);
         SubagentEnv {
@@ -3571,7 +3684,6 @@ mod tests {
                 work_dir.to_path_buf(),
             )),
             hooks: Arc::new(hooks),
-            #[allow(clippy::arc_with_non_send_sync)]
             checkpoints: Some(Arc::new(Mutex::new(checkpoints))),
             worktrees,
         }
@@ -3609,6 +3721,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: None,
                 reasoning_content: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: Some(vec![ToolCall {
                     id: id.to_string(),
                     kind: "function".to_string(),
@@ -3618,6 +3731,7 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             },
             usage: None,
         }
@@ -3649,6 +3763,10 @@ mod tests {
         );
         assert_eq!(
             classify_tier("调整 badge 文案和 wavelet 注释", WorkflowTier::Auto),
+            WorkflowTier::Fast
+        );
+        assert_eq!(
+            classify_tier("修复 batch.rs 错别字", WorkflowTier::Auto),
             WorkflowTier::Fast
         );
 
@@ -4353,6 +4471,7 @@ output_artifact = "out.md"
                             role: "assistant".to_string(),
                             content: None,
                             reasoning_content: None,
+                            thinking_blocks: Vec::new(),
                             tool_calls: Some(vec![
                                 ToolCall {
                                     id: "r1".to_string(),
@@ -4372,6 +4491,7 @@ output_artifact = "out.md"
                                 },
                             ]),
                             tool_call_id: None,
+                            images: Vec::new(),
                         },
                         usage: None,
                     })

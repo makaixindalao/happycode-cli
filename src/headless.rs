@@ -9,10 +9,11 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::agent::AgentEvent;
+use crate::agent::{AgentEvent, ToolApprovalRequest};
 use crate::llm::SessionUsageStats;
+use crate::permission::ApprovalDecision;
 use crate::style::strip_control;
-use crate::ui::{preview_output, summarize_tool_args};
+use crate::ui::{Notice, format_notice, preview_output, summarize_tool_args};
 
 /// 无头模式输出格式（对应 `--output-format`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -32,6 +33,34 @@ pub struct HeadlessOptions {
     pub format: OutputFormat,
     pub max_turns: Option<usize>,
     pub allowed_tools: Option<HashSet<String>>,
+    pub yes: bool,
+}
+
+/// 生成非交互模式（`-p`）下工具命中 `ask` 规则被拒绝时的清晰提示
+pub fn format_headless_ask_denied(tool_name: &str, grant_key: &str, grant_pattern: &str) -> String {
+    let tool = sanitize_machine_text(tool_name);
+    let key = sanitize_machine_text(grant_key);
+    let pattern = sanitize_machine_text(grant_pattern);
+    format!(
+        "非交互模式（-p）下工具 {tool}（{key}: {pattern}）命中 ask 规则已拒绝；\
+         如需自动放行 ask 规则请传入 --yes（或 --auto-approve），或在 config.toml 的 [permission] 中配置放行规则"
+    )
+}
+
+/// 无头 `-p` 模式的工具审批回调：
+/// - `yes == true` 时放行命中 `ask` 规则的调用（`deny` 规则此前已被权限引擎硬拦截，不受影响）；
+/// - `yes == false` 时拒绝并在 stderr 打印明确提示。
+pub fn handle_headless_approval(
+    yes: bool,
+    use_color: bool,
+    req: &ToolApprovalRequest<'_>,
+) -> ApprovalDecision {
+    if yes {
+        return ApprovalDecision::AllowOnce;
+    }
+    let msg = format_headless_ask_denied(req.name, req.grant_key, req.grant_pattern);
+    eprintln!("{}", format_notice(use_color, Notice::Warn, &msg));
+    ApprovalDecision::Deny
 }
 
 /// 解析 `--allowed-tools`（支持逗号分隔与重复传入）
@@ -178,6 +207,7 @@ impl<W: Write> StreamJsonEmitter<W> {
             "work_dir": work_dir.display().to_string(),
             "max_turns": options.max_turns,
             "allowed_tools": sorted_allowed_tools(options.allowed_tools.as_ref()),
+            "yes": options.yes,
         }));
     }
 
@@ -307,6 +337,23 @@ impl<W: Write> StreamJsonEmitter<W> {
                     "session_usage": &self.usage,
                     "cache_hit_pct": cache_hit_pct(&self.usage),
                     "cache_read_write_ratio": cache_read_write_ratio(&self.usage),
+                }));
+            }
+            AgentEvent::ImagesAttached { paths } => {
+                let clean: Vec<String> = paths
+                    .iter()
+                    .map(|path| sanitize_machine_text(path))
+                    .collect();
+                self.emit_value(json!({
+                    "type": "images_attached",
+                    "paths": clean,
+                }));
+            }
+            AgentEvent::ImageSkipped { path, reason } => {
+                self.emit_value(json!({
+                    "type": "image_skipped",
+                    "path": sanitize_machine_text(path),
+                    "reason": sanitize_machine_text(reason),
                 }));
             }
             AgentEvent::AutoPruned { .. }
@@ -517,6 +564,8 @@ impl JsonAccumulator {
             AgentEvent::ReasoningDelta(_)
             | AgentEvent::SubagentStart { .. }
             | AgentEvent::SubagentStep { .. }
+            | AgentEvent::ImagesAttached { .. }
+            | AgentEvent::ImageSkipped { .. }
             | AgentEvent::AutoPruned { .. }
             | AgentEvent::AutoCompacted { .. }
             | AgentEvent::ParallelProgress { .. }
@@ -660,6 +709,7 @@ mod tests {
             format: OutputFormat::StreamJson,
             max_turns: Some(5),
             allowed_tools: Some(["read_file".to_string(), "bash".to_string()].into()),
+            yes: false,
         };
         emitter.emit_init("sess-1", "deepseek-chat", "build", Path::new("/tmp/repo"), &opts);
         emitter.on_event(AgentEvent::Thinking { step: 1 });
@@ -884,5 +934,54 @@ mod tests {
         assert_eq!(out["tools"][0]["output_preview"], json!("(已取消，未完成)"));
         assert_eq!(out["tools"][1]["name"], json!("read_file"));
         assert_eq!(out["tools"][1]["ok"], json!(false));
+    }
+
+    #[test]
+    fn headless_handles_image_events_and_auto_approve_flag() {
+        let mut emitter = StreamJsonEmitter::with_writer(Vec::<u8>::new());
+        let attached = vec!["assets/ok.png".to_string()];
+        emitter.on_event(AgentEvent::ImagesAttached { paths: &attached });
+        emitter.on_event(AgentEvent::ImageSkipped {
+            path: "assets/\x1b[31mbig.png\x1b[0m",
+            reason: "超过 5 MiB",
+        });
+        let raw = String::from_utf8(emitter.into_writer()).unwrap();
+        assert!(!raw.contains('\x1b'));
+        let events: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events[0]["type"], json!("images_attached"));
+        assert_eq!(events[0]["paths"], json!(["assets/ok.png"]));
+        assert_eq!(events[1]["type"], json!("image_skipped"));
+        assert_eq!(events[1]["path"], json!("assets/big.png"));
+        assert_eq!(events[1]["reason"], json!("超过 5 MiB"));
+
+        let mut acc = JsonAccumulator::new("sess-img", "mock", "build");
+        acc.on_event(AgentEvent::ImagesAttached { paths: &attached });
+        acc.on_event(AgentEvent::ImageSkipped {
+            path: "assets/big.png",
+            reason: "超过 5 MiB",
+        });
+
+        let req = ToolApprovalRequest {
+            name: "bash",
+            preview: "执行命令：cargo test",
+            grant_key: "bash",
+            grant_pattern: "cargo test",
+        };
+        assert_eq!(
+            handle_headless_approval(true, false, &req),
+            ApprovalDecision::AllowOnce
+        );
+        assert_eq!(
+            handle_headless_approval(false, false, &req),
+            ApprovalDecision::Deny
+        );
+        let msg = format_headless_ask_denied("bash", "bash", "\x1b[31mrm -rf\x1b[0m");
+        assert!(!msg.contains('\x1b'));
+        assert!(msg.contains("--yes"));
+        assert!(msg.contains("--auto-approve"));
+        assert!(msg.contains("ask"));
     }
 }

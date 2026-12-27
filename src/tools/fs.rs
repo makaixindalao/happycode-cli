@@ -10,12 +10,15 @@ use std::time::UNIX_EPOCH;
 
 use crate::project::sha256_hex;
 
-use super::{MAX_OUTPUT_BYTES, ToolBox, ensure_writable_target};
+use super::{ToolBox, ensure_writable_target};
 use crate::atomic_file;
 use crate::memory::MAX_MEMORY_WRITE_BYTES;
 
 /// 单次文件读取与目录列举上限
-const MAX_READ_LINES: usize = 200;
+const MAX_READ_LINES: usize = 400;
+const MAX_READ_OUTPUT_BYTES: usize = 24 * 1024;
+/// 读入内存的单文件体积硬上限（16 MiB），防止超大日志/二进制文件触发 OOM
+const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 200;
 /// `edit_file` 执行回执与审批变更预览的 Diff 行数上限
 const MAX_EDIT_DIFF_LINES: usize = 32;
@@ -47,24 +50,31 @@ struct WriteFileArgs {
     content: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub(super) struct FileDigest {
+    #[allow(dead_code)]
     mtime_nanos: Option<i128>,
     len: u64,
     sha256: String,
+}
+
+impl PartialEq for FileDigest {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.sha256 == other.sha256
+    }
 }
 
 impl FileDigest {
     fn from_metadata_and_bytes(meta: &fs::Metadata, bytes: &[u8]) -> Self {
         Self {
             mtime_nanos: file_mtime_nanos(meta),
-            len: meta.len(),
+            len: bytes.len() as u64,
             sha256: sha256_hex(bytes),
         }
     }
 }
 
-/// 线程安全的文件读取摘要跟踪器：记录 `(mtime_nanos, len, sha256)` 以拦截读后外部篡改
+/// 线程安全的文件读取摘要跟踪器：按 `(len, sha256)` 拦截读后外部内容篡改（不受 `touch`/`git` 等纯 mtime 变更影响）
 #[derive(Debug, Default)]
 pub(super) struct FileReadTracker {
     records: Mutex<HashMap<PathBuf, FileDigest>>,
@@ -124,10 +134,23 @@ fn file_mtime_nanos(meta: &fs::Metadata) -> Option<i128> {
 }
 
 fn read_file_with_digest(path: &Path) -> Result<(Vec<u8>, FileDigest)> {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let meta = file.metadata()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    if meta.len() > MAX_READ_FILE_BYTES {
+        bail!(
+            "文件体积过大（{} 字节，超过 {} MiB 上限），已拒绝整文件读入内存；请改用 grep 检索关键词，或通过 bash 使用 head/tail/sed 分段查看。",
+            meta.len(),
+            MAX_READ_FILE_BYTES / (1024 * 1024)
+        );
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_READ_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_READ_FILE_BYTES {
+        bail!(
+            "文件体积超过 {} MiB 上限，已拒绝整文件读入内存；请改用 grep 检索关键词，或通过 bash 使用 head/tail/sed 分段查看。",
+            MAX_READ_FILE_BYTES / (1024 * 1024)
+        );
+    }
     let digest = FileDigest::from_metadata_and_bytes(&meta, &bytes);
     Ok((bytes, digest))
 }
@@ -274,9 +297,11 @@ impl ToolBox {
                 (full_line, 0usize, format!("{line_no:>4} | "))
             };
             let formatted = format!("{prefix}{body}\n");
-            if out.len() + formatted.len() > MAX_OUTPUT_BYTES {
+            if out.len() + formatted.len() > MAX_READ_OUTPUT_BYTES {
                 if out.is_empty() {
-                    let body_budget = MAX_OUTPUT_BYTES.saturating_sub(prefix.len() + 1).max(1);
+                    let body_budget = MAX_READ_OUTPUT_BYTES
+                        .saturating_sub(prefix.len() + 1)
+                        .max(1);
                     let mut cut = body.floor_char_boundary(body_budget.min(body.len()));
                     if cut == 0
                         && let Some(ch) = body.chars().next()
@@ -321,7 +346,7 @@ impl ToolBox {
                 ));
             } else {
                 out.push_str(&format!(
-                    "... (已达到单次 {MAX_OUTPUT_BYTES} 字节上限，文件共 {total_lines} 行)"
+                    "... (已达到单次 {MAX_READ_OUTPUT_BYTES} 字节上限，文件共 {total_lines} 行)"
                 ));
             }
         }
@@ -456,6 +481,14 @@ impl ToolBox {
 
         let rel_path = self.display_relative(&file_path);
         if existed {
+            let meta = fs::metadata(&file_path).ok()?;
+            if meta.len() > MAX_READ_FILE_BYTES {
+                return Some(build_new_file_preview(
+                    &args.content,
+                    &rel_path,
+                    "覆盖超大文件",
+                ));
+            }
             let bytes = fs::read(&file_path).ok()?;
             match String::from_utf8(bytes) {
                 Ok(old_content) => Some(build_unified_diff(
@@ -523,17 +556,26 @@ impl ToolBox {
         let content = String::from_utf8(bytes)
             .map_err(|_| anyhow::anyhow!("无法编辑非 UTF-8 文件: {}", args.path))?;
 
-        // 跨平台换行符兼容：若原文件是 CRLF 而模型传了 LF，自动按原文件换行风格匹配并保留
-        let (needle, replacement) = if !content.contains(&args.old_string)
-            && content.contains("\r\n")
+        // 跨平台换行符兼容：
+        // 1. 原文件是 CRLF 而模型给的 old_string 是多行 LF 时，归一化 old_string 后匹配；
+        // 2. 只要原文件是 CRLF 且 new_string 含纯 LF（含单行改多行场景），同样归一化为 CRLF 保持换行风格一致。
+        let is_crlf = content.contains("\r\n");
+        let needle = if !content.contains(&args.old_string)
+            && is_crlf
             && !args.old_string.contains("\r\n")
+            && args.old_string.contains('\n')
         {
-            (
-                args.old_string.replace('\n', "\r\n"),
-                args.new_string.replace('\n', "\r\n"),
-            )
+            args.old_string.replace('\n', "\r\n")
         } else {
-            (args.old_string, args.new_string)
+            args.old_string
+        };
+        let replacement = if is_crlf
+            && !args.new_string.contains("\r\n")
+            && args.new_string.contains('\n')
+        {
+            args.new_string.replace('\n', "\r\n")
+        } else {
+            args.new_string
         };
 
         let matches: Vec<(usize, &str)> = content.match_indices(&needle).collect();
@@ -689,5 +731,43 @@ mod tests {
         let old = row("active", 1) + &row("paused", 2);
         let shown = diff(&old, &(row("paused", 1) + &row("active", 2)));
         assert_eq!((shown.matches("active").count(), shown.matches("paused").count()), (2, 2), "{shown}");
+    }
+
+    #[test]
+    fn file_digest_equality_ignores_mtime_and_detects_content_changes() {
+        let a = FileDigest {
+            mtime_nanos: Some(1_000),
+            len: 5,
+            sha256: "abc".to_string(),
+        };
+        let b = FileDigest {
+            mtime_nanos: Some(9_999),
+            len: 5,
+            sha256: "abc".to_string(),
+        };
+        let c = FileDigest {
+            mtime_nanos: Some(1_000),
+            len: 5,
+            sha256: "def".to_string(),
+        };
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn read_file_with_digest_rejects_oversized_file_before_oom() {
+        let path = std::env::temp_dir().join(format!(
+            "hac_fs_oversized_{}.bin",
+            std::process::id()
+        ));
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_READ_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = read_file_with_digest(&path).unwrap_err().to_string();
+        assert!(err.contains("16 MiB"), "{err}");
+        assert!(err.contains("grep"), "{err}");
+
+        let _ = fs::remove_file(&path);
     }
 }

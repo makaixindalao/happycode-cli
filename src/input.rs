@@ -33,6 +33,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::composer::Draft;
 use crate::menu::{MENU_MAX_ROWS, SharedMenu, window_range};
 use crate::permission::AgentMode;
+use crate::project::{is_inside_git_dir, is_secret_file};
 use crate::status::{StatusInfo, render_status, rule};
 use crate::style::{ACCENT_STRONG, MUTED, PROMPT, STRONG, WARNING, fit, pad, paint};
 
@@ -104,9 +105,10 @@ impl InputBox {
             KeyEvent::ctrl('C'),
             EventHandler::Conditional(Box::new(exit_guard.clone())),
         );
-        // Ctrl+J 与 Alt+Enter（含发送 ESC LF 的终端）插入换行而不提交，且不误标为已提交
+        // Ctrl+J、Shift+Enter 与 Alt+Enter（含发送 ESC LF 的终端）插入换行而不提交，且不误标为已提交
         for key in [
             KeyEvent::ctrl('J'),
+            KeyEvent(KeyCode::Enter, Modifiers::SHIFT),
             KeyEvent(KeyCode::Enter, Modifiers::ALT),
             KeyEvent(KeyCode::Char('J'), Modifiers::CTRL | Modifiers::ALT),
         ] {
@@ -642,7 +644,7 @@ impl FileIndex {
         let mut files = Vec::new();
         let mut walker = WalkBuilder::new(&self.root);
         walker
-            .hidden(true)
+            .hidden(false)
             .git_ignore(true)
             .require_git(false)
             .follow_links(false)
@@ -699,43 +701,13 @@ impl FileIndex {
     }
 }
 
-fn is_inside_git_dir(path: &Path, base: &Path) -> bool {
-    path.strip_prefix(base)
-        .unwrap_or(path)
-        .components()
-        .any(|c| c.as_os_str() == ".git")
-}
-
-/// 跳过包含密钥或凭据的文件，防止误把敏感文件引用进对话上下文
-fn is_secret_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "config.toml"
-            | ".env"
-            | ".npmrc"
-            | ".pypirc"
-            | ".netrc"
-            | "credentials.json"
-            | "secrets.toml"
-            | "secrets.json"
-            | "secrets.yaml"
-            | "secrets.yml"
-            | "id_rsa"
-            | "id_ed25519"
-            | "id_ecdsa"
-            | "id_dsa"
-    ) || (lower.starts_with(".env.") && !lower.ends_with(".example"))
-    {
-        return true;
+/// 格式化 `@path` 自动补全输出：路径包含空白字符时用双引号包裹，与图片引用解析兼容
+fn format_at_completion(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        format!("@\"{path}\" ")
+    } else {
+        format!("@{path} ")
     }
-    matches!(
-        Path::new(&lower).extension().and_then(|e| e.to_str()),
-        Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore")
-    )
 }
 
 /// 计算相对路径对查询词的模糊子序列/路径段匹配分，不匹配返回 `None`
@@ -1642,7 +1614,7 @@ impl Completer for InputHelper {
         if !cmd_open {
             let file_menu = self.file_menu.lock();
             if let Some((at_start, path)) = file_menu.current(line, pos) {
-                return Ok((at_start, vec![format!("@{path} ")]));
+                return Ok((at_start, vec![format_at_completion(path)]));
             }
         }
         if pos == line.len() && ends_with_continuation(line) {
@@ -2305,11 +2277,16 @@ mod tests {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(dir.join("target")).unwrap();
         fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join(".github")).unwrap();
+        fs::create_dir_all(dir.join(".happycode/plans")).unwrap();
         fs::create_dir_all(dir.join("keys")).unwrap();
 
         fs::write(dir.join("src/agent.rs"), "").unwrap();
         fs::write(dir.join("src/agents.rs"), "").unwrap();
         fs::write(dir.join("src/input.rs"), "").unwrap();
+        fs::write(dir.join(".github/ci.yml"), "name: ci\n").unwrap();
+        fs::write(dir.join(".happycode/plans/plan.md"), "# plan\n").unwrap();
+        fs::write(dir.join(".happycode/config.toml"), "model = 'x'\n").unwrap();
         fs::write(dir.join("target/debug.rs"), "").unwrap();
         fs::write(dir.join("run.log"), "").unwrap();
         fs::write(dir.join(".git/config"), "").unwrap();
@@ -2323,7 +2300,14 @@ mod tests {
         let mut index = FileIndex::new(&dir);
         assert_eq!(
             index.files(),
-            &["src/agent.rs", "src/agents.rs", "src/input.rs"]
+            &[
+                ".github/ci.yml",
+                ".gitignore",
+                ".happycode/plans/plan.md",
+                "src/agent.rs",
+                "src/agents.rs",
+                "src/input.rs",
+            ]
         );
 
         // 新增文件在 refresh 后进入索引
@@ -3028,5 +3012,38 @@ mod tests {
         }
         use SelectorKey::{Confirm, Next, Prev};
         assert_eq!(keys, [Next, Prev, Next, Next, Next, Prev, Confirm]);
+    }
+
+    #[test]
+    fn at_path_completion_quotes_whitespace_paths_for_image_refs() {
+        assert_eq!(format_at_completion("src/agent.rs"), "@src/agent.rs ");
+        assert_eq!(
+            format_at_completion("assets/my shot.png"),
+            "@\"assets/my shot.png\" "
+        );
+
+        let dir = make_temp_dir("at_whitespace");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("assets/my shot.png"), "").unwrap();
+
+        let mut helper = helper(ExitGuard::default(), menu_with(10));
+        helper.file_index = SharedFileIndex::from_index(FileIndex::new(&dir));
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+
+        let line = "检查 @myshot";
+        let hint = helper.hint(line, line.len(), &ctx).unwrap().0;
+        assert!(hint.contains("❯ @assets/my shot.png"), "{hint}");
+        let (start, items) = helper.complete(line, line.len(), &ctx).unwrap();
+        assert_eq!(start, 7);
+        assert_eq!(items, ["@\"assets/my shot.png\" "]);
+
+        let prompt = format!("检查 {}布局", items[0]);
+        assert_eq!(
+            crate::protocol::extract_image_at_refs(&prompt),
+            vec!["assets/my shot.png"]
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

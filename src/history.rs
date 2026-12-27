@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::compact::{self, CompactionPlan, CompactionResult, PruneStats};
-use crate::llm::Message;
+use crate::protocol::{ImageAttachment, Message};
 use crate::session::{ArchivedPaste, CompactionRecord, SessionEntry, SessionStore, now_unix_secs};
 
 /// 恢复会话时，补给没有结果的工具调用
@@ -92,15 +92,26 @@ impl History {
 
     /// 加入一条待答复的用户内容
     pub fn ask(&mut self, content: String, paste: Option<PathBuf>) {
+        self.ask_with_images(content, Vec::new(), paste);
+    }
+
+    /// 加入一条可附带本地图片附件的待答复用户内容
+    pub fn ask_with_images(
+        &mut self,
+        content: String,
+        images: Vec<ImageAttachment>,
+        paste: Option<PathBuf>,
+    ) {
         if let Some(path) = paste {
             self.pastes.insert(self.messages.len(), path);
         }
-        self.messages.push(Message::user(content));
+        self.messages.push(Message::user_with_images(content, images));
     }
 
-    /// 提交一步，待答复的内容随之成为定局
+    /// 提交一步，待答复的内容随之成为定局；落盘前将新定局消息的图片附件外置归档并剥离内联 Base64
     pub fn commit(&mut self, step: Vec<Message>) {
         self.messages.extend(step);
+        archive_message_images(self.store.as_ref(), &mut self.messages[self.settled..]);
         let settled = &self.messages[self.settled..];
         self.unsaved
             .extend(settled.iter().map(SessionEntry::message));
@@ -192,9 +203,10 @@ impl History {
             .copied()
             .chain(cut..self.messages.len())
             .collect();
-        let kept_messages: Vec<Message> =
+        let mut kept_messages: Vec<Message> =
             kept.iter().map(|&at| self.messages[at].clone()).collect();
         let kept_settled = plan.carried.len() + self.settled.saturating_sub(cut);
+        archive_message_images(self.store.as_ref(), &mut kept_messages[..kept_settled]);
         self.unsaved
             .push(SessionEntry::Compaction(Box::new(CompactionRecord {
                 summary_message: result.summary_message.clone(),
@@ -252,6 +264,37 @@ impl History {
             .map(SessionStore::structural_version)
             .transpose()
     }
+
+    /// 尚未落盘的结构变更记录条数（`Compaction` + `Rewind`），用于与磁盘 `structural_version` 对齐逻辑版本
+    pub fn unsaved_structural_count(&self) -> u64 {
+        self.unsaved
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    SessionEntry::Compaction(_) | SessionEntry::Rewind { .. }
+                )
+            })
+            .count() as u64
+    }
+
+    #[cfg(test)]
+    pub fn fail_writes(&mut self, fail: bool) {
+        if let Some(store) = &mut self.store {
+            store.fail_writes(fail);
+        }
+    }
+}
+
+fn archive_message_images(store: Option<&SessionStore>, messages: &mut [Message]) {
+    let Some(store) = store else {
+        return;
+    };
+    for msg in messages {
+        if !msg.images.is_empty() {
+            store.archive_images(&mut msg.images);
+        }
+    }
 }
 
 /// 让每个工具调用都有且只有一个结果，否则接口会拒绝整段历史。
@@ -284,7 +327,7 @@ fn close_open_calls(messages: Vec<Message>) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{FunctionCall, ToolCall};
+    use crate::protocol::{FunctionCall, ToolCall, encode_base64};
     use std::fs;
     use std::path::Path;
 
@@ -450,5 +493,63 @@ mod tests {
         ];
         let expected = ["问", "calls", "b", "a lost", "又问", "calls", "c lost"];
         assert_eq!(outline(&close_open_calls(broken)), expected);
+    }
+
+    #[test]
+    fn commit_and_compaction_archive_images_without_inlining_base64_in_jsonl() {
+        let saved = Saved::new("images_archive");
+        let mut history = saved.create();
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9];
+        let b64 = encode_base64(&png);
+
+        history.ask_with_images(
+            "请看图".into(),
+            vec![ImageAttachment {
+                media_type: "image/png".into(),
+                data_base64: b64.clone(),
+                source_path: Some("ui.png".into()),
+                stored_path: None,
+            }],
+            None,
+        );
+        history.commit(vec![Message::assistant("已查看图片")]);
+
+        // 内存与磁盘均已外置归档并剥离内联 base64
+        let committed_img = &history.messages()[1].images[0];
+        assert!(committed_img.data_base64.is_empty());
+        let stored = committed_img.stored_path.as_ref().expect("应存在 stored_path");
+        assert_eq!(fs::read(stored).unwrap(), png);
+
+        let jsonl_path = saved.0.join("s.jsonl");
+        let raw_after_commit = fs::read_to_string(&jsonl_path).unwrap();
+        assert!(!raw_after_commit.contains(&b64));
+
+        // 模拟压缩保留带遗留内联 base64 的历史消息，CompactionRecord 同样剥离 base64
+        history.messages[1].images[0].data_base64 = b64.clone();
+        history.messages[1].images[0].stored_path = None;
+        history.ask("第一轮".into(), None);
+        history.commit(vec![Message::assistant("第一轮回复".repeat(80))]);
+        history.ask("第二轮".into(), None);
+        history.commit(vec![Message::assistant("第二轮回复")]);
+
+        let plan = compact::prepare_compaction(
+            history.compactable(),
+            0,
+            true,
+            None,
+            history.pastes(),
+        )
+        .unwrap();
+        let mut kept_plan = plan;
+        kept_plan.cut_index = 1;
+        kept_plan.carried.clear();
+        let res = compact::finalize_compaction(history.messages(), &kept_plan, "摘要");
+        history.replace_with_summary(&kept_plan, &res);
+
+        let raw_after_compact = fs::read_to_string(&jsonl_path).unwrap();
+        assert!(
+            !raw_after_compact.contains(&b64),
+            "CompactionRecord 落盘前必须剥离 kept_messages 中的 base64"
+        );
     }
 }

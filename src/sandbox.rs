@@ -38,12 +38,38 @@ const SENSITIVE_HOME_PATHS: &[&str] = &[
     ".gnupg",
     ".kube",
     ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
     ".config/gh",
+    ".config/git/credentials",
+    ".config/gcloud",
+    ".azure",
+    ".git-credentials",
+    ".codex/auth.json",
+    ".claude/.credentials.json",
     ".docker/config.json",
     ".happycode/config.toml",
     ".happycode/trusted",
     ".happycode/trust.json",
 ];
+
+/// `WorkspaceWrite` 模式下默认放行写入的极窄本地编译/锁中间缓存子目录（相对 `$HOME`）。
+/// 严禁放行全局包/源码/钩子缓存目录（如 `.cache`、`.cargo/registry`、`.npm`、`go/pkg/mod` 等），
+/// 杜绝跨项目供应链投毒；其余路径需由用户通过 `extra_writable` 显式授权。
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+const DEV_CACHE_HOME_PATHS: &[&str] = &[
+    ".cache/go-build",
+    "Library/Caches/go-build",
+    ".cargo/.package-cache",
+    ".cargo/.package-cache-mutate",
+    ".rustup/tmp",
+];
+
+/// 工作区内必须保持只读的 Git 元数据路径（防止通过改写钩子或配置逃逸沙箱）
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+const WORKSPACE_READONLY_GIT_PATHS: &[&str] = &[".git/hooks", ".git/config"];
 
 /// 单次命令执行对应的沙箱策略
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,15 +512,17 @@ fn build_sbpl_profile(policy: &SandboxPolicy) -> Result<String> {
 /// 1. 默认放行基础系统能力 `(allow default)`
 /// 2. 全面禁止文件写入 `(deny file-write*)`
 /// 3. 始终放行 `/dev/null` 写入（`file-write-data`）
-/// 4. `WorkspaceWrite` 放行规范化与原始软链接变体的 `work_dir`、`/tmp`、`/private/tmp`、`$TMPDIR`、`memory_write_dir`、`extra_writable`
-/// 5. `ReadOnly` 或 `!allow_network` 时禁止网络 `(deny network*)`
-/// 6. 最后追加敏感凭据 `(deny file-read* file-write* ...)`，确保即使 `work_dir` / `extra_writable` 覆盖 `$HOME` 也无法绕过
+/// 4. `WorkspaceWrite` 放行规范化与原始软链接变体的 `work_dir`、`/tmp`、`/private/tmp`、`$TMPDIR`、极窄构建缓存、`memory_write_dir`、`extra_writable`
+/// 5. `ReadOnly` 或 `!allow_network` 时禁止网络 `(deny network*)`；`WorkspaceWrite` 仅放行 `localhost:*` TCP 回环与严格限定在 `<work_dir>` 内的 Unix socket
+/// 6. 最后追加 `$HOME` 敏感凭据与工作区 `.env`/`.happycode/config.toml` 的 `(deny file-read* file-write* ...)`，
+///    以及 `<work_dir>/.git/hooks` / `<work_dir>/.git/config` 的 `(deny file-write* ...)`，确保即使 `work_dir` / `extra_writable` 覆盖也无法绕过
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn build_sbpl_profile_with_env(
     policy: &SandboxPolicy,
     home: Option<&Path>,
     tmpdir: Option<&Path>,
 ) -> Result<String> {
+    let resolved = resolve_policy_paths(policy);
     let mut lines = vec![
         "(version 1)".to_string(),
         "(allow default)".to_string(),
@@ -505,7 +533,6 @@ fn build_sbpl_profile_with_env(
     if policy.mode == SandboxMode::WorkspaceWrite {
         let mut writable = Vec::new();
         let mut seen = BTreeSet::new();
-        let resolved = resolve_policy_paths(policy);
 
         push_path_variants(&resolved.work_dir, &mut writable, &mut seen)?;
 
@@ -517,6 +544,14 @@ fn build_sbpl_profile_with_env(
             let abs_tmp = resolve_absolute_path(tmp, None);
             if abs_tmp != Path::new("/") {
                 push_path_variants(&abs_tmp, &mut writable, &mut seen)?;
+            }
+        }
+
+        if let Some(home_dir) = home {
+            let abs_home = resolve_absolute_path(home_dir, None);
+            for rel in DEV_CACHE_HOME_PATHS {
+                let cache_path = abs_home.join(rel);
+                push_path_variants(&cache_path, &mut writable, &mut seen)?;
             }
         }
 
@@ -540,26 +575,73 @@ fn build_sbpl_profile_with_env(
 
     if policy.needs_unshare_net() {
         lines.push("(deny network*)".to_string());
+        // WorkspaceWrite 禁外网时仅放行本机 TCP 回环（localhost:*）及严格限定在工作区内的 Unix 套接字，
+        // 严禁无路径放行 unix-socket（防止直连 /var/run/docker.sock、/var/run/mDNSResponder、$SSH_AUTH_SOCK）；
+        // ReadOnly 保持全禁。
+        if policy.mode == SandboxMode::WorkspaceWrite {
+            lines.push("(allow network-bind (local ip \"localhost:*\"))".to_string());
+            lines.push("(allow network-inbound (local ip \"localhost:*\"))".to_string());
+            lines.push("(allow network-outbound (remote ip \"localhost:*\"))".to_string());
+            let mut ws_unix = Vec::new();
+            let mut ws_seen = BTreeSet::new();
+            push_path_variants(&resolved.work_dir, &mut ws_unix, &mut ws_seen)?;
+            ws_unix.retain(|p| p != "/");
+            if !ws_unix.is_empty() {
+                for (op, scope) in [
+                    ("network-bind", "local"),
+                    ("network-inbound", "local"),
+                    ("network-outbound", "remote"),
+                ] {
+                    let mut clause = format!("(allow {op}");
+                    for path in &ws_unix {
+                        clause.push_str(&format!(
+                            " ({scope} unix-socket (subpath \"{}\"))",
+                            escape_sbpl_string(path)
+                        ));
+                    }
+                    clause.push(')');
+                    lines.push(clause);
+                }
+            }
+        }
     }
 
+    // 敏感凭据（$HOME 凭据 + 工作区内 .env / .happycode/config.toml）读写拒绝规则始终排在最后
+    let mut denied_rw = Vec::new();
+    let mut seen_rw = BTreeSet::new();
     if let Some(home_dir) = home {
-        let mut denied = Vec::new();
-        let mut seen = BTreeSet::new();
         let abs_home = resolve_absolute_path(home_dir, None);
-
         for rel in SENSITIVE_HOME_PATHS {
             let target = abs_home.join(rel);
-            push_path_variants(&target, &mut denied, &mut seen)?;
+            push_path_variants(&target, &mut denied_rw, &mut seen_rw)?;
         }
+    }
+    for ws_secret in collect_workspace_secret_paths(&resolved.work_dir) {
+        push_path_variants(&ws_secret, &mut denied_rw, &mut seen_rw)?;
+    }
+    if !denied_rw.is_empty() {
+        let mut clause = String::from("(deny file-read* file-write*");
+        for path in denied_rw {
+            clause.push_str(&format!(" (subpath \"{}\")", escape_sbpl_string(&path)));
+        }
+        clause.push(')');
+        lines.push(clause);
+    }
 
-        if !denied.is_empty() {
-            let mut clause = String::from("(deny file-read* file-write*");
-            for path in denied {
-                clause.push_str(&format!(" (subpath \"{}\")", escape_sbpl_string(&path)));
-            }
-            clause.push(')');
-            lines.push(clause);
+    // 工作区内 .git/hooks 与 .git/config 禁止写入（保留只读以便 git status/diff 正常运行）
+    let mut denied_git_write = Vec::new();
+    let mut seen_git = BTreeSet::new();
+    for rel in WORKSPACE_READONLY_GIT_PATHS {
+        let target = resolved.work_dir.join(rel);
+        push_path_variants(&target, &mut denied_git_write, &mut seen_git)?;
+    }
+    if !denied_git_write.is_empty() {
+        let mut clause = String::from("(deny file-write*");
+        for path in denied_git_write {
+            clause.push_str(&format!(" (subpath \"{}\")", escape_sbpl_string(&path)));
         }
+        clause.push(')');
+        lines.push(clause);
     }
 
     Ok(lines.join("\n"))
@@ -595,7 +677,7 @@ fn build_bwrap_args(
                 resolved.work_dir.display()
             );
         }
-        bind_targets.push(resolved.work_dir);
+        bind_targets.push(resolved.work_dir.clone());
 
         let fixed_tmp = PathBuf::from("/tmp");
         if fixed_tmp.exists() {
@@ -609,6 +691,16 @@ fn build_bwrap_args(
                     bind_targets.push(abs_tmp);
                 } else {
                     tracing::warn!(path = %abs_tmp.display(), "TMPDIR 不存在，跳过 bwrap 可写绑定");
+                }
+            }
+        }
+
+        if let Some(home_dir) = home {
+            let abs_home = resolve_absolute_path(home_dir, None);
+            for rel in DEV_CACHE_HOME_PATHS {
+                let cache_path = abs_home.join(rel);
+                if cache_path.exists() {
+                    bind_targets.push(cache_path);
                 }
             }
         }
@@ -637,31 +729,58 @@ fn build_bwrap_args(
         }
     }
 
-    // 敏感凭据遮蔽放在所有 `--bind` 之后，避免 `work_dir` / `extra_writable` 覆盖 `$HOME` 时绕过
+    // 敏感凭据与工作区受保护路径遮蔽放在所有 `--bind` 之后，避免 `work_dir` / `extra_writable` 覆盖时绕过
+    let mut seen_masks = BTreeSet::new();
+    let mut mask_targets = Vec::new();
     if let Some(home_dir) = home {
         let abs_home = resolve_absolute_path(home_dir, None);
-        let mut seen_masks = BTreeSet::new();
         for rel in SENSITIVE_HOME_PATHS {
-            let target = abs_home.join(rel);
+            mask_targets.push(abs_home.join(rel));
+        }
+    }
+    mask_targets.extend(collect_workspace_secret_paths(&resolved.work_dir));
+
+    for target in mask_targets {
+        let mut variants = Vec::new();
+        let mut local_seen = BTreeSet::new();
+        push_path_variants(&target, &mut variants, &mut local_seen)?;
+        for variant in variants {
+            let p = Path::new(&variant);
+            if !seen_masks.insert(variant.clone()) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(p) {
+                if meta.is_dir() {
+                    args.push("--tmpfs".into());
+                    args.push(variant.clone().into());
+                    args.push("--remount-ro".into());
+                    args.push(variant.into());
+                } else {
+                    args.push("--ro-bind".into());
+                    args.push("/dev/null".into());
+                    args.push(variant.into());
+                }
+            }
+        }
+    }
+
+    // WorkspaceWrite 下将工作区内已存在的 .git/hooks 与 .git/config 只读绑定自身（保留可读但禁止篡改）
+    if policy.mode == SandboxMode::WorkspaceWrite {
+        let mut seen_ro_git = BTreeSet::new();
+        for rel in WORKSPACE_READONLY_GIT_PATHS {
+            let target = resolved.work_dir.join(rel);
             let mut variants = Vec::new();
             let mut local_seen = BTreeSet::new();
             push_path_variants(&target, &mut variants, &mut local_seen)?;
             for variant in variants {
                 let p = Path::new(&variant);
-                if !seen_masks.insert(variant.clone()) {
+                if !seen_ro_git.insert(variant.clone()) {
                     continue;
                 }
-                if let Ok(meta) = std::fs::metadata(p) {
-                    if meta.is_dir() {
-                        args.push("--tmpfs".into());
-                        args.push(variant.clone().into());
-                        args.push("--remount-ro".into());
-                        args.push(variant.into());
-                    } else {
-                        args.push("--ro-bind".into());
-                        args.push("/dev/null".into());
-                        args.push(variant.into());
-                    }
+                if p.exists() {
+                    args.push("--ro-bind".into());
+                    args.push(variant.clone().into());
+                    args.push(variant.into());
                 }
             }
         }
@@ -673,6 +792,46 @@ fn build_bwrap_args(
     args.push(command.into());
 
     Ok(args)
+}
+
+/// 收集工作区内需要禁止子进程读写的敏感文件路径：
+/// 始终包含 `<work_dir>/.env` 与 `<work_dir>/.happycode/config.toml`，
+/// 并补充工作区根目录已存在的非模板 `.env.*`（及 `.envrc` / 大小写变体 `.ENV`）。
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn collect_workspace_secret_paths(work_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![
+        work_dir.join(".env"),
+        work_dir.join(".happycode/config.toml"),
+    ];
+    if let Ok(entries) = std::fs::read_dir(work_dir) {
+        let mut discovered = Vec::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if let Some(name) = file_name.to_str()
+                && is_workspace_env_secret_name(name)
+            {
+                let path = entry.path();
+                if path != paths[0] {
+                    discovered.push(path);
+                }
+            }
+        }
+        discovered.sort();
+        paths.extend(discovered);
+    }
+    paths
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn is_workspace_env_secret_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || lower == ".envrc" {
+        return true;
+    }
+    lower.starts_with(".env.")
+        && !(lower.ends_with(".example")
+            || lower.ends_with(".sample")
+            || lower.ends_with(".template"))
 }
 
 #[cfg(unix)]
@@ -1131,17 +1290,37 @@ mod tests {
         let deny_cred_pos = profile
             .find("(deny file-read* file-write*")
             .expect("应包含敏感凭据读写拒绝规则");
+        let deny_git_pos = profile
+            .rfind("(deny file-write*")
+            .expect("应包含工作区 .git 写保护规则");
         assert!(
             deny_cred_pos > allow_pos,
             "敏感凭据拒绝规则必须位于可写放行规则之后"
+        );
+        assert!(
+            deny_git_pos > allow_pos,
+            "工作区 .git 写拒绝规则必须位于可写放行规则之后"
         );
         assert!(profile.contains("(subpath \"/tmp/ws\")"));
         assert!(profile.contains("(subpath \"/tmp\")"));
         assert!(profile.contains("(subpath \"/private/tmp\")"));
         assert!(profile.contains("(subpath \"/Users/test/.happycode/memory\")"));
+        assert!(profile.contains("(subpath \"/Users/test/.cache/go-build\")"));
+        assert!(!profile.contains("(subpath \"/Users/test/.cache\")"));
+        assert!(!profile.contains("(subpath \"/Users/test/.cargo/registry\")"));
+        assert!(!profile.contains("(subpath \"/Users/test/.npm\")"));
         // TMPDIR 为 "/" 时不得放大成整盘可写
         assert!(!profile.contains("(subpath \"/\")"));
         assert!(profile.contains("(deny network*)"));
+        // 严禁全局无路径限制的 unix-socket 放行，仅限定在工作区子路径内
+        assert!(!profile.contains("(local unix-socket)"));
+        assert!(!profile.contains("(remote unix-socket)"));
+        assert!(profile.contains("(local unix-socket (subpath \"/tmp/ws\"))"));
+        assert!(profile.contains("(remote unix-socket (subpath \"/tmp/ws\"))"));
+        assert!(profile.contains("(subpath \"/tmp/ws/.env\")"));
+        assert!(profile.contains("(subpath \"/tmp/ws/.happycode/config.toml\")"));
+        assert!(profile.contains("(subpath \"/tmp/ws/.git/hooks\")"));
+        assert!(profile.contains("(subpath \"/tmp/ws/.git/config\")"));
         for rel in SENSITIVE_HOME_PATHS {
             let expected = format!("(subpath \"/Users/test/{rel}\")");
             assert!(profile.contains(&expected), "缺少敏感路径规则: {expected}");
@@ -1156,7 +1335,7 @@ mod tests {
             build_sbpl_profile_with_env(&net_policy, Some(Path::new("/Users/test")), None).unwrap();
         assert!(!net_profile.contains("(deny network*)"));
 
-        // ReadOnly 仅允许 /dev/null 写入且即使 allow_network = true 也禁网
+        // ReadOnly 仅允许 /dev/null 写入且即使 allow_network = true 也禁网（含回环与 unix-socket）
         let ro_policy = SandboxPolicy {
             mode: SandboxMode::ReadOnly,
             allow_network: true,
@@ -1167,7 +1346,10 @@ mod tests {
         assert!(!ro_profile.contains("(allow file-write*"));
         assert!(ro_profile.contains("(allow file-write-data (literal \"/dev/null\"))"));
         assert!(ro_profile.contains("(deny network*)"));
+        assert!(!ro_profile.contains("localhost:*"));
+        assert!(!ro_profile.contains("unix-socket"));
         assert!(ro_profile.contains("(deny file-read* file-write*"));
+        assert!(ro_profile.contains("(subpath \"/tmp/ws/.env\")"));
     }
 
     #[test]
@@ -1177,7 +1359,13 @@ mod tests {
         let mem = root.path().join("mem");
         let extra = root.path().join("extra");
         let fake_home = root.path().join("home");
-        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(work.join(".happycode")).unwrap();
+        std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
+        std::fs::write(work.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(work.join(".env.local"), "LOCAL=2\n").unwrap();
+        std::fs::write(work.join(".env.example"), "EXAMPLE=0\n").unwrap();
+        std::fs::write(work.join(".happycode/config.toml"), "api_key = \"k\"\n").unwrap();
+        std::fs::write(work.join(".git/config"), "[core]\n").unwrap();
         std::fs::create_dir_all(&mem).unwrap();
         std::fs::create_dir_all(&extra).unwrap();
         std::fs::create_dir_all(fake_home.join(".ssh")).unwrap();
@@ -1214,6 +1402,15 @@ mod tests {
 
         let ssh_str = fake_home.join(".ssh").to_string_lossy().into_owned();
         let netrc_str = fake_home.join(".netrc").to_string_lossy().into_owned();
+        let ws_env_str = work.join(".env").to_string_lossy().into_owned();
+        let ws_env_local_str = work.join(".env.local").to_string_lossy().into_owned();
+        let ws_env_example_str = work.join(".env.example").to_string_lossy().into_owned();
+        let ws_cfg_str = work
+            .join(".happycode/config.toml")
+            .to_string_lossy()
+            .into_owned();
+        let ws_git_hooks_str = work.join(".git/hooks").to_string_lossy().into_owned();
+        let ws_git_cfg_str = work.join(".git/config").to_string_lossy().into_owned();
         let last_bind_idx = args.iter().rposition(|a| a == "--bind").unwrap();
         let ssh_mask_idx = args
             .windows(4)
@@ -1223,10 +1420,41 @@ mod tests {
             .windows(3)
             .position(|w| w == ["--ro-bind", "/dev/null", &netrc_str])
             .expect("应对存在的 .netrc 文件施加 /dev/null 遮蔽");
+        let ws_env_mask_idx = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", "/dev/null", &ws_env_str])
+            .expect("应对工作区 .env 施加 /dev/null 遮蔽");
+        let ws_env_local_mask_idx = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", "/dev/null", &ws_env_local_str])
+            .expect("应对工作区非模板 .env.local 施加 /dev/null 遮蔽");
+        let ws_cfg_mask_idx = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", "/dev/null", &ws_cfg_str])
+            .expect("应对工作区 .happycode/config.toml 施加 /dev/null 遮蔽");
+        let ws_git_hooks_ro_idx = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", &ws_git_hooks_str, &ws_git_hooks_str])
+            .expect("应对工作区 .git/hooks 施加只读自绑定");
+        let ws_git_cfg_ro_idx = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", &ws_git_cfg_str, &ws_git_cfg_str])
+            .expect("应对工作区 .git/config 施加只读自绑定");
         assert!(ssh_mask_idx > last_bind_idx);
         assert!(netrc_mask_idx > last_bind_idx);
+        assert!(ws_env_mask_idx > last_bind_idx);
+        assert!(ws_env_local_mask_idx > last_bind_idx);
+        assert!(ws_cfg_mask_idx > last_bind_idx);
+        assert!(ws_git_hooks_ro_idx > last_bind_idx);
+        assert!(ws_git_cfg_ro_idx > last_bind_idx);
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &ws_env_example_str]),
+            "模板文件 .env.example 不应被遮蔽"
+        );
 
-        // ReadOnly 不绑定任何可写目录且始终禁用网络
+        // ReadOnly 不绑定任何可写目录，仍遮蔽工作区敏感文件且始终禁用网络
         let ro_policy = SandboxPolicy {
             mode: SandboxMode::ReadOnly,
             allow_network: true,
@@ -1241,6 +1469,11 @@ mod tests {
         assert!(ro_args.contains(&"--unshare-pid".to_string()));
         assert!(ro_args.contains(&"--new-session".to_string()));
         assert!(ro_args.contains(&"--unshare-net".to_string()));
+        assert!(
+            ro_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", &ws_env_str])
+        );
 
         // 探测参数必须与正式执行路径复用同一公共参数集和 Shell
         let probe_net_off: Vec<String> = build_bwrap_probe_args(true)
@@ -1518,15 +1751,22 @@ mod tests {
         std::fs::create_dir_all(&mem).unwrap();
         std::fs::create_dir_all(&extra).unwrap();
 
+        let is_sensitive_dir = |rel: &str| {
+            matches!(
+                rel,
+                ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".kube"
+                    | ".config/gh"
+                    | ".config/gcloud"
+                    | ".azure"
+                    | ".happycode/trusted"
+            )
+        };
         for rel in SENSITIVE_HOME_PATHS {
             let p = fake_home.join(rel);
-            if *rel == ".ssh"
-                || *rel == ".aws"
-                || *rel == ".gnupg"
-                || *rel == ".kube"
-                || *rel == ".config/gh"
-                || *rel == ".happycode/trusted"
-            {
+            if is_sensitive_dir(rel) {
                 std::fs::create_dir_all(&p).unwrap();
                 std::fs::write(p.join("secret"), "TOP_SECRET").unwrap();
             } else {
@@ -1536,7 +1776,14 @@ mod tests {
                 std::fs::write(&p, "TOP_SECRET").unwrap();
             }
         }
+        std::fs::create_dir_all(work.join(".happycode")).unwrap();
+        std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
         std::fs::write(work.join("hello.txt"), "hello-ws").unwrap();
+        std::fs::write(work.join(".env"), "WS_SECRET=topsecret\n").unwrap();
+        std::fs::write(work.join(".env.local"), "WS_LOCAL=topsecret\n").unwrap();
+        std::fs::write(work.join(".env.example"), "WS_EXAMPLE=public\n").unwrap();
+        std::fs::write(work.join(".happycode/config.toml"), "api_key = \"topsecret\"\n").unwrap();
+        std::fs::write(work.join(".git/config"), "[core]\n").unwrap();
         std::os::unix::fs::symlink(fake_home.join(".ssh/secret"), work.join("ssh_link")).unwrap();
 
         let policy = SandboxPolicy {
@@ -1582,11 +1829,10 @@ mod tests {
 
         // 3) 所有敏感凭据路径读写（含经工作区软链接读取）均必须被拒绝
         for rel in SENSITIVE_HOME_PATHS {
-            let target = match *rel {
-                ".ssh" | ".aws" | ".gnupg" | ".kube" | ".config/gh" | ".happycode/trusted" => {
-                    fake_home.join(rel).join("secret")
-                }
-                _ => fake_home.join(rel),
+            let target = if is_sensitive_dir(rel) {
+                fake_home.join(rel).join("secret")
+            } else {
+                fake_home.join(rel)
             };
             let quoted = sh_quote(&target.to_string_lossy());
             let read_res = run_sbpl(&profile, &format!("cat {quoted}")).await;
@@ -1605,6 +1851,56 @@ mod tests {
         .await;
         assert!(!link_res.status.success(), "经工作区软链接读取 .ssh 必须被拒绝");
 
+        // 3b) 工作区内敏感文件 (.env / .env.local / .happycode/config.toml) 不可读不可写，
+        //     模板 .env.example 仍可读；.git/hooks 与 .git/config 不可写但 .git/config 可读
+        for ws_rel in [".env", ".env.local", ".happycode/config.toml"] {
+            let quoted = sh_quote(&work.join(ws_rel).to_string_lossy());
+            let r = run_sbpl(&profile, &format!("cat {quoted}")).await;
+            assert!(!r.status.success(), "工作区敏感文件不可读: {ws_rel}");
+            assert!(!String::from_utf8_lossy(&r.stdout).contains("topsecret"));
+            let w = run_sbpl(&profile, &format!("echo bad > {quoted}")).await;
+            assert!(!w.status.success(), "工作区敏感文件不可写: {ws_rel}");
+        }
+        let env_example_read = run_sbpl(
+            &profile,
+            &format!("cat {}", sh_quote(&work.join(".env.example").to_string_lossy())),
+        )
+        .await;
+        assert!(
+            env_example_read.status.success()
+                && String::from_utf8_lossy(&env_example_read.stdout).contains("WS_EXAMPLE"),
+            "工作区模板 .env.example 应可读"
+        );
+        let git_hook_write = run_sbpl(
+            &profile,
+            &format!(
+                "echo evil > {}",
+                sh_quote(&work.join(".git/hooks/pre-commit").to_string_lossy())
+            ),
+        )
+        .await;
+        assert!(!git_hook_write.status.success(), "工作区 .git/hooks 必须不可写");
+        assert!(!work.join(".git/hooks/pre-commit").exists());
+        let git_cfg_write = run_sbpl(
+            &profile,
+            &format!(
+                "echo evil >> {}",
+                sh_quote(&work.join(".git/config").to_string_lossy())
+            ),
+        )
+        .await;
+        assert!(!git_cfg_write.status.success(), "工作区 .git/config 必须不可写");
+        let git_cfg_read = run_sbpl(
+            &profile,
+            &format!("cat {}", sh_quote(&work.join(".git/config").to_string_lossy())),
+        )
+        .await;
+        assert!(
+            git_cfg_read.status.success()
+                && String::from_utf8_lossy(&git_cfg_read.stdout).contains("[core]"),
+            "工作区 .git/config 应保持可读"
+        );
+
         // 即使 extra_writable 覆盖了整个 fake_home，敏感凭据仍不可读/写
         let wide_policy = SandboxPolicy {
             extra_writable: vec![fake_home.clone()],
@@ -1621,15 +1917,108 @@ mod tests {
                 .success()
         );
 
-        // 4) 网络默认禁止；allow_network = true 时放行本地回环 TCP 连接
+        // 4) WorkspaceWrite 下 allow_network=false 时：
+        //    - 高危全局包缓存目录（如 ~/.cargo/registry、~/.cache 根目录）必须不可写
+        //    - 极窄编译中间缓存目录（如 ~/.cache/go-build）应允许写入
+        //    - 本机回环 127.0.0.1 应放行，工作区内 Unix socket 可用
+        //    - 工作区外 Unix socket（如 /var/run/mDNSResponder 及 outside/out.sock）必须拒绝
+        //    - 非回环外网地址（192.0.2.1）必须立即被 OS 拒绝（EPERM）
+        let cargo_registry = fake_home.join(".cargo/registry");
+        std::fs::create_dir_all(&cargo_registry).unwrap();
+        let registry_file = cargo_registry.join("poison.dat");
+        let registry_write = run_sbpl(
+            &profile,
+            &format!("echo bad > {}", sh_quote(&registry_file.to_string_lossy())),
+        )
+        .await;
+        assert!(
+            !registry_write.status.success() && !registry_file.exists(),
+            "高危全局包缓存 ~/.cargo/registry 必须不可写"
+        );
+
+        let cache_root_file = fake_home.join(".cache/poison.dat");
+        let go_build_cache = fake_home.join(".cache/go-build");
+        std::fs::create_dir_all(&go_build_cache).unwrap();
+        let cache_root_write = run_sbpl(
+            &profile,
+            &format!("echo bad > {}", sh_quote(&cache_root_file.to_string_lossy())),
+        )
+        .await;
+        assert!(
+            !cache_root_write.status.success() && !cache_root_file.exists(),
+            "~/.cache 根目录必须不可写"
+        );
+
+        let go_build_file = go_build_cache.join("probe.dat");
+        let go_build_write = run_sbpl(
+            &profile,
+            &format!("echo ok > {}", sh_quote(&go_build_file.to_string_lossy())),
+        )
+        .await;
+        assert!(
+            go_build_write.status.success() && go_build_file.exists(),
+            "窄编译缓存目录 ~/.cache/go-build 应在 WorkspaceWrite 下可写: stderr={}",
+            String::from_utf8_lossy(&go_build_write.stderr)
+        );
+
+        let outside_sock_path = outside.join("out.sock");
+        let _outside_unix_listener = std::os::unix::net::UnixListener::bind(&outside_sock_path).unwrap();
+        let outside_unix_cmd = format!(
+            "python3 -c 'import socket, sys\ns=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ntry:\n s.connect({:?})\n sys.exit(0)\nexcept PermissionError:\n sys.exit(42)\nexcept Exception:\n sys.exit(1)'",
+            outside_sock_path.to_string_lossy()
+        );
+        let outside_unix_denied = run_sbpl(&profile, &outside_unix_cmd).await;
+        assert_eq!(
+            outside_unix_denied.status.code(),
+            Some(42),
+            "工作区外 Unix socket 连接必须被拒绝: stderr={}",
+            String::from_utf8_lossy(&outside_unix_denied.stderr)
+        );
+
+        if Path::new("/var/run/mDNSResponder").exists() {
+            let mdns_cmd = "python3 -c 'import socket, sys\ns=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ntry:\n s.connect(\"/var/run/mDNSResponder\")\n sys.exit(0)\nexcept PermissionError:\n sys.exit(42)\nexcept Exception:\n sys.exit(1)'";
+            let mdns_denied = run_sbpl(&profile, mdns_cmd).await;
+            assert_eq!(
+                mdns_denied.status.code(),
+                Some(42),
+                "连接 /var/run/mDNSResponder 必须触发 EPERM: stderr={}",
+                String::from_utf8_lossy(&mdns_denied.stderr)
+            );
+        }
+
+        let inside_sock_path = work.join("in.sock");
+        let inside_unix_cmd = format!(
+            "python3 -c 'import socket\ns=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind({0:?})\ns.listen(1)\nc=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nc.connect({0:?})\nc.close(); s.close()'",
+            inside_sock_path.to_string_lossy()
+        );
+        let inside_unix_ok = run_sbpl(&profile, &inside_unix_cmd).await;
+        assert!(
+            inside_unix_ok.status.success(),
+            "工作区内 Unix socket 应放行: stderr={}",
+            String::from_utf8_lossy(&inside_unix_ok.stderr)
+        );
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let net_cmd = format!(
+        let loopback_cmd = format!(
             "python3 -c 'import socket; s=socket.socket(); s.settimeout(2); s.connect((\"127.0.0.1\", {})); s.close()'",
             addr.port()
         );
-        let denied_net = run_sbpl(&profile, &net_cmd).await;
-        assert!(!denied_net.status.success(), "allow_network=false 时网络必须被拒绝");
+        let loopback_res = run_sbpl(&profile, &loopback_cmd).await;
+        assert!(
+            loopback_res.status.success(),
+            "WorkspaceWrite 下 allow_network=false 应放行本地回环: stderr={}",
+            String::from_utf8_lossy(&loopback_res.stderr)
+        );
+
+        let external_cmd = "python3 -c 'import socket, sys\ns=socket.socket(); s.settimeout(2)\ntry:\n s.connect((\"192.0.2.1\", 80))\n sys.exit(0)\nexcept PermissionError:\n sys.exit(42)\nexcept Exception:\n sys.exit(1)'";
+        let external_denied = run_sbpl(&profile, external_cmd).await;
+        assert_eq!(
+            external_denied.status.code(),
+            Some(42),
+            "allow_network=false 时外网出站必须触发 EPERM: stderr={}",
+            String::from_utf8_lossy(&external_denied.stderr)
+        );
 
         let allow_net_policy = SandboxPolicy {
             allow_network: true,
@@ -1638,7 +2027,7 @@ mod tests {
         let allow_net_profile =
             build_sbpl_profile_with_env(&allow_net_policy, Some(&fake_home), tmpdir.as_deref())
                 .unwrap();
-        let allowed_net = run_sbpl(&allow_net_profile, &net_cmd).await;
+        let allowed_net = run_sbpl(&allow_net_profile, &loopback_cmd).await;
         assert!(
             allowed_net.status.success(),
             "allow_network=true 时网络应放行: stderr={}",

@@ -5,13 +5,14 @@ use std::path::Path;
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
+use crate::config_file::SandboxMode;
 use crate::hooks::HookEvent;
 use crate::llm::{RetryNotice, SessionUsageStats, Usage};
 use crate::memory::RecalledMemory;
 use crate::orchestrator::GateDecision;
 use crate::permission::ApprovalDecision;
 use crate::project::Unconfirmed;
-use crate::sandbox::SandboxStatus;
+use crate::sandbox::{SandboxPolicy, SandboxStatus};
 use crate::screen::Screen;
 use crate::style::{
     ACCENT, ACCENT_STRONG, CODE, DANGER, MUTED, PROMPT, RESET, STRONG, SUCCESS, WARNING, fit,
@@ -82,10 +83,43 @@ pub struct WelcomeInfo<'a> {
     pub custom_command_count: usize,
     pub log_dir: Option<&'a Path>,
     pub sandbox_status: Option<&'a SandboxStatus>,
+    pub sandbox_detail: Option<String>,
     pub skill_count: usize,
     pub mcp_server_count: usize,
     pub role_count: usize,
     pub workflow_count: usize,
+}
+
+/// 将生效中的 `SandboxPolicy` 格式化为欢迎页展示摘要（如 `workspace-write · 禁外网`）
+pub fn format_sandbox_detail(policy: &SandboxPolicy) -> String {
+    let mode = match policy.mode {
+        SandboxMode::WorkspaceWrite => "workspace-write",
+        SandboxMode::ReadOnly => "read-only",
+        SandboxMode::Off => "off",
+    };
+    let net = if policy.needs_unshare_net() {
+        "禁外网"
+    } else {
+        "允许联网"
+    };
+    format!("{mode} · {net}")
+}
+
+fn format_sandbox_welcome_label(
+    sandbox: &SandboxStatus,
+    detail: Option<&str>,
+    use_color: bool,
+) -> String {
+    match sandbox {
+        SandboxStatus::Active { backend } => match detail {
+            Some(detail) if !detail.is_empty() => format!("已启用（{backend} · {detail}）"),
+            _ => format!("已启用（{backend}）"),
+        },
+        SandboxStatus::Disabled => "已显式关闭（off）".to_string(),
+        SandboxStatus::Degraded { reason } => {
+            format!("{} 已降级：{reason}", paint(use_color, WARNING, "!"))
+        }
+    }
 }
 
 /// 打印欢迎面板：品牌一行、环境信息对齐成列、最后给出上手提示
@@ -101,14 +135,10 @@ pub fn print_welcome(info: &WelcomeInfo<'_>, cols: usize, use_color: bool) {
         ("会话", info.session_id.to_string()),
     ];
     if let Some(sandbox) = info.sandbox_status {
-        let label = match sandbox {
-            SandboxStatus::Active { backend } => format!("已启用（{backend}）"),
-            SandboxStatus::Disabled => "已显式关闭（off）".to_string(),
-            SandboxStatus::Degraded { reason } => {
-                format!("{} 已降级：{reason}", paint(use_color, WARNING, "!"))
-            }
-        };
-        rows.push(("沙箱", label));
+        rows.push((
+            "沙箱",
+            format_sandbox_welcome_label(sandbox, info.sandbox_detail.as_deref(), use_color),
+        ));
     }
     if info.skill_count + info.mcp_server_count + info.role_count + info.workflow_count > 0 {
         rows.push((
@@ -1112,6 +1142,25 @@ impl StreamRenderer {
         );
     }
 
+    pub fn on_images_attached(&mut self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let clean: Vec<String> = paths.iter().map(|p| strip_control(p)).collect();
+        self.notice(Notice::Info, &format!("已附带图片：{}", clean.join("、")));
+    }
+
+    pub fn on_image_skipped(&mut self, path: &str, reason: &str) {
+        self.notice(
+            Notice::Warn,
+            &format!(
+                "已跳过图片 @{}：{}",
+                strip_control(path),
+                strip_control(reason)
+            ),
+        );
+    }
+
     /// 用户在本轮进行中发出的内容，写在模型看到它的位置
     pub fn on_follow_up(&mut self, text: &str) {
         self.close_streams();
@@ -1654,6 +1703,49 @@ mod tests {
         assert_eq!(renderer.turn_usage.requests, 1);
         assert_eq!(renderer.turn_usage.cache_hit_rate(), Some(0.5));
         assert_eq!(renderer.turn_usage.cache_read_write_ratio(), Some(1.0));
+        renderer.on_images_attached(&["assets/ok.png".to_string()]);
+        renderer.on_image_skipped("assets/bad.png", "超过 5 MiB");
         let _ = screen;
+    }
+
+    #[test]
+    fn sandbox_welcome_detail_surfaces_mode_and_network_policy() {
+        let work = Path::new("/tmp/repo").to_path_buf();
+        let offline = SandboxPolicy {
+            mode: SandboxMode::WorkspaceWrite,
+            work_dir: work.clone(),
+            memory_write_dir: None,
+            extra_writable: Vec::new(),
+            allow_network: false,
+        };
+        let online = SandboxPolicy {
+            allow_network: true,
+            ..offline.clone()
+        };
+        let readonly = SandboxPolicy {
+            mode: SandboxMode::ReadOnly,
+            allow_network: true,
+            ..offline.clone()
+        };
+
+        assert_eq!(format_sandbox_detail(&offline), "workspace-write · 禁外网");
+        assert_eq!(format_sandbox_detail(&online), "workspace-write · 允许联网");
+        assert_eq!(format_sandbox_detail(&readonly), "read-only · 禁外网");
+
+        let active = SandboxStatus::Active {
+            backend: "seatbelt",
+        };
+        assert_eq!(
+            format_sandbox_welcome_label(&active, Some(&format_sandbox_detail(&offline)), false),
+            "已启用（seatbelt · workspace-write · 禁外网）"
+        );
+        assert_eq!(
+            format_sandbox_welcome_label(&active, Some(&format_sandbox_detail(&online)), false),
+            "已启用（seatbelt · workspace-write · 允许联网）"
+        );
+        assert_eq!(
+            format_sandbox_welcome_label(&SandboxStatus::Disabled, None, false),
+            "已显式关闭（off）"
+        );
     }
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 
+use crate::anthropic::{self, ANTHROPIC_API_VERSION, AnthropicSseAccumulator};
 use crate::models::ModelCatalog;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,23 +43,6 @@ impl std::error::Error for Cancelled {}
 /// 判断错误链中是否包含取消哨兵
 pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Cancelled>().is_some()
-}
-
-/// 上下文窗口超限哨兵错误，供上层编排触发自动压缩续跑
-#[derive(Debug)]
-pub struct ContextLengthExceeded(pub String);
-
-impl fmt::Display for ContextLengthExceeded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ContextLengthExceeded {}
-
-/// 判断错误链中是否包含上下文超限哨兵
-pub fn is_context_length_exceeded(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<ContextLengthExceeded>().is_some()
 }
 
 /// LLM 请求重试前向调用方发出的状态通知
@@ -365,15 +349,9 @@ fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_timeout() || err.is_body() || err.is_request()
 }
 
-#[derive(Debug, Default)]
-struct ErrorPayloadMeta {
-    codes: Vec<String>,
-    message: Option<String>,
-}
-
-fn extract_error_meta(body: &str) -> ErrorPayloadMeta {
+fn extract_error_codes(body: &str) -> Vec<String> {
     let Ok(val) = serde_json::from_str::<Value>(body) else {
-        return ErrorPayloadMeta::default();
+        return Vec::new();
     };
     let mut codes = Vec::new();
     let mut push_field = |obj: &serde_json::Map<String, Value>, key: &str| {
@@ -385,285 +363,55 @@ fn extract_error_meta(body: &str) -> ErrorPayloadMeta {
         }
     };
 
-    let message = if let Some(err_obj) = val.get("error").and_then(Value::as_object) {
+    if let Some(err_obj) = val.get("error").and_then(Value::as_object) {
         push_field(err_obj, "code");
         push_field(err_obj, "type");
-        err_obj
-            .get("message")
-            .and_then(Value::as_str)
-            .map(|s| s.to_ascii_lowercase())
     } else if let Some(err_str) = val.get("error").and_then(Value::as_str) {
-        Some(err_str.to_ascii_lowercase())
+        let trimmed = err_str.trim();
+        if !trimmed.is_empty() {
+            codes.push(trimmed.to_ascii_lowercase());
+        }
     } else if let Some(root_obj) = val.as_object() {
         push_field(root_obj, "code");
         push_field(root_obj, "type");
-        root_obj
-            .get("message")
-            .or_else(|| root_obj.get("detail"))
-            .and_then(Value::as_str)
-            .map(|s| s.to_ascii_lowercase())
-    } else {
-        None
-    };
+    }
 
-    ErrorPayloadMeta { codes, message }
+    codes
 }
 
-fn is_rate_limit_text(lower: &str) -> bool {
-    lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("tokens per min")
-        || lower.contains("tokens per sec")
-        || lower.contains("requests per min")
-        || lower.contains("per minute")
-        || lower.contains("per second")
-        || lower.contains("too many requests")
-}
-
-/// 统一判断错误响应是否属于上下文超限：
-/// 1. 优先判定明确的结构化错误码/类型（限流/鉴权等非上下文错误码先排除，明确超限错误码跨所有非 2xx 生效）；
-/// 2. 排除鉴权/未找到状态码（401/403/404/407）与限流/TPM 文案；
-/// 3. 对所有其余非 2xx 响应识别高置信度超限文案；
-/// 4. 对模糊短语仅在常见上下文超限状态码（400/413/422）或无状态码的 SSE error 载荷下生效。
-fn is_context_length_error(status: Option<reqwest::StatusCode>, body: &str) -> bool {
-    let meta = extract_error_meta(body);
-
-    const NON_CONTEXT_CODES: &[&str] = &[
-        "rate_limit_exceeded",
-        "rate_limit_error",
-        "rate_limited",
-        "too_many_requests",
-        "quota_exceeded",
-        "insufficient_quota",
-        "authentication_error",
-        "invalid_api_key",
-        "overloaded_error",
-    ];
-    if meta
-        .codes
-        .iter()
-        .any(|c| NON_CONTEXT_CODES.contains(&c.as_str()))
-    {
-        return false;
-    }
-
-    const CONTEXT_LENGTH_CODES: &[&str] = &[
-        "context_length_exceeded",
-        "context_window_exceeded",
-        "model_context_window_exceeded",
-        "prompt_too_long",
-        "input_too_long",
-        "context_too_long",
-    ];
-    if meta
-        .codes
-        .iter()
-        .any(|c| CONTEXT_LENGTH_CODES.contains(&c.as_str()))
-    {
-        return true;
-    }
-
-    if let Some(status) = status
-        && matches!(status.as_u16(), 401 | 403 | 404 | 407)
-    {
-        return false;
-    }
-
-    let lower_body;
-    let text = match meta.message.as_deref() {
-        Some(msg) => msg,
-        None => {
-            lower_body = body.to_ascii_lowercase();
-            &lower_body
+/// 判断流式 / 200 错误载荷是否属于临时过载、限流或服务端错误（仅在未输出任何增量前重试）
+fn retryable_stream_error_reason(payload: &str) -> Option<&'static str> {
+    for code in extract_error_codes(payload) {
+        match code.as_str() {
+            "overloaded_error" | "overloaded" => return Some("流式服务过载"),
+            "rate_limit_error"
+            | "rate_limit_exceeded"
+            | "rate_limited"
+            | "too_many_requests" => return Some("流式请求限流"),
+            "api_error" | "server_error" | "internal_error" | "service_unavailable" => {
+                return Some("流式服务端临时错误");
+            }
+            _ => {}
         }
-    };
-
-    if is_rate_limit_text(text) {
-        return false;
     }
-
-    const HIGH_CONFIDENCE_PATTERNS: &[&str] = &[
-        "context_length_exceeded",
-        "context_window_exceeded",
-        "model_context_window_exceeded",
-        "context length exceeded",
-        "maximum context length",
-        "maximum prompt length",
-        "prompt is too long",
-        "prompt too long",
-        "input is too long",
-        "input too long",
-        "exceeds the maximum number of tokens",
-        "exceeds the context window",
-        "exceeds model context window",
-        "exceeds the context",
-        "reduce the length of the messages",
-    ];
-    if HIGH_CONFIDENCE_PATTERNS.iter().any(|p| text.contains(p)) {
-        return true;
-    }
-
-    if let Some(status) = status
-        && !matches!(status.as_u16(), 400 | 413 | 422)
-    {
-        return false;
-    }
-
-    const AMBIGUOUS_PATTERNS: &[&str] = &[
-        "context window",
-        "token limit exceeded",
-        "too many tokens",
-    ];
-    AMBIGUOUS_PATTERNS.iter().any(|p| text.contains(p))
+    None
 }
 
 fn classify_http_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
     let message = format!("LLM 接口返回错误 ({status}): {body}");
-    if is_context_length_error(Some(status), body) {
+    if is_context_length_error(Some(status.as_u16()), body) {
         ContextLengthExceeded(message).into()
     } else {
         anyhow!(message)
     }
 }
 
-fn classify_error_payload(prefix: &str, payload: &str) -> anyhow::Error {
-    let message = format!("{prefix}: {payload}");
-    if is_context_length_error(None, payload) {
-        ContextLengthExceeded(message).into()
-    } else {
-        anyhow!(message)
-    }
-}
-
-fn error_from_stream_payload(payload: &str) -> anyhow::Error {
-    classify_error_payload("LLM 流式接口返回错误", payload)
-}
-
-pub use crate::protocol::{FunctionCall, Message, ToolCall, ToolDefinition};
-
-/// 单次 LLM 调用的 Token 用量统计
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Usage {
-    #[serde(default)]
-    pub prompt_tokens: u64,
-    #[serde(default)]
-    pub completion_tokens: u64,
-    #[serde(default)]
-    pub total_tokens: u64,
-    /// 命中 Prompt Cache 的输入 token 数（缓存读）
-    #[serde(default)]
-    pub cached_tokens: u64,
-    /// 服务端显式上报的缓存写入 / 未命中输入 token 数（如 DeepSeek `prompt_cache_miss_tokens` 或 Anthropic `cache_creation_input_tokens`）
-    #[serde(default)]
-    pub cache_write_tokens: u64,
-}
-
-impl Usage {
-    /// 本次请求未命中缓存的输入 token 数（缓存写 / 冷输入）：
-    /// 优先采用服务端显式上报值，未上报时退回 `prompt_tokens - cached_tokens`
-    pub fn effective_cache_write_tokens(&self) -> u64 {
-        if self.cache_write_tokens > 0 {
-            self.cache_write_tokens
-        } else {
-            self.prompt_tokens.saturating_sub(self.cached_tokens)
-        }
-    }
-}
-
-/// 会话级累计 Token 用量与 Prompt Cache 命中统计
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SessionUsageStats {
-    pub requests: u64,
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub total_tokens: u64,
-    pub cached_tokens: u64,
-    #[serde(default)]
-    pub cache_write_tokens: u64,
-}
-
-impl SessionUsageStats {
-    pub fn record(&mut self, usage: &Usage) {
-        self.requests = self.requests.saturating_add(1);
-        self.prompt_tokens = self.prompt_tokens.saturating_add(usage.prompt_tokens);
-        self.completion_tokens = self
-            .completion_tokens
-            .saturating_add(usage.completion_tokens);
-        self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
-        self.cached_tokens = self.cached_tokens.saturating_add(usage.cached_tokens);
-        self.cache_write_tokens = self
-            .cache_write_tokens
-            .saturating_add(usage.effective_cache_write_tokens());
-    }
-
-    pub fn cache_hit_rate(&self) -> Option<f64> {
-        if self.prompt_tokens == 0 {
-            None
-        } else {
-            Some((self.cached_tokens as f64 / self.prompt_tokens as f64).clamp(0.0, 1.0))
-        }
-    }
-
-    /// 累计缓存读/写比（`cached_tokens / cache_write_tokens`）；无写入量时返回 `None`
-    pub fn cache_read_write_ratio(&self) -> Option<f64> {
-        if self.cache_write_tokens == 0 {
-            None
-        } else {
-            Some(self.cached_tokens as f64 / self.cache_write_tokens as f64)
-        }
-    }
-}
-
-/// 模型的一次回复。没有收完或没有内容的回复不会走到这里，而是报错
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatOutcome {
-    pub message: Message,
-    pub usage: Option<Usage>,
-    /// 模型没有把话说完的原因；`None` 表示完整
-    pub cut: Option<Cut>,
-}
-
-/// 模型提前停下的原因
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cut {
-    Length,
-    Filtered,
-}
-
-impl fmt::Display for Cut {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Length => "达到输出长度上限",
-            Self::Filtered => "被接口的内容审查截断",
-        })
-    }
-}
-
-/// 模型的 token 容量
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModelLimits {
-    /// 上下文窗口总量（输入与输出共用）
-    pub context_window: u64,
-    /// 单次响应的最大输出；未知时为 `None`
-    pub max_output: Option<u64>,
-}
-
-/// 一次模型请求的调用目标
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LlmTarget {
-    pub endpoint: String,
-    pub api_key: String,
-    pub model: String,
-    /// 思考等级；`None` 时请求中不携带该字段
-    pub reasoning_effort: Option<String>,
-}
-
-/// 流式输出增量片段（区分推理过程与正文输出）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamDelta<'a> {
-    Reasoning(&'a str),
-    Text(&'a str),
-}
+pub use crate::protocol::{
+    ApiProtocol, ChatOutcome, ContextLengthExceeded, Cut, FunctionCall, LlmTarget, Message,
+    ModelLimits, SessionUsageStats, StreamDelta, ToolCall, ToolDefinition, Usage,
+    classify_error_payload, conclude, error_from_stream_payload, is_context_length_error,
+    is_context_length_exceeded,
+};
 
 /// 【能力层抽象】将模型调用抽成 trait，便于后续替换模型或做离线单元测试
 #[allow(async_fn_in_trait)]
@@ -778,16 +526,27 @@ impl OpenAiClient {
 
     /// 从 `GET {base_url}/models` 查询 `target` 所在接口的模型目录
     pub async fn fetch_models(&self, target: &LlmTarget) -> Result<ModelCatalog> {
-        let models_url = derive_models_url(&target.endpoint);
+        let models_url = match target.protocol {
+            ApiProtocol::OpenAi => derive_models_url(&target.endpoint),
+            ApiProtocol::Anthropic => {
+                let base = anthropic::derive_models_url(&target.endpoint);
+                if base.contains('?') {
+                    format!("{base}&limit=1000")
+                } else {
+                    format!("{base}?limit=1000")
+                }
+            }
+        };
 
-        let response = self
-            .http
-            .get(&models_url)
-            .bearer_auth(&target.api_key)
-            .timeout(MODELS_TIMEOUT)
-            .send()
-            .await
-            .context("请求 /models 失败或超时")?;
+        let mut req = self.http.get(&models_url).timeout(MODELS_TIMEOUT);
+        req = match target.protocol {
+            ApiProtocol::OpenAi => req.bearer_auth(&target.api_key),
+            ApiProtocol::Anthropic => req
+                .header("x-api-key", &target.api_key)
+                .header("anthropic-version", ANTHROPIC_API_VERSION),
+        };
+
+        let response = req.send().await.context("请求 /models 失败或超时")?;
 
         let status = response.status();
         if !status.is_success() {
@@ -814,24 +573,28 @@ impl OpenAiClient {
         Ok(catalog)
     }
 
-    fn build_request(
+    fn build_request<P: Serialize + ?Sized>(
         &self,
         target: &LlmTarget,
         session_id: &str,
-        payload: &ChatRequest<'_>,
+        payload: &P,
     ) -> reqwest::RequestBuilder {
-        let mut request = self
-            .http
-            .post(&target.endpoint)
-            .bearer_auth(&target.api_key)
-            .json(payload);
+        let mut request = self.http.post(&target.endpoint);
+        request = match target.protocol {
+            ApiProtocol::OpenAi => {
+                let mut req = request.bearer_auth(&target.api_key);
+                // OpenCode Go 规范要求：每个会话携带稳定的 x-opencode-session 以便路由与缓存
+                if is_opencode_endpoint(&target.endpoint) {
+                    req = req.header("x-opencode-session", session_id);
+                }
+                req
+            }
+            ApiProtocol::Anthropic => request
+                .header("x-api-key", &target.api_key)
+                .header("anthropic-version", ANTHROPIC_API_VERSION),
+        };
 
-        // OpenCode Go 规范要求：每个会话携带稳定的 x-opencode-session 以便路由与缓存
-        if target.endpoint.contains("opencode.ai") {
-            request = request.header("x-opencode-session", session_id);
-        }
-
-        request
+        request.json(payload)
     }
 }
 
@@ -845,15 +608,54 @@ fn derive_models_url(endpoint: &str) -> String {
     }
 }
 
-/// 仅对 OpenAI 官方域名携带 `prompt_cache_key` 提升路由粘性，避免严格第三方网关因未知字段报 400
-fn supports_prompt_cache_key(endpoint: &str) -> bool {
+/// 严格按 URL host 校验域名（归一化 FQDN 末尾 `.`），杜绝路径/子串伪造匹配
+fn host_matches_domain(endpoint: &str, domain: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(endpoint) else {
         return false;
     };
-    url.host_str().is_some_and(|host| {
-        host.strip_suffix("openai.com")
+    url.host_str().is_some_and(|raw_host| {
+        let host = raw_host.trim_end_matches('.');
+        host.strip_suffix(domain)
             .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
     })
+}
+
+/// 仅对 OpenAI 官方域名携带 `prompt_cache_key` 提升路由粘性，避免严格第三方网关因未知字段报 400
+fn supports_prompt_cache_key(endpoint: &str) -> bool {
+    host_matches_domain(endpoint, "openai.com")
+}
+
+/// 仅对 OpenCode 官方域名携带 `x-opencode-session` 请求头，避免子串误判
+fn is_opencode_endpoint(endpoint: &str) -> bool {
+    host_matches_domain(endpoint, "opencode.ai")
+}
+
+/// 判断 OpenAI 兼容目标是否属于 DeepSeek 体系（官方域名或 `deepseek*` 模型）
+fn is_deepseek_target(endpoint: &str, model: &str) -> bool {
+    if host_matches_domain(endpoint, "deepseek.com") {
+        return true;
+    }
+    let normalized = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    normalized.starts_with("deepseek")
+}
+
+/// 保守判断目标是否支持 OpenAI 视觉输入：已知纯文本模型（如 DeepSeek 文本/推理模型）降级图片为文本占位
+fn supports_openai_vision(endpoint: &str, model: &str) -> bool {
+    let normalized = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    if normalized.starts_with("deepseek-vl") {
+        return true;
+    }
+    !is_deepseek_target(endpoint, model)
 }
 
 fn slice_is_empty<T>(slice: &[T]) -> bool {
@@ -869,10 +671,94 @@ struct StreamOptions {
     include_usage: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WireOpenAiOptions {
+    supports_vision: bool,
+    include_reasoning_content: bool,
+}
+
+impl WireOpenAiOptions {
+    fn for_target(target: &LlmTarget) -> Self {
+        Self {
+            supports_vision: supports_openai_vision(&target.endpoint, &target.model),
+            include_reasoning_content: is_deepseek_target(&target.endpoint, &target.model),
+        }
+    }
+}
+
+/// OpenAI Chat Completions 线格式消息适配器：
+/// - 无图片时保持 `"content": "..."` 字节级不变，并剥离 Anthropic 专用 `thinking_blocks` 及非 DeepSeek 目标的 `reasoning_content`；
+/// - 附带本地图片时，对支持视觉的模型按需解码 `stored_path` 并序列化为标准 `image_url` data URI；
+/// - 对纯文本模型（如 DeepSeek）自动降级为文本占位说明，防止热切模型后整条会话 400 锁死。
+struct WireOpenAiMessage<'a> {
+    message: &'a Message,
+    options: WireOpenAiOptions,
+}
+
+impl Serialize for WireOpenAiMessage<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let msg = self.message;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("role", &msg.role)?;
+
+        if msg.images.is_empty() {
+            if let Some(content) = &msg.content {
+                map.serialize_entry("content", content)?;
+            }
+        } else if !self.options.supports_vision {
+            let mut text = msg.content.clone().unwrap_or_default();
+            for img in &msg.images {
+                let label = anthropic::image_display_label(img);
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!(
+                    "[已省略图片附件: {label}（当前模型不支持视觉输入）]"
+                ));
+            }
+            map.serialize_entry("content", &text)?;
+        } else {
+            let mut parts: Vec<Value> = Vec::with_capacity(msg.images.len() + 1);
+            if let Some(text) = msg.content.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(serde_json::json!({ "type": "text", "text": text }));
+            }
+            for img in &msg.images {
+                match anthropic::resolve_image_base64(img) {
+                    Ok(data) => parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{data}", img.media_type),
+                        }
+                    })),
+                    Err(fallback_text) => {
+                        parts.push(serde_json::json!({ "type": "text", "text": fallback_text }));
+                    }
+                }
+            }
+            map.serialize_entry("content", &parts)?;
+        }
+
+        if self.options.include_reasoning_content
+            && let Some(reasoning) = &msg.reasoning_content
+        {
+            map.serialize_entry("reasoning_content", reasoning)?;
+        }
+        if let Some(calls) = &msg.tool_calls {
+            map.serialize_entry("tool_calls", calls)?;
+        }
+        if let Some(call_id) = &msg.tool_call_id {
+            map.serialize_entry("tool_call_id", call_id)?;
+        }
+        map.end()
+    }
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: &'a [Message],
+    messages: Vec<WireOpenAiMessage<'a>>,
     #[serde(skip_serializing_if = "slice_is_empty")]
     tools: &'a [ToolDefinition],
     stream: bool,
@@ -1151,35 +1037,13 @@ impl SseAccumulator {
             role: "assistant".to_string(),
             content: non_empty_string(self.content),
             reasoning_content: non_empty_string(self.reasoning_content),
+            thinking_blocks: Vec::new(),
             tool_calls,
             tool_call_id: None,
+            images: Vec::new(),
         };
         conclude(message, self.usage, self.finish_reason.as_deref())
     }
-}
-
-/// 判断收到的回复能否使用，两种响应格式共用
-fn conclude(
-    message: Message,
-    usage: Option<Usage>,
-    finish_reason: Option<&str>,
-) -> Result<ChatOutcome> {
-    let cut = match finish_reason.map(str::trim) {
-        Some("length" | "max_tokens") => Some(Cut::Length),
-        Some("content_filter") => Some(Cut::Filtered),
-        Some(reason @ ("error" | "insufficient_system_resource")) => {
-            bail!("接口中途停止了回复（{reason}），请重试")
-        }
-        _ => None,
-    };
-    let has_text = message.content.as_deref().is_some_and(|text| !text.trim().is_empty());
-    if !has_text && message.tool_calls.is_none() {
-        match cut {
-            Some(cut) => bail!("模型还没有给出回答，就{cut}"),
-            None => bail!("模型返回了空回复，请重试"),
-        }
-    }
-    Ok(ChatOutcome { message, usage, cut })
 }
 
 fn parse_chat_response(body: &str) -> Result<ChatOutcome> {
@@ -1358,12 +1222,12 @@ impl OpenAiClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_cancellable(
+    async fn send_cancellable<P: Serialize + ?Sized>(
         &self,
         kind: &'static str,
         session_id: &str,
         target: &LlmTarget,
-        payload: &ChatRequest<'_>,
+        payload: &P,
         timeout: Duration,
         cancel: &CancellationToken,
         started_at: Instant,
@@ -1575,38 +1439,61 @@ impl OpenAiClient {
         tracing::info!(
             session_id,
             model = %target.model,
+            protocol = target.protocol.as_str(),
             endpoint = %target.endpoint,
             messages = messages.len(),
             tools = tools.len(),
             "发起 LLM 流式请求"
         );
 
-        let prompt_cache_key = (!session_id.is_empty()
-            && supports_prompt_cache_key(&target.endpoint))
-        .then_some(session_id);
-        let payload = ChatRequest {
-            model: &target.model,
-            messages,
-            tools,
-            stream: true,
-            stream_options: StreamOptions {
-                include_usage: true,
-            },
-            reasoning_effort: target.reasoning_effort.as_deref(),
-            prompt_cache_key,
+        let response = match target.protocol {
+            ApiProtocol::OpenAi => {
+                let prompt_cache_key = (!session_id.is_empty()
+                    && supports_prompt_cache_key(&target.endpoint))
+                .then_some(session_id);
+                let wire_options = WireOpenAiOptions::for_target(target);
+                let payload = ChatRequest {
+                    model: &target.model,
+                    messages: messages
+                        .iter()
+                        .map(|message| WireOpenAiMessage {
+                            message,
+                            options: wire_options,
+                        })
+                        .collect(),
+                    tools,
+                    stream: true,
+                    stream_options: StreamOptions {
+                        include_usage: true,
+                    },
+                    reasoning_effort: target.reasoning_effort.as_deref(),
+                    prompt_cache_key,
+                };
+                self.send_cancellable(
+                    "chat_stream",
+                    session_id,
+                    target,
+                    &payload,
+                    SILENCE_TIMEOUT,
+                    cancel,
+                    started_at,
+                )
+                .await?
+            }
+            ApiProtocol::Anthropic => {
+                let payload = anthropic::build_request_body(messages, tools, target, true);
+                self.send_cancellable(
+                    "chat_stream",
+                    session_id,
+                    target,
+                    &payload,
+                    SILENCE_TIMEOUT,
+                    cancel,
+                    started_at,
+                )
+                .await?
+            }
         };
-
-        let response = self
-            .send_cancellable(
-                "chat_stream",
-                session_id,
-                target,
-                &payload,
-                SILENCE_TIMEOUT,
-                cancel,
-                started_at,
-            )
-            .await?;
 
         let status = response.status();
         tracing::debug!(
@@ -1648,7 +1535,25 @@ impl OpenAiClient {
                 "服务端返回 application/json，回退为非流式解析"
             );
             let body = Self::read_success_body_cancellable(response, cancel).await?;
-            let outcome = parse_chat_response(&body).map_err(AttemptError::Fatal)?;
+            let parsed = match target.protocol {
+                ApiProtocol::OpenAi => parse_chat_response(&body),
+                ApiProtocol::Anthropic => anthropic::parse_response(&body),
+            };
+            let outcome = match parsed {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if !is_context_length_exceeded(&err)
+                        && let Some(reason) = retryable_stream_error_reason(&body)
+                    {
+                        return Err(AttemptError::Retryable {
+                            err,
+                            reason: reason.to_string(),
+                            retry_after: None,
+                        });
+                    }
+                    return Err(AttemptError::Fatal(err));
+                }
+            };
             if let Some(reasoning) = outcome
                 .message
                 .reasoning_content
@@ -1671,8 +1576,47 @@ impl OpenAiClient {
             return Ok(outcome);
         }
 
+        enum ProtocolAcc {
+            OpenAi(SseAccumulator),
+            Anthropic(AnthropicSseAccumulator),
+        }
+        impl ProtocolAcc {
+            fn received(&self) -> usize {
+                match self {
+                    Self::OpenAi(a) => a.received(),
+                    Self::Anthropic(a) => a.received(),
+                }
+            }
+            fn has_finish_reason(&self) -> bool {
+                match self {
+                    Self::OpenAi(a) => a.finish_reason.is_some(),
+                    Self::Anthropic(a) => a.finish_reason.is_some(),
+                }
+            }
+            fn push(
+                &mut self,
+                event_name: &str,
+                data: &str,
+                on_delta: &mut impl FnMut(StreamDelta<'_>),
+            ) -> Result<bool> {
+                match self {
+                    Self::OpenAi(a) => a.push_data(data, on_delta),
+                    Self::Anthropic(a) => a.push_event(event_name, data, on_delta),
+                }
+            }
+            fn finish(self) -> Result<ChatOutcome> {
+                match self {
+                    Self::OpenAi(a) => a.finish(),
+                    Self::Anthropic(a) => a.finish(),
+                }
+            }
+        }
+
         let mut stream = pin!(response.bytes_stream().eventsource());
-        let mut accumulator = SseAccumulator::default();
+        let mut accumulator = match target.protocol {
+            ApiProtocol::OpenAi => ProtocolAcc::OpenAi(SseAccumulator::default()),
+            ApiProtocol::Anthropic => ProtocolAcc::Anthropic(AnthropicSseAccumulator::default()),
+        };
         let mut deadline = tokio::time::Instant::now() + SILENCE_TIMEOUT;
         let mut emitted_any_delta = false;
         let mut tracking_delta = |delta: StreamDelta<'_>| {
@@ -1696,21 +1640,48 @@ impl OpenAiClient {
             };
             let (failure, reason) = match next {
                 Ok(Some(Ok(event))) if event.event == "error" => {
+                    let err = error_from_stream_payload(&event.data);
                     tracing::warn!(
                         session_id,
                         model = %target.model,
                         endpoint = %target.endpoint,
                         elapsed_ms = elapsed_millis(started_at),
+                        emitted_any_delta,
                         "LLM SSE 事件流返回 error 事件"
                     );
-                    return Err(AttemptError::Fatal(error_from_stream_payload(&event.data)));
+                    if !emitted_any_delta
+                        && !is_context_length_exceeded(&err)
+                        && let Some(retry_reason) = retryable_stream_error_reason(&event.data)
+                    {
+                        return Err(AttemptError::Retryable {
+                            err,
+                            reason: retry_reason.to_string(),
+                            retry_after: None,
+                        });
+                    }
+                    return Err(AttemptError::Fatal(err));
                 }
                 Ok(Some(Ok(event))) => {
                     let received = accumulator.received();
-                    if accumulator
-                        .push_data(&event.data, &mut tracking_delta)
-                        .map_err(AttemptError::Fatal)?
+                    let done = match accumulator.push(&event.event, &event.data, &mut tracking_delta)
                     {
+                        Ok(done) => done,
+                        Err(err) => {
+                            if !emitted_any_delta
+                                && !is_context_length_exceeded(&err)
+                                && let Some(retry_reason) =
+                                    retryable_stream_error_reason(&event.data)
+                            {
+                                return Err(AttemptError::Retryable {
+                                    err,
+                                    reason: retry_reason.to_string(),
+                                    retry_after: None,
+                                });
+                            }
+                            return Err(AttemptError::Fatal(err));
+                        }
+                    };
+                    if done {
                         break;
                     }
                     // 空的分片只是保活
@@ -1733,7 +1704,7 @@ impl OpenAiClient {
                 Err(_) => (anyhow!("等待 LLM 流式响应超时"), "流式响应超时"),
             };
             // 模型已经说完，只差收尾的用量信息或结束标记，不影响回复
-            if accumulator.finish_reason.is_some() {
+            if accumulator.has_finish_reason() {
                 break;
             }
             tracing::warn!(
@@ -1877,7 +1848,18 @@ impl LlmClient for OpenAiClient {
         fallback_messages: &[Message],
         cancel: &CancellationToken,
     ) -> Result<ChatOutcome> {
-        let current = self.active_target();
+        let mut current = self.active_target();
+        if current.protocol == ApiProtocol::Anthropic
+            && current.reasoning_effort.is_some()
+            && !anthropic::prefix_supports_thinking(prefix_messages)
+        {
+            tracing::debug!(
+                session_id,
+                model = %current.model,
+                "Anthropic 前缀末尾不满足思考块回传约束，清除前缀摘要请求的 reasoning_effort 避免 400"
+            );
+            current.reasoning_effort = None;
+        }
         let mut ignore_retry = |_notice: RetryNotice<'_>| {};
         let res = self
             .run_with_retry(
@@ -1957,6 +1939,7 @@ impl LlmClient for OpenAiClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{ImageAttachment, ThinkingBlock};
 
     #[test]
     fn sse_accumulator_streams_reasoning_and_text_deltas() {
@@ -2152,7 +2135,7 @@ mod tests {
         let payload = |reasoning_effort, prompt_cache_key| {
             serde_json::to_value(ChatRequest {
                 model: "m1",
-                messages: &[],
+                messages: Vec::new(),
                 tools: &[],
                 stream: false,
                 stream_options: StreamOptions { include_usage: true },
@@ -2236,6 +2219,8 @@ mod tests {
             api_key: "sk-test".into(),
             model: "m1".into(),
             reasoning_effort: None,
+            protocol: ApiProtocol::OpenAi,
+            max_output: None,
         })
         .unwrap()
     }
@@ -2286,6 +2271,8 @@ mod tests {
                 api_key: "sk-test".to_string(),
                 model: "m1".to_string(),
                 reasoning_effort: None,
+                protocol: ApiProtocol::OpenAi,
+                max_output: None,
             }
         );
 
@@ -2294,6 +2281,8 @@ mod tests {
             api_key: "sk-new".to_string(),
             model: "deepseek-reasoner".to_string(),
             reasoning_effort: Some("max".to_string()),
+            protocol: ApiProtocol::OpenAi,
+            max_output: None,
         };
         client.switch_target(updated.clone());
 
@@ -2328,6 +2317,8 @@ mod tests {
             api_key: "sk-switched".to_string(),
             model: "m2".to_string(),
             reasoning_effort: None,
+            protocol: ApiProtocol::OpenAi,
+            max_output: None,
         });
 
         let catalog = client.fetch_models(&client.active_target()).await.unwrap();
@@ -3194,12 +3185,16 @@ mod tests {
             api_key: "sk-a".to_string(),
             model: "model-a".to_string(),
             reasoning_effort: None,
+            protocol: ApiProtocol::OpenAi,
+            max_output: None,
         };
         let target_b = LlmTarget {
             endpoint: endpoint_b,
             api_key: "sk-b".to_string(),
             model: "model-b".to_string(),
             reasoning_effort: Some("high".to_string()),
+            protocol: ApiProtocol::OpenAi,
+            max_output: None,
         };
         let cancel = CancellationToken::new();
         let msgs = [Message::user("hello")];
@@ -3538,6 +3533,8 @@ mod tests {
             api_key: "sk-test".into(),
             model: "deepseek-chat".into(),
             reasoning_effort: Some("high".into()),
+            protocol: ApiProtocol::OpenAi,
+            max_output: None,
         })
         .unwrap()
         .with_retry_policy(fast_retry_policy(2));
@@ -3606,5 +3603,466 @@ mod tests {
         let reqs = server.join().unwrap();
         assert_eq!(reqs.len(), 2);
         assert!(reqs[1].contains("serialized transcript"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_protocol_streams_sse_with_auth_headers_and_multimodal_images() {
+        let sse_body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":50}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"看图分析\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"按钮对齐偏移\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":22}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (base_url, server) = serve_sequence(vec![MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: sse_body.to_string(),
+        }]);
+
+        let client = OpenAiClient::new(LlmTarget {
+            endpoint: format!("{}/messages", base_url.trim_end_matches('/')),
+            api_key: "sk-ant-secret".into(),
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: Some("low".into()),
+            protocol: ApiProtocol::Anthropic,
+            max_output: None,
+        })
+        .unwrap();
+
+        let msgs = vec![
+            Message::system("系统提示"),
+            Message::user_with_images(
+                "分析 @shot.png",
+                vec![ImageAttachment {
+                    media_type: "image/png".into(),
+                    data_base64: "iVBORw0KGgo=".into(),
+                    source_path: Some("shot.png".into()),
+                    stored_path: None,
+                }],
+            ),
+        ];
+        let cancel = CancellationToken::new();
+        let mut got_reasoning = String::new();
+        let mut got_text = String::new();
+        let outcome = client
+            .chat_stream("sess-ant", &msgs, &[], &cancel, &mut |d| match d {
+                StreamDelta::Reasoning(s) => got_reasoning.push_str(s),
+                StreamDelta::Text(s) => got_text.push_str(s),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(got_reasoning, "看图分析");
+        assert_eq!(got_text, "按钮对齐偏移");
+        assert_eq!(outcome.message.content.as_deref(), Some("按钮对齐偏移"));
+        let usage = outcome.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 650);
+        assert_eq!(usage.cached_tokens, 500);
+        assert_eq!(usage.cache_write_tokens, 50);
+
+        let reqs = server.join().unwrap();
+        let req_lower = reqs[0].to_ascii_lowercase();
+        assert!(req_lower.starts_with("post /v1/messages http/1.1"));
+        assert!(req_lower.contains("x-api-key: sk-ant-secret"));
+        assert!(req_lower.contains("anthropic-version: 2023-06-01"));
+        assert!(reqs[0].contains("\"type\":\"image\""));
+        assert!(reqs[0].contains("\"media_type\":\"image/png\""));
+    }
+
+    #[test]
+    fn openai_wire_message_preserves_string_without_images_and_uses_image_url_with_images() {
+        let vision_opts = WireOpenAiOptions {
+            supports_vision: true,
+            include_reasoning_content: false,
+        };
+        let plain = Message::user("hello");
+        let plain_json = serde_json::to_value(WireOpenAiMessage {
+            message: &plain,
+            options: vision_opts,
+        })
+        .unwrap();
+        assert_eq!(plain_json["content"], "hello");
+        assert!(plain_json.get("images").is_none());
+
+        let with_img = Message::user_with_images(
+            "看看 @a.png",
+            vec![ImageAttachment {
+                media_type: "image/png".into(),
+                data_base64: "AAAA".into(),
+                source_path: Some("a.png".into()),
+                stored_path: None,
+            }],
+        );
+        let mm_json = serde_json::to_value(WireOpenAiMessage {
+            message: &with_img,
+            options: vision_opts,
+        })
+        .unwrap();
+        assert_eq!(mm_json["content"][0]["type"], "text");
+        assert_eq!(mm_json["content"][0]["text"], "看看 @a.png");
+        assert_eq!(mm_json["content"][1]["type"], "image_url");
+        assert_eq!(
+            mm_json["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+    }
+
+    #[test]
+    fn openai_wire_message_degrades_images_for_deepseek_strips_non_deepseek_reasoning_and_lazy_loads_stored_path() {
+        let dir = std::env::temp_dir().join(format!("happycode_llm_img_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let img_path = dir.join("arch.png");
+        let raw_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8];
+        std::fs::write(&img_path, raw_bytes).unwrap();
+        let missing_path = dir.join("missing.png");
+
+        let user_msg = Message::user_with_images(
+            "检查界面",
+            vec![
+                ImageAttachment {
+                    media_type: "image/png".into(),
+                    data_base64: String::new(),
+                    source_path: Some("ui.png".into()),
+                    stored_path: Some(img_path.clone()),
+                },
+                ImageAttachment {
+                    media_type: "image/png".into(),
+                    data_base64: String::new(),
+                    source_path: Some("lost.png".into()),
+                    stored_path: Some(missing_path),
+                },
+            ],
+        );
+        let assistant_msg = Message {
+            role: "assistant".into(),
+            content: Some("好的".into()),
+            reasoning_content: Some("内部推理".into()),
+            thinking_blocks: vec![ThinkingBlock::Thinking {
+                thinking: "内部推理".into(),
+                signature: "sig_x".into(),
+            }],
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        };
+
+        // 1. OpenAI 视觉目标：懒加载 stored_path，缺失文件回退文本，并剥离 reasoning_content 与 thinking_blocks
+        let openai_target = LlmTarget {
+            endpoint: "https://api.openai.com/v1/chat/completions".into(),
+            api_key: "k".into(),
+            model: "gpt-5.4".into(),
+            reasoning_effort: None,
+            protocol: ApiProtocol::OpenAi,
+            max_output: None,
+        };
+        let openai_opts = WireOpenAiOptions::for_target(&openai_target);
+        let user_json = serde_json::to_value(WireOpenAiMessage {
+            message: &user_msg,
+            options: openai_opts,
+        })
+        .unwrap();
+        assert_eq!(user_json["content"][1]["type"], "image_url");
+        assert_eq!(
+            user_json["content"][1]["image_url"]["url"],
+            format!(
+                "data:image/png;base64,{}",
+                crate::protocol::encode_base64(&raw_bytes)
+            )
+        );
+        assert_eq!(user_json["content"][2]["type"], "text");
+        assert!(
+            user_json["content"][2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[图片附件不可用: lost.png]")
+        );
+        let asst_json = serde_json::to_value(WireOpenAiMessage {
+            message: &assistant_msg,
+            options: openai_opts,
+        })
+        .unwrap();
+        assert!(asst_json.get("reasoning_content").is_none());
+        assert!(asst_json.get("thinking_blocks").is_none());
+
+        // 2. DeepSeek 纯文本目标：图片降级为纯文本占位，保留 reasoning_content 但剥离 thinking_blocks
+        let ds_target = LlmTarget {
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            api_key: "k".into(),
+            model: "deepseek-reasoner".into(),
+            reasoning_effort: None,
+            protocol: ApiProtocol::OpenAi,
+            max_output: None,
+        };
+        let ds_opts = WireOpenAiOptions::for_target(&ds_target);
+        let ds_user_json = serde_json::to_value(WireOpenAiMessage {
+            message: &user_msg,
+            options: ds_opts,
+        })
+        .unwrap();
+        let ds_text = ds_user_json["content"].as_str().unwrap();
+        assert!(ds_text.contains("检查界面"));
+        assert!(ds_text.contains("[已省略图片附件: ui.png（当前模型不支持视觉输入）]"));
+        assert!(ds_text.contains("[已省略图片附件: lost.png（当前模型不支持视觉输入）]"));
+        let ds_asst_json = serde_json::to_value(WireOpenAiMessage {
+            message: &assistant_msg,
+            options: ds_opts,
+        })
+        .unwrap();
+        assert_eq!(ds_asst_json["reasoning_content"], "内部推理");
+        assert!(ds_asst_json.get("thinking_blocks").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_and_openai_host_matching_ignores_substrings_and_trailing_dot() {
+        assert!(is_opencode_endpoint("https://opencode.ai/zen/go/v1/chat/completions"));
+        assert!(is_opencode_endpoint("https://api.opencode.ai/v1/chat/completions"));
+        assert!(is_opencode_endpoint("https://opencode.ai./v1/chat/completions"));
+        assert!(!is_opencode_endpoint("https://evil-opencode.ai/v1/chat/completions"));
+        assert!(!is_opencode_endpoint("https://proxy.local/opencode.ai/v1/chat/completions"));
+        assert!(!is_opencode_endpoint("https://proxy.local/v1/chat/completions?ref=opencode.ai"));
+
+        assert!(supports_prompt_cache_key("https://api.openai.com./v1/chat/completions"));
+    }
+
+    #[tokio::test]
+    async fn fetches_anthropic_model_catalog_with_limit_query_and_auth_headers() {
+        let (base_url, server) = serve_once(
+            "200 OK",
+            r#"{"data":[{"type":"model","id":"claude-sonnet-4-6","max_input_tokens":200000,"max_tokens":64000}]}"#,
+        );
+        let target = LlmTarget {
+            endpoint: format!("{}/messages", base_url.trim_end_matches('/')),
+            api_key: "sk-ant-models".into(),
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: None,
+            protocol: ApiProtocol::Anthropic,
+            max_output: None,
+        };
+        let client = OpenAiClient::new(target.clone()).unwrap();
+        let catalog = client.fetch_models(&target).await.unwrap();
+        assert_eq!(
+            catalog.limits("claude-sonnet-4-6"),
+            Some(ModelLimits {
+                context_window: 200_000,
+                max_output: Some(64_000),
+            })
+        );
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /v1/models?limit=1000 http/1.1"));
+        assert!(request.contains("x-api-key: sk-ant-models"));
+        assert!(request.contains("anthropic-version: 2023-06-01"));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_retries_sse_overloaded_rate_limit_and_api_errors_before_delta_only() {
+        let cancel = CancellationToken::new();
+        let sse_err = |err_type: &str| MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: format!(
+                "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{err_type}\",\"message\":\"transient\"}}}}\n\n"
+            ),
+        };
+        let anthropic_ok = MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"已恢复\"}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+            .to_string(),
+        };
+
+        // 1. 尚未输出任何 delta 时，overloaded_error / rate_limit_error / api_error 均自动退避重试
+        let (base_url, server) = serve_sequence(vec![
+            sse_err("overloaded_error"),
+            sse_err("rate_limit_error"),
+            sse_err("api_error"),
+            anthropic_ok,
+        ]);
+        let client = OpenAiClient::new(LlmTarget {
+            endpoint: format!("{}/messages", base_url.trim_end_matches('/')),
+            api_key: "sk-ant".into(),
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: None,
+            protocol: ApiProtocol::Anthropic,
+            max_output: None,
+        })
+        .unwrap()
+        .with_retry_policy(fast_retry_policy(4));
+
+        let mut retries = 0usize;
+        let outcome = client
+            .chat_stream_for(
+                "sess-sse-retry",
+                None,
+                &[Message::user("hi")],
+                &[],
+                &cancel,
+                &mut |_| {},
+                &mut |_| retries += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("已恢复"));
+        assert_eq!(retries, 3);
+        assert_eq!(server.join().unwrap().len(), 4);
+
+        // 2. 已输出部分 delta 后再遇到 overloaded_error，严禁重试避免重复输出
+        let partial_then_overloaded = MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"半句\"}}\n\n",
+                "event: error\n",
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n",
+            )
+            .to_string(),
+        };
+        let (base_url, server) = serve_sequence(vec![partial_then_overloaded]);
+        let client = OpenAiClient::new(LlmTarget {
+            endpoint: format!("{}/messages", base_url.trim_end_matches('/')),
+            api_key: "sk-ant".into(),
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: None,
+            protocol: ApiProtocol::Anthropic,
+            max_output: None,
+        })
+        .unwrap()
+        .with_retry_policy(fast_retry_policy(3));
+
+        let mut retries = 0usize;
+        let mut emitted = String::new();
+        let err = client
+            .chat_stream_for(
+                "sess-sse-no-retry",
+                None,
+                &[Message::user("hi")],
+                &[],
+                &cancel,
+                &mut |d| {
+                    if let StreamDelta::Text(s) = d {
+                        emitted.push_str(s);
+                    }
+                },
+                &mut |_| retries += 1,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("overloaded_error"));
+        assert_eq!(emitted, "半句");
+        assert_eq!(retries, 0);
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_once_with_prefix_handles_anthropic_thinking_consistency() {
+        let cancel = CancellationToken::new();
+        let anthropic_json_ok = || MockHttpAction::Full {
+            status: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: r#"{"content":[{"type":"text","text":"摘要完成"}],"stop_reason":"end_turn"}"#
+                .to_string(),
+        };
+        let fallback_msgs = vec![Message::system("fb"), Message::user("summary")];
+
+        // 1. 历史 assistant 无 thinking_blocks 时，清除 reasoning_effort 避免 Anthropic 400
+        let (base_url, server) = serve_sequence(vec![anthropic_json_ok()]);
+        let client = OpenAiClient::new(LlmTarget {
+            endpoint: format!("{}/messages", base_url.trim_end_matches('/')),
+            api_key: "sk-ant".into(),
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: Some("high".into()),
+            protocol: ApiProtocol::Anthropic,
+            max_output: None,
+        })
+        .unwrap();
+        let prefix_without_thinking = vec![
+            Message::system("sys"),
+            Message::user("q"),
+            Message::assistant("a without thinking"),
+            Message::user("summarize"),
+        ];
+        let outcome = client
+            .chat_once_with_prefix(
+                "sess-ant-prefix-1",
+                &prefix_without_thinking,
+                &[],
+                &fallback_msgs,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("摘要完成"));
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(!reqs[0].contains("\"thinking\""));
+
+        // 2. 历史 assistant 携带有效 thinking_blocks 时，保留 thinking 配置复用热前缀缓存
+        let (base_url, server) = serve_sequence(vec![anthropic_json_ok()]);
+        let client = OpenAiClient::new(LlmTarget {
+            endpoint: format!("{}/messages", base_url.trim_end_matches('/')),
+            api_key: "sk-ant".into(),
+            model: "claude-sonnet-4-6".into(),
+            reasoning_effort: Some("high".into()),
+            protocol: ApiProtocol::Anthropic,
+            max_output: None,
+        })
+        .unwrap();
+        let prefix_with_thinking = vec![
+            Message::system("sys"),
+            Message::user("q"),
+            Message {
+                role: "assistant".into(),
+                content: Some("a with thinking".into()),
+                reasoning_content: Some("thought".into()),
+                thinking_blocks: vec![ThinkingBlock::Thinking {
+                    thinking: "thought".into(),
+                    signature: "sig_valid".into(),
+                }],
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+            Message::user("summarize"),
+        ];
+        let outcome = client
+            .chat_once_with_prefix(
+                "sess-ant-prefix-2",
+                &prefix_with_thinking,
+                &[],
+                &fallback_msgs,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.message.content.as_deref(), Some("摘要完成"));
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let (_, raw_body) = reqs[0].split_once("\r\n\r\n").unwrap();
+        let req_json: Value = serde_json::from_str(raw_body).unwrap();
+        assert_eq!(req_json["thinking"]["type"], "enabled");
+        assert_eq!(req_json["thinking"]["budget_tokens"], 16_384);
     }
 }

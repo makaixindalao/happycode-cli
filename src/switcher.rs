@@ -43,6 +43,8 @@ impl Catalogs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Activation {
     pub target: LlmTarget,
+    /// 激活所使用的精确连接信息（保留原始 `base_url` 与 `protocol`，避免从 `endpoint` 反推畸变）
+    pub connection: Connection,
     pub limits: ModelLimits,
     /// 模型不支持、因而本次没有使用的思考等级
     pub dropped_effort: Option<String>,
@@ -135,7 +137,7 @@ fn settle(profile: &ModelProfile, catalog: &ModelCatalog) -> Activation {
     let limits = match profile.context_window {
         Some(context_window) => ModelLimits {
             context_window,
-            max_output: None,
+            max_output: declared.and_then(|d| d.max_output),
         },
         None => declared.unwrap_or(ModelLimits {
             context_window: DEFAULT_CONTEXT_WINDOW,
@@ -143,6 +145,7 @@ fn settle(profile: &ModelProfile, catalog: &ModelCatalog) -> Activation {
         }),
     };
     let mut target = profile.target();
+    target.max_output = limits.max_output;
     let support = EffortSupport::resolve(catalog, &profile.model);
     // 无从得知支持哪些等级时，按用户写的发送
     let dropped_effort = target
@@ -155,6 +158,7 @@ fn settle(profile: &ModelProfile, catalog: &ModelCatalog) -> Activation {
     };
     Activation {
         target,
+        connection: profile.connection.clone(),
         limits,
         dropped_effort,
         listing,
@@ -172,6 +176,7 @@ mod tests {
             connection: Connection {
                 base_url: "https://a.example/v1".into(),
                 api_key: "k1".into(),
+                protocol: crate::protocol::ApiProtocol::OpenAi,
             },
             context_window: window,
             reasoning_effort: effort.map(str::to_string),
@@ -204,8 +209,10 @@ mod tests {
 
     #[test]
     fn configured_window_wins_over_the_declared_one() {
-        let catalog =
-            ModelCatalog::parse(r#"{"data":[{"id":"m","context_window":64000}]}"#).unwrap();
+        let catalog = ModelCatalog::parse(
+            r#"{"data":[{"id":"m","context_window":64000,"max_output_tokens":8192}]}"#,
+        )
+        .unwrap();
         let window = |model, configured| {
             settle(&profile(model, configured, None), &catalog)
                 .limits
@@ -214,6 +221,36 @@ mod tests {
         assert_eq!(window("m", None), 64_000);
         assert_eq!(window("m", Some(200_000)), 200_000);
         assert_eq!(window("other", None), DEFAULT_CONTEXT_WINDOW);
+
+        // 用户显式配置 context_window 时仍应保留接口声明的 max_output，并同步写入 target.max_output
+        let act = settle(&profile("m", Some(200_000), None), &catalog);
+        assert_eq!(act.limits.context_window, 200_000);
+        assert_eq!(act.limits.max_output, Some(8_192));
+        assert_eq!(act.target.max_output, Some(8_192));
+    }
+
+    #[test]
+    fn activation_preserves_exact_connection_and_syncs_anthropic_max_output() {
+        let catalog = ModelCatalog::parse(
+            r#"{"data":[{"type":"model","id":"claude-sonnet-4-6","max_input_tokens":200000,"max_tokens":64000}]}"#,
+        )
+        .unwrap();
+        let mut p = profile("claude-sonnet-4-6", None, Some("high"));
+        p.connection = Connection {
+            base_url: "https://proxy.example/anthropic".into(),
+            api_key: "sk-ant-k".into(),
+            protocol: crate::protocol::ApiProtocol::Anthropic,
+        };
+        let act = settle(&p, &catalog);
+        assert_eq!(act.connection, p.connection);
+        assert_eq!(act.connection.base_url, "https://proxy.example/anthropic");
+        assert_eq!(
+            act.target.endpoint,
+            "https://proxy.example/anthropic/v1/messages"
+        );
+        assert_eq!(act.limits.context_window, 200_000);
+        assert_eq!(act.limits.max_output, Some(64_000));
+        assert_eq!(act.target.max_output, Some(64_000));
     }
 
     #[test]

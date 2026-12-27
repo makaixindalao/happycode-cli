@@ -246,8 +246,10 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     ascii_tokens.saturating_add(non_ascii_tokens)
 }
 
-/// 估算单条消息的 token 数（含正文、推理内容、工具调用参数及固定协议开销）
+/// 估算单条消息的 token 数（含正文、推理内容、工具调用参数、图片附件及固定协议开销）
 pub fn estimate_message_tokens(msg: &Message) -> u64 {
+    /// 单张图片附件按保守视觉分片开销折算约 1600 tokens
+    const IMAGE_ATTACHMENT_EST_TOKENS: u64 = 1_600;
     let mut tokens = MESSAGE_OVERHEAD_TOKENS;
     if let Some(content) = &msg.content {
         tokens = tokens.saturating_add(estimate_text_tokens(content));
@@ -261,6 +263,9 @@ pub fn estimate_message_tokens(msg: &Message) -> u64 {
             tokens = tokens.saturating_add(estimate_text_tokens(&call.function.arguments));
         }
     }
+    tokens = tokens.saturating_add(
+        (msg.images.len() as u64).saturating_mul(IMAGE_ATTACHMENT_EST_TOKENS),
+    );
     tokens
 }
 
@@ -739,13 +744,7 @@ fn build_summary_messages_from_parts(
     }
 
     let summary_message = Message::user(body);
-    let ack_message = Message {
-        role: "assistant".to_string(),
-        content: Some(COMPACTION_ACK_TEXT.to_string()),
-        reasoning_content: None,
-        tool_calls: None,
-        tool_call_id: None,
-    };
+    let ack_message = Message::assistant(COMPACTION_ACK_TEXT);
 
     (summary_message, ack_message)
 }
@@ -931,6 +930,9 @@ fn serialize_messages_for_summary(
                 } else {
                     let _ = writeln!(out, "[用户] {content}");
                 }
+                if !msg.images.is_empty() {
+                    let _ = writeln!(out, "  {}", format_image_annotations(&msg.images));
+                }
             }
             "assistant" => {
                 let mut wrote_header = false;
@@ -990,6 +992,27 @@ fn serialize_messages_for_summary(
     }
 
     out.trim_end().to_string()
+}
+
+/// 为带图片附件的消息生成可读摘要标注，避免压缩摘要丢失多模态上下文
+fn format_image_annotations(images: &[crate::protocol::ImageAttachment]) -> String {
+    images
+        .iter()
+        .map(|img| {
+            let label = img
+                .source_path
+                .as_deref()
+                .or_else(|| {
+                    img.stored_path
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                })
+                .unwrap_or("image");
+            format!("[附带图片: {label} ({})]", img.media_type)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// 格式化单条用户意图：短消息全文保留，大段粘贴保留 Head 400 + Tail 400 字符并附归档路径
@@ -1286,7 +1309,9 @@ fn escape_intent_history_tags(text: &str) -> String {
             i += len;
             continue;
         }
-        let ch = rem.chars().next().unwrap();
+        let Some(ch) = rem.chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1316,7 +1341,9 @@ fn unescape_intent_history_tags(text: &str) -> String {
             i += len;
             continue;
         }
-        let ch = rem.chars().next().unwrap();
+        let Some(ch) = rem.chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1407,13 +1434,7 @@ mod tests {
     use crate::llm::{FunctionCall, ToolCall};
 
     fn assistant_msg(text: &str) -> Message {
-        Message {
-            role: "assistant".to_string(),
-            content: Some(text.to_string()),
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: None,
-        }
+        Message::assistant(text)
     }
 
     fn assistant_tool_calls(calls: Vec<(&str, &str, &str)>) -> Message {
@@ -1432,8 +1453,10 @@ mod tests {
             role: "assistant".to_string(),
             content: None,
             reasoning_content: None,
+            thinking_blocks: Vec::new(),
             tool_calls: Some(tool_calls),
             tool_call_id: None,
+            images: Vec::new(),
         }
     }
 
@@ -2346,6 +2369,39 @@ mod tests {
             plan_a
                 .prefix_summary_prompt
                 .contains(&format!("{} tokens", plan_a.body_budget_tokens()))
+        );
+    }
+
+    #[test]
+    fn image_attachments_estimate_1600_tokens_and_appear_in_summary_transcript() {
+        let img = crate::protocol::ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: String::new(),
+            source_path: Some("shot.png".into()),
+            stored_path: None,
+        };
+        let plain = Message::user("检查界面");
+        let with_img = Message::user_with_images("检查界面", vec![img]);
+        assert_eq!(
+            estimate_message_tokens(&with_img) - estimate_message_tokens(&plain),
+            1_600
+        );
+
+        let messages = vec![
+            Message::system("sys"),
+            with_img,
+            assistant_msg(&"详细的界面审查意见与修改方案。".repeat(80)),
+            Message::user("下一轮"),
+            assistant_msg("收到"),
+        ];
+        let plan = prepare_compaction(&messages, 20, false, None, &HashMap::new()).unwrap();
+        let req_user = plan.summary_request_messages[1]
+            .content
+            .as_deref()
+            .unwrap();
+        assert!(
+            req_user.contains("[附带图片: shot.png (image/png)]"),
+            "摘要输入稿必须保留图片标注: {req_user}"
         );
     }
 }

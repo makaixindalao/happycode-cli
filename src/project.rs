@@ -39,6 +39,15 @@ const MAX_GUIDE_BYTES: usize = 16 * 1024;
 const MAX_SHARED_FILE_BYTES: u64 = 1024 * 1024;
 const REDACTED: &str = "***";
 
+/// 项目级资源（如 `.happycode/agents/*.md`、`.happycode/workflows/*.toml`、
+/// `.happycode/skills/`、`.happycode/commands/`）信任审批请求
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustPrompt<'a> {
+    pub path: &'a Path,
+    pub changed: bool,
+    pub preview: &'a str,
+}
+
 /// 一份等待用户确认的项目级配置
 pub struct Unconfirmed<'a> {
     pub path: &'a Path,
@@ -218,15 +227,15 @@ pub fn locate_config(work_dir: &Path, user_config: &Path) -> Option<PathBuf> {
     (path.is_file() && !is_same_file(&path, user_config)).then_some(path)
 }
 
-/// 查找可以使用的项目级配置，返回路径与内容。
+/// 查找可以使用的项目级配置，返回路径、原始文本与解析结果（避免调用方审批后二次读盘 TOCTOU）。
 /// 被跳过的配置在 `notices` 中说明原因，由界面告诉用户
-pub fn find_config(
+pub fn find_config_with_raw(
     work_dir: &Path,
     user_config: &Path,
     trust: &mut TrustStore,
     confirm: Confirm<'_>,
     notices: &mut Vec<String>,
-) -> Result<Option<(PathBuf, FileConfig)>> {
+) -> Result<Option<(PathBuf, String, FileConfig)>> {
     let Some(path) = locate_config(work_dir, user_config) else {
         return Ok(None);
     };
@@ -235,12 +244,16 @@ pub fn find_config(
     let known = trust.has_config_entry(work_dir, &path);
     let parsed = fs::read_to_string(&path)
         .map_err(anyhow::Error::from)
-        .and_then(|raw| Ok((FileConfig::parse(&raw)?, raw.parse::<Table>()?)));
-    let (file, table) = match parsed {
-        Ok((Some(file), table)) => (file, table),
+        .and_then(|raw| {
+            let parsed_cfg = FileConfig::parse(&raw)?;
+            let table = raw.parse::<Table>()?;
+            Ok((raw, parsed_cfg, table))
+        });
+    let (raw, file, table) = match parsed {
+        Ok((raw, Some(file), table)) => (raw, file, table),
         // 确认过的配置被清空也是变化，照常重新确认
-        Ok((None, table)) if known => (FileConfig::default(), table),
-        Ok((None, _)) => {
+        Ok((raw, None, table)) if known => (raw, FileConfig::default(), table),
+        Ok((_, None, _)) => {
             if is_dedicated {
                 notices.push(format!("{shown} 里没有 hac 认识的配置项，请检查字段名"));
             }
@@ -260,13 +273,15 @@ pub fn find_config(
     let sensitive = sensitive_part(table);
     let fingerprint = sha256_hex(sensitive.to_string().as_bytes());
     let key = config_scope_key(work_dir, &path)?;
+    // 即使指纹曾获信任，若目标被替换为指向项目外的软链接也必须重新确认
+    let inside = stays_inside(&path, work_dir);
     let trusted = match trust.entries.get(&key) {
-        Some(saved) => *saved == fingerprint,
+        Some(saved) => *saved == fingerprint && inside,
         // 指向项目之外时，后续保存设置会改到别处的文件，也须确认
-        None => sensitive.is_empty() && stays_inside(&path, work_dir),
+        None => sensitive.is_empty() && inside,
     };
     if trusted {
-        return Ok(Some((path, file)));
+        return Ok(Some((path, raw, file)));
     }
     let pretty_sensitive = toml::to_string_pretty(&sensitive).unwrap_or_default();
     let request = Unconfirmed {
@@ -280,7 +295,7 @@ pub fn find_config(
             if let Err(err) = trust.approve_entry(key, fingerprint) {
                 notices.push(format!("没能记住对 {shown} 的信任，下次还会询问：{err:#}"));
             }
-            return Ok(Some((path, file)));
+            return Ok(Some((path, raw, file)));
         }
         Some(false) => notices.push(format!("本次不使用 {shown}")),
         None if request.changed => bail!(
@@ -291,6 +306,19 @@ pub fn find_config(
         )),
     }
     Ok(None)
+}
+
+/// 查找可以使用的项目级配置，返回路径与内容（保留便捷签名，复用 `find_config_with_raw`）
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn find_config(
+    work_dir: &Path,
+    user_config: &Path,
+    trust: &mut TrustStore,
+    confirm: Confirm<'_>,
+    notices: &mut Vec<String>,
+) -> Result<Option<(PathBuf, FileConfig)>> {
+    Ok(find_config_with_raw(work_dir, user_config, trust, confirm, notices)?
+        .map(|(path, _, file)| (path, file)))
 }
 
 /// TOML 的错误会附带多行原文，提示里只取说明
@@ -459,37 +487,34 @@ fn looks_like_secret_key(name: &str) -> bool {
     })
 }
 
-/// 是否为存放密钥的本地文件：不让模型读写，也不自动放进对话
+/// 是否为存放密钥或凭据的本地文件（全仓唯一真值源：供 `tools` / `checkpoint` / `input` / `agent` / `project` 共用）。
+/// 不让模型读写、不纳入快照、不自动补全或放进对话；其他工具的无密钥 `config.toml`（如 `.cargo/config.toml`）不受影响。
 pub fn is_secret_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     // macOS 与 Windows 默认不区分大小写，`.ENV` 与 `.env` 是同一个文件
-    let name = name.to_ascii_lowercase();
-    (name == "config.toml" && config_may_hold_secrets(path))
-        || name == ".env"
-        || (name.starts_with(".env.")
-            && !(name.ends_with(".example")
-                || name.ends_with(".sample")
-                || name.ends_with(".template")))
-}
-
-/// 共享文件读取时的更严格敏感文件判定（涵盖常见密钥、凭据与信任数据库）
-fn is_secret_shared_file(path: &Path) -> bool {
-    if is_secret_file(path) {
+    let lower = name.to_ascii_lowercase();
+    if lower == "config.toml" {
+        return config_may_hold_secrets(path);
+    }
+    if lower == ".env" || lower == ".envrc" {
         return true;
     }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
+    if lower.starts_with(".env.") {
+        return !(lower.ends_with(".example")
+            || lower.ends_with(".sample")
+            || lower.ends_with(".template"));
+    }
     if matches!(
         lower.as_str(),
         "trust.json"
             | ".netrc"
             | ".npmrc"
             | ".pypirc"
+            | ".htpasswd"
             | "credentials.json"
+            | "service-account.json"
             | "auth.json"
             | "secrets.json"
             | "secrets.toml"
@@ -506,6 +531,24 @@ fn is_secret_shared_file(path: &Path) -> bool {
         Path::new(&lower).extension().and_then(|e| e.to_str()),
         Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore")
     )
+}
+
+/// 共享文件读取时的敏感文件判定（复用全仓统一 `is_secret_file` 真值源）
+fn is_secret_shared_file(path: &Path) -> bool {
+    is_secret_file(path)
+}
+
+/// 判断路径自身任一组件是否为 `.git`（大小写不敏感，兼容 macOS/Windows）
+pub fn has_git_component(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(seg) if seg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")))
+    })
+}
+
+/// 判断 `path` 相对 `base` 是否位于 `.git` 目录内部（全仓唯一真值源）
+pub fn is_inside_git_dir(path: &Path, base: &Path) -> bool {
+    let rel = path.strip_prefix(base).unwrap_or(path);
+    has_git_component(rel)
 }
 
 /// 其他工具的同名文件（如 `.cargo/config.toml`）不受影响；内容无法识别时按有密钥处理

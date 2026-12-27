@@ -21,7 +21,15 @@ model = "deepseek-chat"
 # 可选：专门用于语义召回筛选的轻量模型预设别名或模型 ID（留空则复用当前模型，不含高思考等级）
 # memory_recall_model = "flash"
 
-# 方式二：OpenCode Go 订阅接口（按需取消注释并替换上面三行）
+# 方式二：Anthropic 官方原生 Messages API（*.anthropic.com 自动识别 protocol = "anthropic"，优先读取 ANTHROPIC_API_KEY）
+# base_url = "https://api.anthropic.com/v1"
+# api_key = ""
+# protocol = "anthropic"   # 第三方 Anthropic 兼容代理需显式声明；官方地址可省略
+# model = "claude-sonnet-4-6"
+# context_window = 200000  # 可选：Anthropic `/models` 未返回上下文窗口时建议显式指定（按所选模型调整）
+# reasoning_effort = "high"
+
+# 方式三：OpenCode Go 订阅接口（按需取消注释并替换上面配置）
 # base_url = "https://opencode.ai/inference/go/openai/v1"
 # api_key = ""
 # model = "deepseek-v4.1-flash"
@@ -52,7 +60,7 @@ model = "deepseek-chat"
 # [permission.build]
 # edit = "allow"
 
-# 可选：命名模型预设，支持运行时通过 `/model <别名>` 或 `hac -m <别名>` 热切换
+# 可选：命名模型预设，支持运行时通过 `/model`（交互选择）或 `/model <别名>`、`hac -m <别名>` 热切换
 # 省略的字段会自动继承上面的顶层配置
 # [models.flash]
 # model = "deepseek-v4.1-flash"
@@ -60,9 +68,20 @@ model = "deepseek-chat"
 # [models.pro]
 # model = "deepseek-v4-pro"
 # reasoning_effort = "max"
+#
+# [models.claude]
+# base_url = "https://api.anthropic.com/v1"
+# protocol = "anthropic"
+# model = "claude-sonnet-4-6"
+# context_window = 200000
+# reasoning_effort = "high"
 
-# 可选：OS 级进程沙箱（macOS 使用 sandbox-exec，Linux 优先使用 bwrap，不可用时显式降级告警）
-# 项目级 .happycode/config.toml 包含 [sandbox] / [mcp] / [hooks] 时会强制经 TrustStore 确认
+# 可选：OS 级进程沙箱（默认即开启：Build 为 workspace-write，Plan 自动收紧为 read-only）
+# macOS 使用 sandbox-exec（默认仅放行本机回环 127.0.0.1、工作区内 Unix 套接字与窄范围纯编译缓存，
+# 严禁全局 Unix socket 与包源码缓存写权限，禁网时自动清理代理与 API Key 环境变量）；
+# Linux 优先使用 bwrap（`--unshare-net` 隔离含宿主机回环在内的全部外部网络），不可用时显式降级告警。
+# 如需让代理执行 npm install / git push / 拉取新依赖等联网操作，可在会话内用 `/config` 实时切换，或将 allow_network 设为 true。
+# 项目级 .happycode/config.toml 包含 [sandbox] / [mcp] / [hooks] 时会强制经 TrustStore 确认。
 # [sandbox]
 # mode = "workspace-write" # workspace-write（默认）| read-only | off
 # allow_network = false
@@ -72,6 +91,7 @@ model = "deepseek-chat"
 # [mcp.servers.example]
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# cwd = "."
 # description = "只读示例 MCP 服务"
 # idle_timeout_secs = 300
 # [mcp.servers.example.env]

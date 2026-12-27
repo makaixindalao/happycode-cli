@@ -14,14 +14,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config_file::{
-    FileConfig, FileHooksConfig, FileMcpConfig, FileModelProfile, FileSandboxConfig, clean,
-    write_setting,
+    FileConfig, FileHooksConfig, FileMcpConfig, FileModelProfile, FileSandboxConfig,
+    MemoryRecallMode, clean, write_bool_setting, write_setting,
 };
+pub use crate::config_file::default_home_dir;
 use crate::inbox::SendMode;
-use crate::llm::LlmTarget;
-use crate::memory::MemoryRecallMode;
 use crate::permission::{AgentMode, PermissionConfig};
 use crate::project::{self, Confirm, TrustStore};
+use crate::protocol::{ApiProtocol, LlmTarget};
 
 /// 默认对接 DeepSeek 的 OpenAI 兼容接口
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
@@ -42,19 +42,12 @@ pub struct CliOverrides {
     pub mode: Option<AgentMode>,
 }
 
-/// 项目级资源（如 `.happycode/agents/*.md`、`.happycode/workflows/*.toml`）信任审批请求
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustPrompt<'a> {
-    pub path: &'a Path,
-    pub changed: bool,
-    pub preview: &'a str,
-}
-
-/// 一个接口：地址与发给它的密钥
+/// 一个接口：地址、发给它的密钥与通信协议
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Connection {
     pub base_url: String,
     pub api_key: String,
+    pub protocol: ApiProtocol,
 }
 
 /// 按名称解析出的模型：连到哪里、用什么设置
@@ -74,11 +67,32 @@ pub struct ModelProfile {
 impl ModelProfile {
     pub fn target(&self) -> LlmTarget {
         let base_url = self.connection.base_url.trim_end_matches('/');
+        let protocol = self.connection.protocol;
+        let endpoint = match protocol {
+            ApiProtocol::OpenAi => {
+                if base_url.ends_with("/chat/completions") {
+                    base_url.to_string()
+                } else {
+                    format!("{base_url}/chat/completions")
+                }
+            }
+            ApiProtocol::Anthropic => {
+                if base_url.ends_with("/messages") {
+                    base_url.to_string()
+                } else if base_url.ends_with("/v1") {
+                    format!("{base_url}/messages")
+                } else {
+                    format!("{base_url}/v1/messages")
+                }
+            }
+        };
         LlmTarget {
-            endpoint: format!("{base_url}/chat/completions"),
+            endpoint,
             api_key: self.connection.api_key.clone(),
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
+            protocol,
+            max_output: None,
         }
     }
 }
@@ -208,6 +222,8 @@ struct EnvKeys {
     deepseek: Option<String>,
     openai: Option<String>,
     opencode: Option<String>,
+    anthropic: Option<String>,
+    generic: Option<String>,
 }
 
 impl EnvOverrides {
@@ -217,6 +233,8 @@ impl EnvOverrides {
                 deepseek: non_empty_env("DEEPSEEK_API_KEY"),
                 openai: non_empty_env("OPENAI_API_KEY"),
                 opencode: non_empty_env("OPENCODE_API_KEY"),
+                anthropic: non_empty_env("ANTHROPIC_API_KEY"),
+                generic: non_empty_env("LLM_API_KEY"),
             },
             base_url: non_empty_env("LLM_BASE_URL"),
             model: non_empty_env("LLM_MODEL"),
@@ -231,16 +249,18 @@ enum Service {
     DeepSeek,
     OpenAi,
     OpenCode,
+    Anthropic,
 }
 
 impl Service {
     fn of(base_url: &str) -> Option<Self> {
         let url = Url::parse(base_url).ok()?;
-        let host = url.host_str()?;
+        let host = url.host_str()?.trim_end_matches('.');
         [
             ("deepseek.com", Self::DeepSeek),
             ("openai.com", Self::OpenAi),
             ("opencode.ai", Self::OpenCode),
+            ("anthropic.com", Self::Anthropic),
         ]
         .into_iter()
         .find(|(domain, _)| {
@@ -257,18 +277,14 @@ impl EnvKeys {
             Service::DeepSeek => self.deepseek.clone(),
             Service::OpenAi => self.openai.clone(),
             Service::OpenCode => self.opencode.clone(),
+            Service::Anthropic => self.anthropic.clone(),
         }
-    }
-
-    fn any(&self) -> Option<String> {
-        let all = [&self.deepseek, &self.openai, &self.opencode];
-        all.into_iter().flatten().next().cloned()
     }
 }
 
 impl Config {
     /// 加载配置。用 `-c` 指定时只使用那一份；否则为项目级叠加在用户级之上，
-    /// 项目级须经 `confirm` 由用户确认，见 [`project::find_config`]
+    /// 项目级须经 `confirm` 由用户确认，见 [`project::find_config_with_raw`]
     pub fn load(cli: &CliOverrides, confirm: Confirm<'_>) -> Result<Self> {
         let work_dir = env::current_dir().context("无法获取当前工作目录")?;
         let user_path = user_config_path();
@@ -286,10 +302,15 @@ impl Config {
         } else {
             search = Some(Search::run(&work_dir, &user_path));
             let mut trust = TrustStore::load(default_home_dir().join("trust.json"))?;
-            let project =
-                project::find_config(&work_dir, &user_path, &mut trust, confirm, &mut notices)?;
+            let project = project::find_config_with_raw(
+                &work_dir,
+                &user_path,
+                &mut trust,
+                confirm,
+                &mut notices,
+            )?;
             let project_layer = match project {
-                Some((path, _)) => Some(Layer::read(path)?),
+                Some((path, raw, _)) => Some(Layer::from_file(path, &raw)?),
                 None => None,
             };
             project_layer
@@ -455,16 +476,17 @@ impl Config {
             .or_else(|| self.env.base_url.clone())
             .unwrap_or_else(|| home.base_url());
 
-        // 文件里的密钥是配合文件里的地址写的，不发给另一家官方服务；自建或代理地址不受限
+        // 文件里的密钥只发给与它同属一类的接口：官方服务密钥绝不外泄给第三方/自定义地址，
+        // 写给自定义地址的密钥也不发给官方服务
         let service = Service::of(&base_url);
-        let fits = |written_for: &str| service.is_none() || service == Service::of(written_for);
+        let fits = |written_for: &str| Service::of(written_for) == service;
         let own = preset
             .and_then(|preset| clean(&preset.api_key))
             .filter(|_| fits(from_preset.as_deref().unwrap_or(&home.base_url())));
         let in_file = clean(&home.file.api_key).filter(|_| fits(&home.base_url()));
         let from_env = match service {
             Some(service) => self.env.keys.dedicated(service),
-            None => self.env.keys.any(),
+            None => self.env.keys.generic.clone(),
         };
         // 预设写明的密钥优先，除非它的地址已被命令行换掉
         let api_key = if from_cli.is_some() {
@@ -478,17 +500,31 @@ impl Config {
             bail!(
                 "未检测到 API Key：没有可用于 {base_url} 的密钥。\n\
                  请在 ~/.happycode/{DEFAULT_CONFIG_FILE} 中填写 api_key，或设置对应的环境变量：\
-                 DEEPSEEK_API_KEY、OPENAI_API_KEY、OPENCODE_API_KEY 用于各自的官方接口，\
-                 其他地址使用其中已设置的一个。"
+                 DEEPSEEK_API_KEY、OPENAI_API_KEY、OPENCODE_API_KEY、ANTHROPIC_API_KEY 用于各自的官方接口，\
+                 自定义或第三方代理地址请设置 LLM_API_KEY（或在配置文件中为该地址显式填写 api_key）。"
             );
         };
         // 是否为同一个接口按地址比较，末尾的斜杠不算差别
         let base_url = base_url.trim_end_matches('/').to_string();
-        Ok(Connection { base_url, api_key })
+        // 只要 CLI / 环境变量 / 预设改变了 base_url，就绝不继承被覆盖层的 home.file.protocol
+        let explicit_protocol = if from_cli.is_some() || set_by_environment {
+            None
+        } else if from_preset.is_some() {
+            preset.and_then(|p| p.protocol)
+        } else {
+            preset.and_then(|p| p.protocol).or(home.file.protocol)
+        };
+        let protocol =
+            explicit_protocol.unwrap_or_else(|| ApiProtocol::infer_from_base_url(&base_url));
+        Ok(Connection {
+            base_url,
+            api_key,
+            protocol,
+        })
     }
 
     /// 预设的内容，以及补齐其余字段的那一层。多层都有同名预设时逐字段叠加；
-    /// 地址与密钥是一套，取自同一层
+    /// 地址、密钥与协议是一套，取自同一连接层
     fn find_preset(&self, name: &str) -> Option<(FileModelProfile, usize)> {
         let found: Vec<_> = self
             .layers
@@ -509,6 +545,10 @@ impl Config {
             model: named.and_then(|at| clean(&found[at].1.model)),
             base_url: connected.and_then(|(_, preset)| preset.base_url.clone()),
             api_key: connected.and_then(|(_, preset)| preset.api_key.clone()),
+            protocol: match connected {
+                Some((_, preset)) => preset.protocol,
+                None => found.iter().find_map(|(_, preset)| preset.protocol),
+            },
             context_window: about_model.find_map(|(_, preset)| preset.context_window),
             reasoning_effort: found
                 .iter()
@@ -546,6 +586,29 @@ impl Config {
         let at = self.preference_layer(|file| file.memory_recall.is_some())?;
         self.layers[at].file.memory_recall = Some(mode);
         self.write(at, &["memory_recall"], mode.as_str())
+    }
+
+    /// 保存沙箱联网开关（`[sandbox].allow_network`），返回写入的路径
+    pub fn save_sandbox_allow_network(&mut self, allow: bool) -> Result<PathBuf> {
+        let on_disk = self.on_disk()?;
+        if on_disk.is_empty() {
+            bail!("没有可写入的配置文件");
+        }
+        let at = on_disk
+            .iter()
+            .position(|layer| {
+                layer.keys.contains("sandbox") || layer.file.sandbox != FileSandboxConfig::default()
+            })
+            .unwrap_or(on_disk.len() - 1);
+        let path = self.layers[at].path.clone();
+        write_bool_setting(&path, &["sandbox", "allow_network"], allow)?;
+        self.layers[at].file.sandbox.allow_network = Some(allow);
+        self.layers[at].keys.insert("sandbox".to_string());
+        self.sandbox.allow_network = Some(allow);
+        if let Some(search) = &mut self.search {
+            *search = Search::run(&self.work_dir, &search.user_config);
+        }
+        Ok(path)
     }
 
     /// 若配置了专用记忆召回模型，解析为可发送的 `LlmTarget`（默认不带高思考等级，保证召回低延迟）
@@ -666,6 +729,7 @@ impl Config {
                 model: Some(model.to_string()),
                 base_url: Some(base_url.to_string()),
                 api_key: Some(api_key.to_string()),
+                protocol: None,
                 context_window,
                 reasoning_effort: reasoning_effort.map(str::to_string),
             },
@@ -754,15 +818,6 @@ impl Config {
     }
 }
 
-/// hac 自己的目录：`~/.happycode`
-pub fn default_home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join(".happycode")
-}
-
 /// 用户级配置，对所有项目生效
 fn user_config_path() -> PathBuf {
     default_home_dir().join(DEFAULT_CONFIG_FILE)
@@ -807,6 +862,8 @@ mod tests {
                 deepseek: deepseek.map(Into::into),
                 openai: openai.map(Into::into),
                 opencode: None,
+                anthropic: None,
+                generic: None,
             },
             ..EnvOverrides::default()
         }
@@ -816,6 +873,7 @@ mod tests {
         Connection {
             base_url: base_url.into(),
             api_key: api_key.into(),
+            protocol: ApiProtocol::infer_from_base_url(base_url),
         }
     }
 
@@ -1005,5 +1063,170 @@ command = "echo proj"
             .unwrap();
         assert_eq!(model, "mini-id");
         assert_eq!(target.reasoning_effort, None);
+    }
+
+    #[test]
+    fn anthropic_protocol_inference_and_api_key_isolation() {
+        let mut env = EnvOverrides::default();
+        env.keys.anthropic = Some("sk-ant-env".to_string());
+        env.keys.deepseek = Some("sk-ds-env".to_string());
+
+        // 官方 Anthropic 地址自动识别协议、优先使用 ANTHROPIC_API_KEY 且不外泄给 DeepSeek
+        let cfg = config(
+            "base_url = \"https://api.anthropic.com\"\nmodel = \"claude-sonnet-4-6\"\n",
+            CliOverrides::default(),
+            env.clone(),
+        );
+        let target = cfg.initial_model().unwrap().target();
+        assert_eq!(target.protocol, ApiProtocol::Anthropic);
+        assert_eq!(target.endpoint, "https://api.anthropic.com/v1/messages");
+        assert_eq!(target.api_key, "sk-ant-env");
+
+        // 第三方代理可显式指定 protocol = "anthropic"
+        let proxy_cfg = config(
+            "base_url = \"https://gateway.example/claude\"\napi_key = \"gw-key\"\nprotocol = \"anthropic\"\nmodel = \"claude-opus-4-6\"\n",
+            CliOverrides::default(),
+            EnvOverrides::default(),
+        );
+        let proxy_target = proxy_cfg.initial_model().unwrap().target();
+        assert_eq!(proxy_target.protocol, ApiProtocol::Anthropic);
+        assert_eq!(proxy_target.endpoint, "https://gateway.example/claude/v1/messages");
+        assert_eq!(proxy_target.api_key, "gw-key");
+
+        // Anthropic 官方密钥不得发给 DeepSeek 官方接口
+        let mut only_ant = EnvOverrides::default();
+        only_ant.keys.anthropic = Some("sk-ant-only".to_string());
+        let ds_cfg = config(
+            "base_url = \"https://api.deepseek.com/v1\"\nmodel = \"deepseek-chat\"\n",
+            CliOverrides::default(),
+            only_ant,
+        );
+        assert!(ds_cfg.initial_model().is_err());
+    }
+
+    #[test]
+    fn official_keys_never_leak_to_unofficial_urls_and_fqdn_dot_is_normalized() {
+        // FQDN 末尾点必须归一化识别为官方服务，防止绕过服务归属校验
+        assert_eq!(
+            Service::of("https://api.deepseek.com./v1"),
+            Some(Service::DeepSeek)
+        );
+        assert_eq!(
+            Service::of("https://api.anthropic.com./v1"),
+            Some(Service::Anthropic)
+        );
+
+        // 文件中的 DeepSeek 官方密钥与环境变量 DEEPSEEK_API_KEY 均绝不能发给未知第三方 URL
+        let ds_file = "api_key = \"sk-official-ds\"";
+        let ds_env = keys(Some("env-ds"), Some("env-oa"));
+        assert!(
+            config(ds_file, at("https://evil-deepseek.com/v1"), ds_env.clone())
+                .initial_model()
+                .is_err()
+        );
+
+        // 预设切往第三方 URL 且未自带 api_key 时，也不能借用顶层官方密钥或官方环境变量
+        let preset_third_party =
+            "api_key = \"sk-official-ds\"\n[models.third]\nbase_url = \"https://proxy.example/v1\"\n";
+        assert!(
+            config(preset_third_party, CliOverrides::default(), ds_env)
+                .resolve("third", None)
+                .is_err()
+        );
+
+        // 第三方 URL 显式设置 LLM_API_KEY 时可使用 generic 密钥；官方 URL 不使用第三方文件密钥
+        let mut generic_env = EnvOverrides::default();
+        generic_env.keys.deepseek = Some("env-ds".to_string());
+        generic_env.keys.generic = Some("sk-generic-llm".to_string());
+        let custom = config(ds_file, at("https://proxy.example/v1"), generic_env)
+            .initial_model()
+            .unwrap();
+        assert_eq!(custom.connection.api_key, "sk-generic-llm");
+
+        let custom_file = "base_url = \"https://proxy.example/v1\"\napi_key = \"sk-proxy\"\n";
+        assert!(
+            config(custom_file, at(DEEPSEEK), EnvOverrides::default())
+                .initial_model()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn overridden_base_url_does_not_inherit_stale_protocol_across_presets_env_or_layers() {
+        // 1) 顶层声明 protocol = "anthropic"，但预设换到 OpenAI 兼容地址且未声明 protocol -> 自动推断 OpenAi
+        let cross_preset = r#"
+base_url = "https://gateway.example/claude"
+api_key = "gw-ant"
+protocol = "anthropic"
+
+[models.ds]
+base_url = "https://api.deepseek.com/v1"
+api_key = "sk-ds"
+model = "deepseek-chat"
+"#;
+        let ds = config(cross_preset, CliOverrides::default(), EnvOverrides::default())
+            .resolve("ds", None)
+            .unwrap();
+        assert_eq!(ds.connection.protocol, ApiProtocol::OpenAi);
+        assert_eq!(ds.target().endpoint, "https://api.deepseek.com/v1/chat/completions");
+        assert_eq!(ds.target().max_output, None);
+
+        // 2) 顶层声明 protocol = "anthropic"，环境变量 LLM_BASE_URL 换到 OpenAI -> 不继承顶层 Anthropic 协议
+        let env_override = EnvOverrides {
+            base_url: Some("https://api.openai.com/v1".to_string()),
+            keys: EnvKeys {
+                openai: Some("sk-oa".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let via_env = config(cross_preset, CliOverrides::default(), env_override)
+            .initial_model()
+            .unwrap();
+        assert_eq!(via_env.connection.protocol, ApiProtocol::OpenAi);
+
+        // 3) 跨层同名预设：项目层提供新 base_url（无 protocol）时，绝不继承用户层旧 protocol
+        let user = r#"
+[models.shared]
+base_url = "https://gw.example/claude"
+api_key = "u-ant"
+protocol = "anthropic"
+model = "claude-sonnet-4-6"
+"#;
+        let project = r#"
+[models.shared]
+base_url = "https://api.deepseek.com/v1"
+api_key = "p-ds"
+model = "deepseek-chat"
+"#;
+        let shared = stacked(project, user).resolve("shared", None).unwrap();
+        assert_eq!(shared.connection.protocol, ApiProtocol::OpenAi);
+        assert_eq!(shared.connection.api_key, "p-ds");
+    }
+
+    #[test]
+    fn save_sandbox_allow_network_persists_bool_and_updates_runtime_config() {
+        let dir = env::temp_dir().join(format!("happycode_sb_net_save_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let user_path = dir.join("user.toml");
+        fs::write(&user_path, "api_key = \"u\"\nmodel = \"m1\"\n").unwrap();
+
+        let layers = vec![Layer::read(user_path.clone()).unwrap()];
+        let mut cfg = Config::from_layers(layers, CliOverrides::default(), EnvOverrides::default());
+        assert_eq!(cfg.sandbox.allow_network, None);
+
+        let saved_path = cfg.save_sandbox_allow_network(true).unwrap();
+        assert_eq!(saved_path, user_path);
+        assert_eq!(cfg.sandbox.allow_network, Some(true));
+        let reread = FileConfig::read(&user_path).unwrap();
+        assert_eq!(reread.sandbox.allow_network, Some(true));
+
+        cfg.save_sandbox_allow_network(false).unwrap();
+        assert_eq!(cfg.sandbox.allow_network, Some(false));
+        let reread = FileConfig::read(&user_path).unwrap();
+        assert_eq!(reread.sandbox.allow_network, Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
